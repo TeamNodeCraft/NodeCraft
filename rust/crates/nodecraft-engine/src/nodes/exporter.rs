@@ -299,7 +299,7 @@ fn export_imported_step(
 #[cfg(test)]
 mod tests {
     use nodecraft_protocol::{Node, Request};
-    use nodecraft_solidcore::solidcore::topology::Brep;
+    use nodecraft_solidcore::Brep;
 
     use super::*;
 
@@ -342,7 +342,7 @@ mod tests {
         std::fs::create_dir_all(&directory).expect("create output directory");
         let path = directory.join("exact.step");
         let path_text = path.to_str().expect("utf-8 path");
-        let input = exact_export_input(Ok(vec![Brep::default()]));
+        let input = exact_export_input(Ok(vec![crate::scx_test_empty_brep()]));
 
         let error =
             export_exact_or_part(&input, path_text, &nodecraft_step::StepExportOptions::default())

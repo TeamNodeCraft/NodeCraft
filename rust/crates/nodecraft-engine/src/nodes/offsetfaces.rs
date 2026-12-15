@@ -31,7 +31,7 @@ impl BuiltinNode for OffsetFaces {
         let distance = crate::contract_number("offsetfaces", node.values, "distance");
         let solids = source.realized_bodies()?;
         let body_faces: Vec<usize> =
-            solids.iter().map(|solid| solid.brep().faces().ids().count()).collect();
+            solids.iter().map(|solid| solid.brep().faces().count()).collect();
         let openings = resolve_face_references(&references, &body_faces)?;
         let mut bodies = Vec::with_capacity(solids.len());
         for (body, faces) in solids.into_iter().zip(openings) {
@@ -137,7 +137,7 @@ mod tests {
         .expect("offset faces request")
     }
 
-    fn volume(brep: &nodecraft_solidcore::solidcore::topology::Brep) -> f64 {
+    fn volume(brep: &nodecraft_solidcore::Brep) -> f64 {
         let record = nodecraft_step::record_of_brep(brep).expect("brep record");
         nodecraft_step::record_volume(&record).expect("brep volume")
     }

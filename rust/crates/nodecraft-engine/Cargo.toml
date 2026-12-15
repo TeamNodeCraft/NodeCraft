@@ -9,7 +9,6 @@ name = "nodecraft_engine"
 path = "src/lib.rs"
 
 [dependencies]
-nodecraft-ops = { path = "../nodecraft-ops" }
 nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
 rayon = { workspace = true }
 nodecraft-protocol = { path = "../nodecraft-protocol" }
@@ -17,18 +16,21 @@ nodecraft-exact = { path = "../nodecraft-exact" }
 nodecraft-node-contract = { path = "../nodecraft-node-contract" }
 nodecraft-layers = { path = "../nodecraft-layers" }
 nodecraft-display = { path = "../nodecraft-display" }
-nodecraft-sweep = { path = "../nodecraft-sweep" }
-solidcore-convert = { workspace = true }
 solidcore-record = { workspace = true }
-solidcore-tess = { workspace = true }
 nodecraft-mesh = { path = "../nodecraft-mesh" }
 nodecraft-kernel = { path = "../nodecraft-kernel" }
 nodecraft-solidcore = { path = "../nodecraft-solidcore" }
 nodecraft-wedge = { path = "../nodecraft-wedge" }
 nodecraft-step = { path = "../nodecraft-step" }
 nodecraft-extrude = { path = "../nodecraft-extrude" }
-nodecraft-bool = { path = "../nodecraft-bool" }
-nodecraft-blend = { path = "../nodecraft-blend" }
+scx-blend = { workspace = true }
+scx-boolean = { workspace = true }
+scx-brep = { workspace = true }
+scx-make = { workspace = true }
+scx-num = { workspace = true }
+scx-offset = { workspace = true }
+scx-planar = { workspace = true }
+scx-surface = { workspace = true }
 solidcraft-sketch.workspace = true
 solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 serde_json.workspace = true

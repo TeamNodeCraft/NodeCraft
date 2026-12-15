@@ -1124,7 +1124,7 @@ fn step_schema(ui: &Ui, path: &str) -> Option<String> {
     if let Some(cached) = ui.ctx().data(|data| data.get_temp::<Option<String>>(id)) {
         return cached;
     }
-    let schema = nodecraft_step::read_schema(path).ok().flatten();
+    let schema = std::fs::read(path).ok().and_then(|bytes| nodecraft_step::read_schema(&bytes));
     ui.ctx().data_mut(|data| data.insert_temp(id, schema.clone()));
     schema
 }
@@ -1309,7 +1309,7 @@ fn step_import_fields(
     if !path.is_empty()
         && let Some(schema) = step_schema(ui, &path)
     {
-        let protocol = nodecraft_step::application_protocol(&schema).unwrap_or("Other");
+        let protocol = nodecraft_step::application_protocol(&schema);
         ui.label(
             egui::RichText::new(format!("{protocol} · {schema}"))
                 .size(11.0)

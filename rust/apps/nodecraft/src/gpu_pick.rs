@@ -1274,20 +1274,11 @@ mod tests {
     }
 
     fn box_plan(size: f64) -> std::sync::Arc<nodecraft_layers::tess::TessPlan> {
-        use nodecraft_solidcore::solidcore::math::Point3;
-        use nodecraft_solidcore::solidcore::primitive::api_primitives as api;
-        let mut kernel = nodecraft_kernel_profile::kernel();
-        let mut brep = api::create_box(
-            &mut kernel,
-            Point3::new(-size * 0.5, -size * 0.5, -size * 0.5),
-            size,
-            size,
-            size,
-        )
-        .expect("box");
-        nodecraft_layers::tessellate_kernel_preview(&mut kernel, &mut brep, 2)
-            .expect("box preview plan")
-            .plan
+        let brep = crate::test_support::box_brep(
+            [-size * 0.5, -size * 0.5, -size * 0.5],
+            [size, size, size],
+        );
+        nodecraft_layers::tessellate_kernel_preview(&brep, 2).expect("box preview plan").plan
     }
 
     /// The plan-local edge pick path: the same local edge buffer and instance
@@ -1298,17 +1289,12 @@ mod tests {
             eprintln!("skip: no adapter");
             return;
         };
-        let tess = solidcraft_viewport_gpu::TessGpu::new("test", device.clone(), queue.clone())
-            .expect("tess pipeline");
-        let ready = std::sync::Arc::new(std::sync::OnceLock::new());
-        ready.set(tess).ok().expect("tess once");
         let mut plan = crate::gpu_plan::PlanState::new(
             &device,
             wgpu::TextureFormat::Rgba8Unorm,
             1,
             wgpu::TextureFormat::Depth32Float,
             false,
-            Some(ready),
         );
         plan.set_plans(
             vec![nodecraft_display::PlanInstance {
@@ -1386,16 +1372,13 @@ mod tests {
     /// shader and the drawn ribbon share the class and the uniform mask.
     #[test]
     fn a_hidden_seam_is_not_pickable_until_the_setting_shows_it() {
-        use nodecraft_solidcore::solidcore::{math::Point3, primitive::api_primitives as api};
         let Some((device, queue)) = headless_device() else {
             eprintln!("skip: no adapter");
             return;
         };
-        let mut kernel = nodecraft_kernel_profile::kernel();
-        let mut brep = api::create_cone(&mut kernel, Point3::new(0.0, 0.0, -20.0), 20.0, 0.0, 40.0)
-            .expect("cone");
-        let display = nodecraft_layers::tessellate_kernel_preview(&mut kernel, &mut brep, 2)
-            .expect("cone preview plan");
+        let brep = crate::test_support::cone_brep([0.0, 0.0, -20.0], 20.0, 0.0, 40.0);
+        let display =
+            nodecraft_layers::tessellate_kernel_preview(&brep, 2).expect("cone preview plan");
         let seam_index = display
             .edge_classes
             .iter()
@@ -1403,17 +1386,12 @@ mod tests {
             .expect("the cone has a seam");
         let seam = display.plan.edges[seam_index].clone();
         let midpoint = seam[seam.len() / 2];
-        let tess = solidcraft_viewport_gpu::TessGpu::new("test", device.clone(), queue.clone())
-            .expect("tess pipeline");
-        let ready = std::sync::Arc::new(std::sync::OnceLock::new());
-        ready.set(tess).ok().expect("tess once");
         let mut plan = crate::gpu_plan::PlanState::new(
             &device,
             wgpu::TextureFormat::Rgba8Unorm,
             1,
             wgpu::TextureFormat::Depth32Float,
             false,
-            Some(ready),
         );
         plan.set_plans(
             vec![nodecraft_display::PlanInstance {

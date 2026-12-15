@@ -547,9 +547,7 @@ mod tests {
         assert!(display.lods.iter().all(|lod| lod.error.is_finite()));
     }
 
-    fn exact_display(
-        brep: nodecraft_solidcore::solidcore::topology::Brep,
-    ) -> (DisplayMesh, NodeMesh) {
+    fn exact_display(brep: nodecraft_solidcore::Brep) -> (DisplayMesh, NodeMesh) {
         let part = nodecraft_display::ExactPart::singleton(
             nodecraft_display::BodyKey::new(1, 0),
             Arc::new(brep),
@@ -619,13 +617,9 @@ mod tests {
 
     #[test]
     fn cone_apex_keeps_the_evaluated_per_triangle_normals() {
-        use nodecraft_solidcore::solidcore::{math::Point3, primitive::api_primitives as api};
         const BASE: f64 = 10.0;
         const HEIGHT: f64 = 20.0;
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep =
-            api::create_cone(&mut kernel, Point3::new(0.0, 0.0, -HEIGHT / 2.0), BASE, 0.0, HEIGHT)
-                .expect("cone");
+        let brep = crate::test_support::cone_brep([0.0, 0.0, -HEIGHT / 2.0], BASE, 0.0, HEIGHT);
         let (display, evaluated) = exact_display(brep);
         assert_corner_normals_match_evaluated(&display, &evaluated);
 
@@ -674,11 +668,8 @@ mod tests {
 
     #[test]
     fn sphere_pole_keeps_the_evaluated_normals() {
-        use nodecraft_solidcore::solidcore::{math::Point3, primitive::api_primitives as api};
         const RADIUS: f64 = 10.0;
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep =
-            api::create_sphere(&mut kernel, Point3::new(0.0, 0.0, 0.0), RADIUS).expect("sphere");
+        let brep = crate::test_support::sphere_brep([0.0, 0.0, 0.0], RADIUS);
         let (display, evaluated) = exact_display(brep);
         assert_corner_normals_match_evaluated(&display, &evaluated);
 

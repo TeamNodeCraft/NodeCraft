@@ -43,7 +43,7 @@ impl BuiltinNode for Boolean {
                 operands.extend(part.realized_bodies()?);
             }
             let result = ctx.execute_warned(ExactNodeTask::BooleanLists {
-                op: nodecraft_bool::BooleanOp::Union,
+                op: scx_boolean::BooleanOp::Union,
                 a: operands,
                 b: Vec::new(),
             })?;
@@ -197,10 +197,9 @@ mod tests {
     }
 
     fn volume(part: &nodecraft_exact::ExactPart) -> f64 {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
         part.bodies
             .iter()
-            .map(|body| nodecraft_layers::kernel_volume(&mut kernel, &body.brep).expect("volume"))
+            .map(|body| nodecraft_layers::kernel_volume(&body.brep).expect("volume"))
             .sum()
     }
 

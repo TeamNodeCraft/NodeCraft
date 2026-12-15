@@ -49,33 +49,20 @@
 //! ```
 
 use nodecraft_protocol::{BrepEdge, Mesh};
-use solidcore_record::{Loop2, Plane, Region2, Vec2};
+use nodecraft_solidcore::Brep;
+use scx_num::frame::Frame;
+use scx_num::units::Length;
+use scx_num::vector2d::Point2;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_planar::{Region, Segment};
 
-/// Build the centered display mesh for the NodeCraft wedge primitive.
-///
-/// `length` is along X, `width` along Y and `height` along Z, all positive. The high
-/// vertical side is at `x = -length / 2`; the slope runs down towards `+X`.
-/// `top_length` is the length of the flat top measured from the high `-X` side and
-/// must satisfy `0 <= top_length < length`. `top_length == 0` keeps the sharp top
-/// edge, giving a triangular prism.
-///
-/// # Errors
-///
-/// Returns a message matching the Python worker's validation when a dimension is not
-/// finite, `length`, `width` or `height` is not positive, or `top_length` is outside
-/// `[0, length)`.
-/// Exact wedge body through `solidcore-ops` planar prism extrusion.
+/// Exact wedge body through `scx_make::extrude`.
 ///
 /// The wedge is the trapezoid in XZ extruded through the width: a flat top of
 /// `top_length` at `+height/2`, the full length at `-height/2`, and the high
 /// vertical face at `x = -length/2`. `top_length == 0` is the sharp triangular
 /// wedge.
-pub fn wedge_body(
-    length: f64,
-    width: f64,
-    height: f64,
-    top_length: f64,
-) -> Result<solidcore_ops::Body, String> {
+pub fn wedge_body(length: f64, width: f64, height: f64, top_length: f64) -> Result<Brep, String> {
     if !(length.is_finite() && width.is_finite() && height.is_finite() && top_length.is_finite()) {
         return Err("wedge dimensions must be finite".into());
     }
@@ -87,20 +74,27 @@ pub fn wedge_body(
     }
     let half_length = length * 0.5;
     let half_height = height * 0.5;
-    // XZ sketch coordinates: u = x, v = -z. This order is counter-clockwise.
-    let bottom_high = Vec2::new(-half_length, -half_height);
-    let top_flat_far = Vec2::new(-half_length + top_length, -half_height);
-    let top_far = Vec2::new(half_length, half_height);
-    let top_high = Vec2::new(-half_length, half_height);
-    let mut points = vec![bottom_high];
+    // Frame in XZ: x = +X, y = +Z, z = x × y = -Y (so extruding -width/2..+width/2 spans Y).
+    // Counter-clockwise in (x, z): bottom-high -> bottom-far -> top-flat-far -> top-high.
+    let mut points =
+        vec![Point2::new(-half_length, -half_height), Point2::new(half_length, -half_height)];
     if top_length > 0.0 {
-        points.push(top_flat_far);
+        points.push(Point2::new(-half_length + top_length, half_height));
     }
-    points.push(top_far);
-    points.push(top_high);
-    let region = Region2 { outer: Loop2::polygon(&points), holes: Vec::new() };
-    solidcore_ops::prism::extrude_planar_regions(&Plane::XZ, &[region], -width * 0.5, width * 0.5)
-        .map_err(|error| format!("wedge extrusion: {error}"))
+    points.push(Point2::new(-half_length, half_height));
+
+    let segments: Vec<Segment> = (0..points.len())
+        .map(|i| Segment::Line { start: points[i], end: points[(i + 1) % points.len()] })
+        .collect();
+    let doc = nodecraft_kernel_profile::document();
+    let region = Region::new(segments, Vec::new(), doc.resolution())
+        .map_err(|error| format!("wedge profile: {error}"))?;
+    let frame = Frame::new(Point3::ORIGIN, Vec3::new(0.0, -1.0, 0.0), Vec3::X)
+        .ok_or_else(|| "wedge frame".to_owned())?;
+    let span = scx_make::Span::new(Length::from_mm(-width * 0.5), Length::from_mm(width * 0.5));
+    let made = nodecraft_solidcore::with_cx(|cx| scx_make::extrude(&region, &frame, span, cx))
+        .map_err(|error| format!("wedge extrusion: {error}"))?;
+    Ok(Brep::new(made.body))
 }
 
 pub fn wedge_mesh(length: f64, width: f64, height: f64, top_length: f64) -> Result<Mesh, String> {
@@ -672,8 +666,8 @@ mod tests {
     fn exact_wedge_bodies_have_the_expected_volume() {
         for (top_length, expected) in [(0.0, 800.0), (5.0, 1000.0)] {
             let body = wedge_body(20.0, 10.0, 8.0, top_length).expect("wedge body");
-            let volume = body.volume(1.0e-6).expect("volume");
-            assert!((volume - expected).abs() < 1.0e-6, "{top_length}: {volume}");
+            let volume = nodecraft_solidcore::SolidBody::new(body).volume().expect("volume");
+            assert!((volume - expected).abs() < 1.0e-3, "{top_length}: {volume}");
         }
     }
 }

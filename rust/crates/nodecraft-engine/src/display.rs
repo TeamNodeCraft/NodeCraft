@@ -59,7 +59,7 @@ pub struct MeshInstance {
     pub mesh: Arc<Mesh>,
     /// The plan the CPU mesh was evaluated from, when the body has one. The
     /// viewport can evaluate this plan on the GPU; transforms remain separate.
-    pub plan: Option<Arc<solidcore_tess::TessPlan>>,
+    pub plan: Option<Arc<nodecraft_layers::tess::TessPlan>>,
     /// Kernel edge id by record edge index for deriving the CPU mesh from the plan.
     pub plan_edge_ids: Vec<Option<String>>,
     /// Planner diagnostics for this body, when it was just tessellated.
@@ -71,7 +71,7 @@ pub struct MeshInstance {
 /// A body sent to the tessellation worker. The tessellation worker never mutates the B-rep.
 #[derive(Clone, Debug)]
 pub struct MeshBody {
-    pub brep: Arc<nodecraft_solidcore::solidcore::topology::Brep>,
+    pub brep: Arc<nodecraft_solidcore::Brep>,
     pub placement: Placement,
 }
 

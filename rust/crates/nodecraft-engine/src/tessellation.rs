@@ -6,7 +6,6 @@
 //! placement.
 
 use crate::display::{MeshAsset, MeshInstance, MeshKey, MeshRequest, MeshRevision};
-use nodecraft_solidcore::solidcore::kernel::Kernel;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -80,14 +79,7 @@ impl TessellationPool {
                 .name(format!("nodecraft-tessellation-{index}"))
                 .stack_size(nodecraft_kernel_profile::KERNEL_THREAD_STACK)
                 .spawn(move || {
-                    let mut kernel: Kernel = crate::nodecraft_solidcore_kernel();
-                    let mut generation = 0;
                     while let Some(work) = shared.next() {
-                        let current = shared.generation.load(Ordering::Acquire);
-                        if current != generation {
-                            kernel = crate::nodecraft_solidcore_kernel();
-                            generation = current;
-                        }
                         if work.revision.token.is_cancelled() {
                             let _ = work.result.send(MeshResult {
                                 key: work.request.key,
@@ -99,23 +91,12 @@ impl TessellationPool {
                         let started = std::time::Instant::now();
                         let outcome = catch_unwind(AssertUnwindSafe(|| {
                             let tolerance = f64::from_bits(work.request.key.tolerance_bits);
-                            let mut brep = work
-                                .request
-                                .body
-                                .brep
-                                .clone_standing_for_self()
-                                .map_err(|error| format!("display copy: {error}"))?;
+                            let brep = &work.request.body.brep;
                             let tessellated = match work.request.key.preview_detail {
-                                Some(detail) => nodecraft_layers::tessellate_kernel_preview(
-                                    &mut kernel,
-                                    &mut brep,
-                                    detail,
-                                ),
-                                None => nodecraft_layers::tessellate_kernel(
-                                    &mut kernel,
-                                    &mut brep,
-                                    tolerance,
-                                ),
+                                Some(detail) => {
+                                    nodecraft_layers::tessellate_kernel_preview(brep, detail)
+                                }
+                                None => nodecraft_layers::tessellate_kernel(brep, tolerance),
                             };
                             tessellated.map(|display| {
                                 let stats = display.stats.clone();
@@ -140,10 +121,7 @@ impl TessellationPool {
                                 }
                             }
                             Ok(Err(error)) => Err(error),
-                            Err(_) => {
-                                kernel = crate::nodecraft_solidcore_kernel();
-                                Err("tessellation worker panicked".into())
-                            }
+                            Err(_) => Err("tessellation worker panicked".into()),
                         };
                         if std::env::var_os("NODECRAFT_TIMELINE").is_some() {
                             eprintln!(

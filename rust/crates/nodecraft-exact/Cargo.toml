@@ -7,4 +7,9 @@ license.workspace = true
 
 [dependencies]
 nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
-solidcore = { workspace = true }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+scx-brep = { workspace = true }
+scx-num = { workspace = true }
+
+[dev-dependencies]
+scx-make = { workspace = true }

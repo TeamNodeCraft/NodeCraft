@@ -20,7 +20,7 @@ pub use nodecraft_exact::{Affine3, BodyKey, DisplayTransform, ExactBody, ExactPa
 #[derive(Clone, Debug)]
 pub struct PlanInstance {
     pub target: String,
-    pub plan: Arc<solidcore_tess::TessPlan>,
+    pub plan: Arc<nodecraft_layers::tess::TessPlan>,
     /// sRGB colour by B-rep face index, from the display mesh's face groups.
     pub face_colors: Vec<[f32; 3]>,
     /// Stable identity of this body *instance*, used to seed face colours.
@@ -127,7 +127,7 @@ pub const fn default_quality() -> DisplayQuality {
 /// re-planning.
 #[derive(Clone, Debug)]
 pub struct CachedBodyPlan {
-    pub plan: Arc<solidcore_tess::TessPlan>,
+    pub plan: Arc<nodecraft_layers::tess::TessPlan>,
     /// Kernel edge id by record edge index.
     pub edge_ids: Vec<Option<String>>,
     /// The one class per plan edge, derived once with the plan.
@@ -186,7 +186,7 @@ impl PlanCache {
         &mut self,
         body: BodyKey,
         quality: DisplayQuality,
-        plan: Arc<solidcore_tess::TessPlan>,
+        plan: Arc<nodecraft_layers::tess::TessPlan>,
         edge_ids: Vec<Option<String>>,
         edge_classes: Vec<nodecraft_layers::PlanEdgeClass>,
         stats: nodecraft_layers::TessStats,
@@ -217,21 +217,15 @@ impl PlanCache {
     }
 }
 
-/// Plan one immutable body. The caller owns the kernel mutation required by the
-/// upstream planner; this function only selects quality and stores the result.
+/// Plan one immutable body.
 pub fn tessellate_body(
-    kernel: &mut nodecraft_solidcore::solidcore::kernel::Kernel,
-    brep: &Arc<nodecraft_solidcore::solidcore::topology::Brep>,
+    brep: &Arc<nodecraft_solidcore::Brep>,
     quality: DisplayQuality,
 ) -> Result<nodecraft_layers::TessDisplay, String> {
-    let mut copy =
-        brep.clone_standing_for_self().map_err(|error| format!("display copy: {error}"))?;
     match quality {
-        DisplayQuality::Full(tolerance) => {
-            nodecraft_layers::tessellate_kernel(kernel, &mut copy, tolerance)
-        }
+        DisplayQuality::Full(tolerance) => nodecraft_layers::tessellate_kernel(brep, tolerance),
         DisplayQuality::Preview(detail) => {
-            nodecraft_layers::tessellate_kernel_preview(kernel, &mut copy, detail)
+            nodecraft_layers::tessellate_kernel_preview(brep, detail)
         }
     }
 }
@@ -380,7 +374,7 @@ fn export_options(values: &serde_json::Value) -> Result<nodecraft_step::StepExpo
 
 /// Mesh one standalone B-rep through the display service.
 pub fn mesh_brep(
-    brep: &std::sync::Arc<nodecraft_solidcore::solidcore::topology::Brep>,
+    brep: &std::sync::Arc<nodecraft_solidcore::Brep>,
     quality: DisplayQuality,
     cache: &mut PlanCache,
 ) -> Result<nodecraft_protocol::Mesh, String> {
@@ -548,25 +542,17 @@ pub fn apply_placement(mesh: &mut nodecraft_protocol::Mesh, placement: &Placemen
     }
 }
 
-fn brep_face_colours(
-    brep: &nodecraft_solidcore::solidcore::topology::Brep,
-    count: usize,
-) -> Vec<[f32; 3]> {
-    use nodecraft_solidcore::solidcore::error::EntityRef;
-    use nodecraft_solidcore::solidcore::geom::attribute::AttributeValue;
-    const LOOK_COLOR_ATTRIBUTE: u64 = 100;
+fn brep_face_colours(brep: &nodecraft_solidcore::Brep, count: usize) -> Vec<[f32; 3]> {
     let mut colours = vec![[0.17, 0.18, 0.195]; count];
-    for (position, &face) in brep.face_list().iter().enumerate() {
-        let Some(attribute) = brep.find_attribute(EntityRef::Face(face), LOOK_COLOR_ATTRIBUTE)
-        else {
-            continue;
-        };
-        let (AttributeValue::Color(color) | AttributeValue::Vector3d(color)) = attribute.value()
-        else {
-            continue;
-        };
-        if let Some(slot) = colours.get_mut(position) {
-            *slot = [color.x as f32, color.y as f32, color.z as f32];
+    let face_colors = brep.face_colors();
+    if face_colors.is_empty() {
+        return colours;
+    }
+    for (position, face) in brep.faces().enumerate() {
+        if let Some(&color) = face_colors.get(&face.id())
+            && let Some(slot) = colours.get_mut(position)
+        {
+            *slot = color;
         }
     }
     colours
@@ -643,7 +629,6 @@ pub fn plan_part_with_qualities(
             for chunk in misses.chunks(chunk) {
                 handles.push(scope.spawn(
                     move || -> Result<Vec<(BodyKey, DisplayQuality, CachedBodyPlan)>, String> {
-                        let mut kernel = nodecraft_solidcore::kernel::kernel();
                         let mut out = Vec::with_capacity(chunk.len());
                         for (quality, indices) in chunk {
                             let Some(index) = indices.first() else { continue };
@@ -655,7 +640,6 @@ pub fn plan_part_with_qualities(
                                 }
                             };
                             let data = nodecraft_layers::plan_kernel(
-                                &mut kernel,
                                 body.brep.as_ref(),
                                 tolerance,
                                 detail,
@@ -801,7 +785,6 @@ fn mesh_part_impl(
     cache: &mut PlanCache,
     include_features: bool,
 ) -> Result<PartDisplay, String> {
-    let mut kernel = nodecraft_solidcore::kernel::kernel();
     let mut meshes = Vec::new();
     let mut plans = Vec::new();
     let mut feature_plans = Vec::new();
@@ -818,7 +801,7 @@ fn mesh_part_impl(
             None => {
                 // `tessellate_body` already evaluated the plan into its display
                 // mesh. Do not call `evaluate_plan` a second time on a miss.
-                let display = tessellate_body(&mut kernel, &body.brep, quality)?;
+                let display = tessellate_body(&body.brep, quality)?;
                 cache.insert(
                     body.key,
                     quality,
@@ -863,20 +846,19 @@ fn mesh_part_impl(
 }
 
 fn blend_feature_plan(
-    brep: &nodecraft_solidcore::solidcore::topology::Brep,
-    plan: &std::sync::Arc<solidcore_tess::TessPlan>,
+    brep: &nodecraft_solidcore::Brep,
+    plan: &std::sync::Arc<nodecraft_layers::tess::TessPlan>,
     placement: &Placement,
     body: u64,
 ) -> Option<PlanInstance> {
-    use nodecraft_solidcore::solidcore::blend::definition_check::blend_face_marks;
-    let marked = blend_face_marks(brep).ok()?;
+    let marked = brep.blend_marks();
     if marked.is_empty() {
         return None;
     }
-    let face_list = brep.face_list();
-    let selected: std::collections::BTreeSet<usize> = marked
-        .iter()
-        .filter_map(|face| face_list.iter().position(|candidate| *candidate == face.face))
+    let selected: std::collections::BTreeSet<usize> = brep
+        .faces()
+        .enumerate()
+        .filter_map(|(pos, face)| marked.contains_key(&face.id()).then_some(pos))
         .collect();
     if selected.is_empty() || selected.iter().any(|index| *index >= plan.faces.len()) {
         return None;
@@ -897,24 +879,17 @@ fn blend_feature_plan(
     })
 }
 
-fn apply_brep_face_colors(
-    brep: &nodecraft_solidcore::solidcore::topology::Brep,
-    mesh: &mut nodecraft_protocol::Mesh,
-) {
-    use nodecraft_solidcore::solidcore::error::EntityRef;
-    use nodecraft_solidcore::solidcore::geom::attribute::AttributeValue;
-    const LOOK_COLOR_ATTRIBUTE: u64 = 100;
+fn apply_brep_face_colors(brep: &nodecraft_solidcore::Brep, mesh: &mut nodecraft_protocol::Mesh) {
+    let face_colors = brep.face_colors();
+    if face_colors.is_empty() {
+        mesh.face_colors.clear();
+        return;
+    }
     let mut by_face = std::collections::BTreeMap::new();
-    for (position, &face) in brep.face_list().iter().enumerate() {
-        let Some(attribute) = brep.find_attribute(EntityRef::Face(face), LOOK_COLOR_ATTRIBUTE)
-        else {
-            continue;
-        };
-        let (AttributeValue::Color(color) | AttributeValue::Vector3d(color)) = attribute.value()
-        else {
-            continue;
-        };
-        by_face.insert(position, [color.x as f32, color.y as f32, color.z as f32]);
+    for (position, face) in brep.faces().enumerate() {
+        if let Some(&color) = face_colors.get(&face.id()) {
+            by_face.insert(position, color);
+        }
     }
     if by_face.is_empty() {
         mesh.face_colors.clear();
@@ -933,25 +908,76 @@ fn apply_brep_face_colors(
         .collect();
 }
 
+/// Exact B-rep fixtures for the display tests, built through `scx-make` (the
+/// same constructors the engine's primitive nodes use). Lengths are mm.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use nodecraft_solidcore::{Brep, with_cx};
+    use scx_num::frame::Frame;
+    use scx_num::units::Length;
+    use scx_num::vector3d::{Point3, Vec3};
+
+    fn frame_at(origin: [f64; 3]) -> Frame {
+        Frame::new(Point3::new(origin[0], origin[1], origin[2]), Vec3::Z, Vec3::X)
+            .expect("test frame")
+    }
+
+    /// Box with its minimum corner at `min` and the given edge lengths.
+    pub fn box_brep(min: [f64; 3], size: [f64; 3]) -> Brep {
+        let frame = frame_at(min);
+        let made =
+            with_cx(|cx| scx_make::block(&frame, size.map(Length::from_mm), cx)).expect("box");
+        Brep::new(made.body)
+    }
+
+    /// Sphere of `radius` centred on the origin.
+    pub fn sphere_brep(radius: f64) -> Brep {
+        let made = with_cx(|cx| scx_make::sphere(&Frame::WORLD, Length::from_mm(radius), cx))
+            .expect("sphere");
+        Brep::new(made.body)
+    }
+
+    /// Cylinder on +Z with its base centre at `base`.
+    pub fn cylinder_brep(base: [f64; 3], radius: f64, height: f64) -> Brep {
+        let made = with_cx(|cx| {
+            scx_make::cylinder(
+                &frame_at(base),
+                Length::from_mm(radius),
+                Length::from_mm(height),
+                cx,
+            )
+        })
+        .expect("cylinder");
+        Brep::new(made.body)
+    }
+
+    /// Cone on +Z with its base centre at `base`.
+    pub fn cone_brep(base: [f64; 3], bottom_radius: f64, top_radius: f64, height: f64) -> Brep {
+        let made = with_cx(|cx| {
+            scx_make::cone(
+                &frame_at(base),
+                [Length::from_mm(bottom_radius), Length::from_mm(top_radius)],
+                Length::from_mm(height),
+                cx,
+            )
+        })
+        .expect("cone");
+        Brep::new(made.body)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{box_brep, cone_brep, cylinder_brep, sphere_brep};
 
-    fn plan() -> Arc<solidcore_tess::TessPlan> {
-        Arc::new(solidcore_tess::TessPlan::default())
+    fn plan() -> Arc<nodecraft_layers::tess::TessPlan> {
+        Arc::new(nodecraft_layers::tess::TessPlan::default())
     }
 
     #[test]
     fn export_step_writes_exact_breps_without_display_state() {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep = nodecraft_solidcore::solidcore::primitive::api_primitives::create_box(
-            &mut kernel,
-            nodecraft_solidcore::solidcore::math::Point3::new(-1.0, -1.0, -1.0),
-            2.0,
-            2.0,
-            2.0,
-        )
-        .expect("box");
+        let brep = box_brep([-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]);
         let part = ExactPart {
             bodies: vec![ExactBody {
                 key: BodyKey::new(0, 0),
@@ -967,21 +993,10 @@ mod tests {
 
     #[test]
     fn marked_blend_faces_produce_a_feature_only_plan() {
-        use nodecraft_solidcore::solidcore::blend::definition_check::{
-            BlendFaceKind, MadeBlendFace, mark_blend_faces,
-        };
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let mut brep = nodecraft_solidcore::solidcore::primitive::api_primitives::create_box(
-            &mut kernel,
-            nodecraft_solidcore::solidcore::math::Point3::new(-1.0, -1.0, -1.0),
-            2.0,
-            2.0,
-            2.0,
-        )
-        .expect("box");
-        let face = brep.face_list()[0];
-        mark_blend_faces(&mut brep, &[MadeBlendFace { face, kind: BlendFaceKind::Round }])
-            .expect("mark");
+        use nodecraft_solidcore::BlendFaceKind;
+        let brep = box_brep([-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]);
+        let face = brep.faces().next().expect("box has faces").id();
+        let brep = brep.with_added_blend_marks([(face, BlendFaceKind::Round)]);
         let part = ExactPart {
             bodies: vec![ExactBody {
                 key: BodyKey::new(0, 0),
@@ -998,15 +1013,7 @@ mod tests {
 
     #[test]
     fn export_quality_has_its_own_plan_key_and_topology_check() {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep = nodecraft_solidcore::solidcore::primitive::api_primitives::create_box(
-            &mut kernel,
-            nodecraft_solidcore::solidcore::math::Point3::new(-1.0, -1.0, -1.0),
-            2.0,
-            2.0,
-            2.0,
-        )
-        .expect("box");
+        let brep = box_brep([-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]);
         let part = ExactPart {
             bodies: vec![ExactBody {
                 key: BodyKey::new(0, 0),
@@ -1027,15 +1034,7 @@ mod tests {
 
     #[test]
     fn mesh_part_meshes_an_exact_brep_without_a_graph() {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep = nodecraft_solidcore::solidcore::primitive::api_primitives::create_box(
-            &mut kernel,
-            nodecraft_solidcore::solidcore::math::Point3::new(-1.0, -1.0, -1.0),
-            2.0,
-            2.0,
-            2.0,
-        )
-        .expect("box");
+        let brep = box_brep([-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]);
         let part = ExactPart {
             bodies: vec![ExactBody {
                 key: BodyKey::new(0, 0),
@@ -1052,15 +1051,7 @@ mod tests {
 
     #[test]
     fn instances_of_one_body_share_one_plan() {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep = nodecraft_solidcore::solidcore::primitive::api_primitives::create_box(
-            &mut kernel,
-            nodecraft_solidcore::solidcore::math::Point3::new(-1.0, -1.0, -1.0),
-            2.0,
-            2.0,
-            2.0,
-        )
-        .expect("box");
+        let brep = box_brep([-1.0, -1.0, -1.0], [2.0, 2.0, 2.0]);
         let key = BodyKey::new(7, 0);
         let brep = std::sync::Arc::new(brep);
         let part = ExactPart {
@@ -1099,15 +1090,7 @@ mod tests {
 
     #[test]
     fn per_body_quality_drives_surface_and_edge_polylines() {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep = Arc::new(
-            nodecraft_solidcore::solidcore::primitive::api_primitives::create_sphere(
-                &mut kernel,
-                nodecraft_solidcore::solidcore::math::Point3::new(0.0, 0.0, 0.0),
-                10.0,
-            )
-            .expect("sphere"),
-        );
+        let brep = Arc::new(sphere_brep(10.0));
         let fine = BodyKey::new(1, 0);
         let coarse = BodyKey::new(2, 0);
         let part = ExactPart {
@@ -1174,15 +1157,7 @@ mod tests {
 
     #[test]
     fn plan_instances_and_meshes_carry_the_tessellation_edge_classes() {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep = nodecraft_solidcore::solidcore::primitive::api_primitives::create_cone(
-            &mut kernel,
-            nodecraft_solidcore::solidcore::math::Point3::new(0.0, 0.0, -20.0),
-            20.0,
-            0.0,
-            40.0,
-        )
-        .expect("cone");
+        let brep = cone_brep([0.0, 0.0, -20.0], 20.0, 0.0, 40.0);
         let part = ExactPart {
             bodies: vec![ExactBody {
                 key: BodyKey::new(4, 0),
@@ -1215,14 +1190,7 @@ mod tests {
 
     #[test]
     fn repeated_quality_reuses_the_cached_plan_and_counts_hits() {
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep = nodecraft_solidcore::solidcore::primitive::api_primitives::create_cylinder(
-            &mut kernel,
-            nodecraft_solidcore::solidcore::math::Point3::new(0.0, 0.0, 0.0),
-            10.0,
-            20.0,
-        )
-        .expect("cylinder");
+        let brep = cylinder_brep([0.0, 0.0, 0.0], 10.0, 20.0);
         let part = ExactPart {
             bodies: vec![ExactBody {
                 key: BodyKey::new(3, 0),

@@ -3,17 +3,20 @@ name = "nodecraft-layers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Adapters onto the upstream solidcore record/ops/tess layers"
+description = "Adapters from the scx tessellation/ops layers into NodeCraft protocol and GPU display plans"
 
 [dependencies]
 nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
 nodecraft-protocol = { path = "../nodecraft-protocol" }
-solidcore = { workspace = true }
-solidcore-convert = { workspace = true }
-solidcore-record = { workspace = true }
-solidcore-ops = { workspace = true }
-solidcore-tess = { workspace = true }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+scx-boolean = { workspace = true }
+scx-brep = { workspace = true }
+scx-mass = { workspace = true }
+scx-num = { workspace = true }
+scx-tess = { workspace = true }
+scx-tess-model = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
 flate2 = "1.1"
+scx-make = { workspace = true }

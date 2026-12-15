@@ -28,7 +28,7 @@ pub(crate) fn node_cache_is_fresh(node: &Node) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct EngineCache {
-    breps: HashMap<CacheKey, Arc<nodecraft_solidcore::solidcore::topology::Brep>>,
+    breps: HashMap<CacheKey, Arc<nodecraft_solidcore::Brep>>,
     brep_order: std::collections::VecDeque<CacheKey>,
     brep_bytes: usize,
     brep_limit: usize,
@@ -107,18 +107,11 @@ impl EngineCache {
     }
 
     #[must_use]
-    pub fn brep(
-        &self,
-        key: &CacheKey,
-    ) -> Option<Arc<nodecraft_solidcore::solidcore::topology::Brep>> {
+    pub fn brep(&self, key: &CacheKey) -> Option<Arc<nodecraft_solidcore::Brep>> {
         self.breps.get(key).cloned()
     }
 
-    pub fn insert_brep(
-        &mut self,
-        key: CacheKey,
-        brep: Arc<nodecraft_solidcore::solidcore::topology::Brep>,
-    ) {
+    pub fn insert_brep(&mut self, key: CacheKey, brep: Arc<nodecraft_solidcore::Brep>) {
         if !Self::accepts_writes() {
             return;
         }
@@ -296,11 +289,8 @@ pub(crate) fn import_cache_key(content_hash: &str, options: &str) -> (String, St
     )
 }
 
-fn brep_bytes(brep: &nodecraft_solidcore::solidcore::topology::Brep) -> usize {
-    brep.face_list().len() * 1024
-        + brep.edge_list().len() * 512
-        + brep.vertex_list().len() * 128
-        + 4096
+fn brep_bytes(brep: &nodecraft_solidcore::Brep) -> usize {
+    brep.faces().len() * 1024 + brep.edges().len() * 512 + brep.vertices().len() * 128 + 4096
 }
 
 #[cfg(test)]

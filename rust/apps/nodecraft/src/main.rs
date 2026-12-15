@@ -35,6 +35,8 @@ mod ui_shape;
 #[cfg(test)]
 mod edit_overhead;
 mod inspector;
+#[cfg(test)]
+mod test_support;
 mod view_navigator;
 mod viewer_gizmo;
 mod viewport;

@@ -2716,17 +2716,7 @@ mod tests {
         let evaluation = evaluation.expect("exact fillet evaluation");
         assert!(evaluation.node_errors.is_empty(), "{:?}", evaluation.node_errors);
         let part = evaluation.exact_parts.get("fillet").expect("fillet exact part");
-        let marked: usize = part
-            .bodies
-            .iter()
-            .map(|body| {
-                nodecraft_solidcore::solidcore::blend::definition_check::blend_face_marks(
-                    body.brep.as_ref(),
-                )
-                .expect("blend marks")
-                .len()
-            })
-            .sum();
+        let marked: usize = part.bodies.iter().map(|body| body.brep.blend_marks().len()).sum();
         assert!(marked > 0, "the fillet must mark the faces it made");
         let snapshot = build_display(&evaluation, None, Some("box"), Some("fillet"));
         assert_eq!(

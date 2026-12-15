@@ -9,10 +9,8 @@ members = [
   "crates/nodecraft-worker",
   "crates/nodecraft-engine",
   "crates/nodecraft-display",
-  "crates/nodecraft-ops",
   "crates/nodecraft-mesh",
   "crates/nodecraft-layers",
-  "crates/nodecraft-sweep",
   "crates/nodecraft-search",
   "crates/nodecraft-macos",
   "crates/nodecraft-expr",
@@ -22,9 +20,7 @@ members = [
   "crates/nodecraft-solidcore",
   "crates/nodecraft-kernel-profile",
   "crates/nodecraft-wedge",
-  "crates/nodecraft-bool",
   "crates/nodecraft-extrude",
-  "crates/nodecraft-blend",
   "crates/nodecraft-step",
   "crates/nodecraft-cli",
 ]
@@ -51,30 +47,37 @@ license = "MIT OR Apache-2.0"
 serde = { version = "1", features = ["derive"] }
 rayon = "1"
 serde_json = "1"
-solidcore = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 solidcore-record = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
-solidcore-convert = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
-solidcore-tess = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
-solidcore-ops = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
+
+# scx kernel (layered refactor of solidcore)
+scx-num = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-algo = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-nurbs = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-nurbs-surface = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-curve = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-surface = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-planar = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-brep = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-record = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-make = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-boolean = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-blend = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-offset = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-local = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-taper = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-stitch = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-repair = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-check = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-bodyq = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-mass = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-tess = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-tess-model = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-step = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-p21 = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-cadir = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-import-sc = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
 # cadmpeg (CADIR) is pinned to exactly the versions and features SolidCraft pins.
 cadmpeg-core = "=0.6.12"
 cadmpeg-ir = "=0.6.12"
 cadmpeg-registry = { version = "=0.6.12", default-features = false, features = ["fcstd", "rhino", "step", "usd"] }
-cadmpeg-codec-step = "=0.6.12"
-# solidcore-cadir is in the pinned revision: SolidCraft PR 16906 merged, so the
-# crate now comes from the same git pin as the rest of the kernel and only the
-# ops seam remains local. See docs/solidcore-sync.md.
-solidcore-cadir = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
-
-
-# Run scripts/setup-solidcore-seam.sh first; it creates the local seam checkout.
-# The private build reads these packages from that seam. The public snapshot
-# exporter rewrites the paths to ../vendor/solidcore/ and vendors the crates.
-[patch."https://github.com/tangency-labs/solidcraft"]
-solidcore = { path = "../vendor/solidcore/crates/solidcore" }
-solidcore-record = { path = "../vendor/solidcore/crates/solidcore-record" }
-solidcore-convert = { path = "../vendor/solidcore/crates/solidcore-convert" }
-solidcore-tess = { path = "../vendor/solidcore/crates/solidcore-tess" }
-solidcore-ops = { path = "../vendor/solidcore/crates/solidcore-ops" }
-solidcore-cadir = { path = "../vendor/solidcore/crates/solidcore-cadir" }

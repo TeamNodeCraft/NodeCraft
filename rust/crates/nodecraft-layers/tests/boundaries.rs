@@ -77,30 +77,11 @@ fn app_does_not_depend_on_upstream_layer_crates_directly() {
 
 /// Where `solidcore_ops` may still be named outside `nodecraft-ops`, and why. Each entry is
 /// a promise to add an `OpsSession` method, not a permanent exemption.
-const SOLIDCORE_OPS_EXCEPTIONS: &[(&str, &str)] = &[
-    (
-        "crates/nodecraft-layers",
-        "record-first adapters: record conversion, the record-body shell/offset/Boolean \
+const SOLIDCORE_OPS_EXCEPTIONS: &[(&str, &str)] = &[(
+    "crates/nodecraft-layers",
+    "record-first adapters: record conversion, the record-body shell/offset/Boolean \
          helpers and the ops body/volume bridge have no OpsSession form yet",
-    ),
-    (
-        "crates/nodecraft-step",
-        "the cadmpeg adapter's pcurve Trims implementation and export round-trip volume are \
-         upstream record API, not operations",
-    ),
-    (
-        "crates/nodecraft-sweep",
-        "sweep loft returns an ops Body and Error; it needs an OpsSession::loft",
-    ),
-    (
-        "crates/nodecraft-wedge",
-        "the wedge extrudes through ops' prism family; it needs an OpsSession method",
-    ),
-    (
-        "crates/nodecraft-extrude",
-        "a dev-dependency: the extrusion volume is pinned against ops' prism in a test",
-    ),
-];
+)];
 
 fn source_relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
@@ -256,6 +237,10 @@ fn the_old_step_route_is_not_named() {
                 continue;
             }
             let before = index.checked_sub(1).map(|at| bytes[at]);
+            // `scx-p21` is the scx parser crate, the route that replaced it.
+            if text[..index].ends_with("scx-") {
+                continue;
+            }
             if before.is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_') {
                 offenders.push(format!("{path}: p21"));
             }

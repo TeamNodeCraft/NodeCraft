@@ -6,18 +6,16 @@ license.workspace = true
 
 [dependencies]
 nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
-solidcore = { workspace = true }
-solidcore-record = { workspace = true }
-solidcore-convert = { workspace = true }
-solidcore-ops = { workspace = true }
-solidcore-cadir = { workspace = true }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+scx-brep = { workspace = true }
+scx-mass = { workspace = true }
+scx-num = { workspace = true }
+scx-p21 = { workspace = true }
+scx-step = { workspace = true }
+scx-surface = { workspace = true }
 cadmpeg-core = { workspace = true }
 cadmpeg-ir = { workspace = true }
 cadmpeg-registry = { workspace = true }
-cadmpeg-codec-step = { workspace = true }
 
 [dev-dependencies]
-nodecraft-ops = { path = "../nodecraft-ops" }
-solidcore = { workspace = true }
-cadmpeg-ir = { workspace = true }
-cadmpeg-codec-step = { workspace = true }
+scx-make = { workspace = true }

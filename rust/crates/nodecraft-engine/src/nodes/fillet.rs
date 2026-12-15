@@ -82,7 +82,7 @@ mod tests {
         .expect("fillet request")
     }
 
-    fn volume(brep: &nodecraft_solidcore::solidcore::topology::Brep) -> f64 {
+    fn volume(brep: &nodecraft_solidcore::Brep) -> f64 {
         let record = nodecraft_step::record_of_brep(brep).expect("brep record");
         nodecraft_step::record_volume(&record).expect("brep volume")
     }

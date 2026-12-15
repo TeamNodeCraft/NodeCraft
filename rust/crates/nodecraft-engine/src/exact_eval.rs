@@ -7,7 +7,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
     pub(crate) fn cached_primitive_brep_arc(
         &mut self,
         node: &Node,
-    ) -> Result<Arc<nodecraft_solidcore::solidcore::topology::Brep>, String> {
+    ) -> Result<Arc<nodecraft_solidcore::Brep>, String> {
         if let Some(brep) = self.breps.get(&node.id) {
             return Ok(brep.clone());
         }
@@ -40,7 +40,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
     pub(crate) fn cached_primitive_brep(
         &mut self,
         node: &Node,
-    ) -> Result<nodecraft_solidcore::solidcore::topology::Brep, String> {
+    ) -> Result<nodecraft_solidcore::Brep, String> {
         let brep = self.cached_primitive_brep_arc(node)?;
         snapshot_brep(&brep)
     }
@@ -199,7 +199,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
             };
             let source = link.from.clone();
             let value = if let Some(shape) = self.breps.get(&source) {
-                Some(NodeOutput::Shape(nodecraft_ops::SolidBody::from_arc(shape.clone())))
+                Some(NodeOutput::Shape(nodecraft_solidcore::SolidBody::from_arc(shape.clone())))
             } else if let Some(part) = self.parts.get(&source) {
                 Some(NodeOutput::Part(part.clone()))
             } else if let Some(sketch) = self.sketches.get(&source) {
@@ -369,7 +369,7 @@ fn fusable_union(index: &RequestIndex<'_>, id: &str, parent: &str) -> bool {
     if !index.outgoing(id).any(|link| link.to == parent) {
         return false;
     }
-    matches!(crate::boolean_mode(&node.values), Ok((nodecraft_bool::BooleanOp::Union, false)))
+    matches!(crate::boolean_mode(&node.values), Ok((scx_boolean::BooleanOp::Union, false)))
 }
 
 /// The leaf operands of a run of Union nodes ending at `start`, in the order a node-by-node
@@ -402,10 +402,8 @@ pub(crate) fn union_run_intermediates(
         {
             continue;
         }
-        if !matches!(
-            crate::boolean_mode(&node.values),
-            Ok((nodecraft_bool::BooleanOp::Union, false))
-        ) {
+        if !matches!(crate::boolean_mode(&node.values), Ok((scx_boolean::BooleanOp::Union, false)))
+        {
             continue;
         }
         let mut readers = index.outgoing(&node.id);
@@ -421,7 +419,7 @@ pub(crate) fn union_run_intermediates(
             || !matches!(parent.node_type.as_str(), "boolean" | "fuse")
             || !matches!(
                 crate::boolean_mode(&parent.values),
-                Ok((nodecraft_bool::BooleanOp::Union, false))
+                Ok((scx_boolean::BooleanOp::Union, false))
             )
         {
             continue;

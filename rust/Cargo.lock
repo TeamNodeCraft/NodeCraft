@@ -245,7 +245,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "x11rb",
 ]
 
@@ -972,9 +972,9 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "constant_time_eq"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9eb6feb175df65d0a3ccd3e73484e940d0ac664e8034f0519fd49a93db3071d9"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
@@ -1232,16 +1232,6 @@ name = "dyn-clone"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
-
-[[package]]
-name = "earcutr"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afc28d89ac6cb489f679fcf51aaa62b4667bb0fb73a30f1d4d23949069707c07"
-dependencies = [
- "itertools 0.14.0",
- "num-traits",
-]
 
 [[package]]
 name = "ecolor"
@@ -1531,7 +1521,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2891,35 +2881,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nodecraft-blend"
-version = "0.0.1"
-dependencies = [
- "earcutr",
- "nodecraft-bool",
- "nodecraft-layers",
- "nodecraft-node-contract",
- "nodecraft-ops",
- "nodecraft-protocol",
- "nodecraft-solidcore",
- "serde_json",
- "solidcore",
- "solidcore-convert",
- "solidcore-record",
-]
-
-[[package]]
-name = "nodecraft-bool"
-version = "0.0.1"
-dependencies = [
- "nodecraft-kernel-profile",
- "nodecraft-layers",
- "nodecraft-protocol",
- "nodecraft-solidcore",
- "serde_json",
- "solidcore",
-]
-
-[[package]]
 name = "nodecraft-cli"
 version = "0.0.1"
 dependencies = [
@@ -2953,9 +2914,9 @@ dependencies = [
  "nodecraft-protocol",
  "nodecraft-solidcore",
  "nodecraft-step",
+ "scx-make",
+ "scx-num",
  "serde_json",
- "solidcore-convert",
- "solidcore-tess",
 ]
 
 [[package]]
@@ -2973,8 +2934,6 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
- "nodecraft-blend",
- "nodecraft-bool",
  "nodecraft-display",
  "nodecraft-exact",
  "nodecraft-extrude",
@@ -2983,18 +2942,22 @@ dependencies = [
  "nodecraft-layers",
  "nodecraft-mesh",
  "nodecraft-node-contract",
- "nodecraft-ops",
  "nodecraft-protocol",
  "nodecraft-solidcore",
  "nodecraft-step",
- "nodecraft-sweep",
  "nodecraft-wedge",
  "rayon",
+ "scx-blend",
+ "scx-boolean",
+ "scx-brep",
+ "scx-make",
+ "scx-num",
+ "scx-offset",
+ "scx-planar",
+ "scx-surface",
  "serde_json",
  "sha2 0.11.1",
- "solidcore-convert",
  "solidcore-record",
- "solidcore-tess",
  "solidcraft-geom",
  "solidcraft-sketch",
 ]
@@ -3004,7 +2967,10 @@ name = "nodecraft-exact"
 version = "0.0.1"
 dependencies = [
  "nodecraft-kernel-profile",
- "solidcore",
+ "nodecraft-solidcore",
+ "scx-brep",
+ "scx-make",
+ "scx-num",
 ]
 
 [[package]]
@@ -3018,12 +2984,16 @@ dependencies = [
 name = "nodecraft-extrude"
 version = "0.0.1"
 dependencies = [
+ "nodecraft-kernel-profile",
  "nodecraft-layers",
  "nodecraft-protocol",
- "serde_json",
- "solidcore",
- "solidcore-ops",
- "solidcore-record",
+ "nodecraft-solidcore",
+ "scx-brep",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-planar",
+ "scx-surface",
 ]
 
 [[package]]
@@ -3038,7 +3008,7 @@ dependencies = [
 name = "nodecraft-kernel-profile"
 version = "0.0.1"
 dependencies = [
- "solidcore",
+ "scx-brep",
 ]
 
 [[package]]
@@ -3048,12 +3018,15 @@ dependencies = [
  "flate2",
  "nodecraft-kernel-profile",
  "nodecraft-protocol",
+ "nodecraft-solidcore",
+ "scx-boolean",
+ "scx-brep",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-tess",
+ "scx-tess-model",
  "serde_json",
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
- "solidcore-tess",
 ]
 
 [[package]]
@@ -3070,14 +3043,15 @@ dependencies = [
 name = "nodecraft-mesh"
 version = "0.0.1"
 dependencies = [
+ "nodecraft-exact",
  "nodecraft-kernel-profile",
  "nodecraft-layers",
  "nodecraft-protocol",
+ "nodecraft-solidcore",
  "nodecraft-step",
+ "scx-make",
+ "scx-num",
  "serde_json",
- "solidcore",
- "solidcore-convert",
- "solidcore-record",
 ]
 
 [[package]]
@@ -3103,19 +3077,6 @@ version = "0.0.1"
 dependencies = [
  "nodecraft-protocol",
  "serde_json",
-]
-
-[[package]]
-name = "nodecraft-ops"
-version = "0.0.1"
-dependencies = [
- "nodecraft-bool",
- "nodecraft-kernel-profile",
- "nodecraft-layers",
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
 ]
 
 [[package]]
@@ -3148,42 +3109,61 @@ name = "nodecraft-solidcore"
 version = "0.0.1"
 dependencies = [
  "nodecraft-kernel-profile",
- "nodecraft-protocol",
- "solidcore",
+ "scx-algo",
+ "scx-blend",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-cadir",
+ "scx-check",
+ "scx-curve",
+ "scx-import-sc",
+ "scx-local",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-offset",
+ "scx-planar",
+ "scx-record",
+ "scx-repair",
+ "scx-step",
+ "scx-stitch",
+ "scx-surface",
+ "scx-taper",
+ "scx-tess",
+ "scx-tess-model",
 ]
 
 [[package]]
 name = "nodecraft-step"
 version = "0.0.1"
 dependencies = [
- "cadmpeg-codec-step",
  "cadmpeg-core",
  "cadmpeg-ir",
  "cadmpeg-registry",
  "nodecraft-kernel-profile",
- "nodecraft-ops",
- "solidcore",
- "solidcore-cadir",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
-]
-
-[[package]]
-name = "nodecraft-sweep"
-version = "0.0.1"
-dependencies = [
- "solidcore-ops",
- "solidcore-record",
+ "nodecraft-solidcore",
+ "scx-brep",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-p21",
+ "scx-step",
+ "scx-surface",
 ]
 
 [[package]]
 name = "nodecraft-wedge"
 version = "0.0.1"
 dependencies = [
+ "nodecraft-kernel-profile",
  "nodecraft-protocol",
- "solidcore-ops",
- "solidcore-record",
+ "nodecraft-solidcore",
+ "scx-make",
+ "scx-num",
+ "scx-planar",
 ]
 
 [[package]]
@@ -4577,7 +4557,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4652,6 +4632,488 @@ dependencies = [
  "memmap2",
  "smithay-client-toolkit 0.19.2",
  "tiny-skia",
+]
+
+[[package]]
+name = "scx-algo"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-num",
+]
+
+[[package]]
+name = "scx-blend"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-local",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-bodyq"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-brep",
+ "scx-curve",
+ "scx-forms",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-surface",
+ "scx-teeth",
+]
+
+[[package]]
+name = "scx-boolean"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-bodyq",
+ "scx-brep",
+ "scx-curve",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-brep"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-cadir"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-brep",
+ "scx-cadir-model",
+ "scx-check",
+ "scx-curve",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-p21",
+ "scx-step",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-cadir-model"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+
+[[package]]
+name = "scx-check"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-bodyq",
+ "scx-brep",
+ "scx-curve",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-ssi",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-curve"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-num",
+ "scx-nurbs",
+]
+
+[[package]]
+name = "scx-forms"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-curve",
+ "scx-forms-model",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-forms-model"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-num",
+]
+
+[[package]]
+name = "scx-hlr"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-bodyq",
+ "scx-brep",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-import-sc"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-brep",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-interchange"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-num",
+]
+
+[[package]]
+name = "scx-local"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-make"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-curve",
+ "scx-forms",
+ "scx-hlr",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-mass"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-brep",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-record",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-mesh"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-boolean",
+ "scx-brep",
+ "scx-curve",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-planar",
+ "scx-surface",
+ "scx-tess",
+]
+
+[[package]]
+name = "scx-num"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+
+[[package]]
+name = "scx-nurbs"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-num",
+]
+
+[[package]]
+name = "scx-nurbs-surface"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-num",
+ "scx-nurbs",
+]
+
+[[package]]
+name = "scx-offset"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-blend",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-local",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-p21"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-num",
+]
+
+[[package]]
+name = "scx-planar"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-profile",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-profile"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-num",
+]
+
+[[package]]
+name = "scx-record"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-brep",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-repair"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-forms",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-ssi"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-step"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-mass",
+ "scx-mesh",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-p21",
+ "scx-repair",
+ "scx-ssi",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-stitch"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-bodyq",
+ "scx-brep",
+ "scx-curve",
+ "scx-mass",
+ "scx-num",
+ "scx-nurbs",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-surface"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+]
+
+[[package]]
+name = "scx-taper"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-boolean",
+ "scx-brep",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-ssi",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-teeth"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-num",
+ "scx-nurbs",
+ "scx-planar",
+]
+
+[[package]]
+name = "scx-tess"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-algo",
+ "scx-brep",
+ "scx-curve",
+ "scx-interchange",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+ "scx-tess-model",
+]
+
+[[package]]
+name = "scx-tess-model"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=b21a131499fa45c4ac857aa4c1ce2597f42af9a5#b21a131499fa45c4ac857aa4c1ce2597f42af9a5"
+dependencies = [
+ "scx-interchange",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
 ]
 
 [[package]]
@@ -4976,6 +5438,7 @@ checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 [[package]]
 name = "solidcore"
 version = "1.0.1"
+source = "git+https://github.com/tangency-labs/solidcraft?rev=1fc00b615667a37b138b4397aafb62561f9932d1#1fc00b615667a37b138b4397aafb62561f9932d1"
 dependencies = [
  "serde",
  "spade",
@@ -4985,17 +5448,19 @@ dependencies = [
 [[package]]
 name = "solidcore-cadir"
 version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft?rev=1fc00b615667a37b138b4397aafb62561f9932d1#1fc00b615667a37b138b4397aafb62561f9932d1"
 dependencies = [
  "cadmpeg-ir",
  "solidcore",
  "solidcore-ops",
  "solidcore-record",
- "solidcore-step 0.1.0",
+ "solidcore-step",
 ]
 
 [[package]]
 name = "solidcore-convert"
 version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft?rev=1fc00b615667a37b138b4397aafb62561f9932d1#1fc00b615667a37b138b4397aafb62561f9932d1"
 dependencies = [
  "solidcore",
  "solidcore-record",
@@ -5004,8 +5469,8 @@ dependencies = [
 [[package]]
 name = "solidcore-ops"
 version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft?rev=1fc00b615667a37b138b4397aafb62561f9932d1#1fc00b615667a37b138b4397aafb62561f9932d1"
 dependencies = [
- "scoped-tls",
  "serde",
  "solidcore",
  "solidcore-convert",
@@ -5015,20 +5480,11 @@ dependencies = [
 [[package]]
 name = "solidcore-record"
 version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft?rev=1fc00b615667a37b138b4397aafb62561f9932d1#1fc00b615667a37b138b4397aafb62561f9932d1"
 dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "solidcore-step"
-version = "0.1.0"
-dependencies = [
- "solidcore",
- "solidcore-convert",
- "solidcore-ops",
- "solidcore-record",
 ]
 
 [[package]]
@@ -5045,6 +5501,7 @@ dependencies = [
 [[package]]
 name = "solidcore-tess"
 version = "0.1.0"
+source = "git+https://github.com/tangency-labs/solidcraft?rev=1fc00b615667a37b138b4397aafb62561f9932d1#1fc00b615667a37b138b4397aafb62561f9932d1"
 dependencies = [
  "rayon",
  "serde",
@@ -5085,7 +5542,7 @@ dependencies = [
  "solidcore-cadir",
  "solidcore-ops",
  "solidcore-record",
- "solidcore-step 0.1.0 (git+https://github.com/tangency-labs/solidcraft?rev=1fc00b615667a37b138b4397aafb62561f9932d1)",
+ "solidcore-step",
  "solidcore-tess",
  "solidcraft-geom",
  "solidcraft-kernel-api",
@@ -5305,7 +5762,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6244,7 +6701,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6846,9 +7303,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
  "zeroize_derive",
 ]
@@ -6899,9 +7356,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.6.0"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80cc68510ea7553c30a69c732de5278e94183f68765af6c642dbccefd6ec777e"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
  "constant_time_eq",
  "crc32fast",

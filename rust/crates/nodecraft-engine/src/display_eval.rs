@@ -17,12 +17,9 @@ fn display_quality(
 }
 
 #[cfg(test)]
-pub(crate) fn display_mesh_for_brep(
-    brep: &nodecraft_solidcore::solidcore::topology::Brep,
-) -> Result<Mesh, String> {
-    let mut kernel = nodecraft_solidcore::kernel::kernel();
-    let mut brep = copy_brep(brep)?;
-    nodecraft_layers::tessellate_kernel(&mut kernel, &mut brep, 0.05).map(|display| display.mesh)
+pub(crate) fn display_mesh_for_brep(brep: &nodecraft_solidcore::Brep) -> Result<Mesh, String> {
+    let brep = copy_brep(brep)?;
+    nodecraft_layers::tessellate_kernel(&brep, 0.05).map(|display| display.mesh)
 }
 
 impl<'req, 'prog> Eval<'req, 'prog> {
@@ -263,7 +260,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                 let mut pending = pending.into_iter();
                 let mut running: std::collections::VecDeque<(
                     usize,
-                    Arc<nodecraft_solidcore::solidcore::topology::Brep>,
+                    Arc<nodecraft_solidcore::Brep>,
                     nodecraft_exact::Placement,
                     std::sync::mpsc::Receiver<crate::tessellation::MeshResult>,
                 )> = std::collections::VecDeque::new();

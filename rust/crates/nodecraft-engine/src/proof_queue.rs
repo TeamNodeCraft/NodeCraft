@@ -4,7 +4,7 @@
 //! user waits. When the exact pass ends, every body it produced (displayed targets first, then
 //! intermediates) is handed to this queue. The queue submits work to the kernel pool's
 //! low-priority channel only when no foreground job is queued, proves each body at most once
-//! (the shared [`ProofState`](nodecraft_ops::ProofState) on the body is the memo) and keeps
+//! (the shared [`ProofState`](nodecraft_solidcore::ProofState) on the body is the memo) and keeps
 //! finished proofs for later evaluations.
 //!
 //! A refusal is a *later* result. It is put on a small inbox ([`take_reports`]) that the
@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use nodecraft_ops::{ProofState, SolidBody};
 use nodecraft_protocol::Request;
+use nodecraft_solidcore::{ProofState, SolidBody};
 
 use crate::kernel_pool::{CancelToken, shared_pool};
 
@@ -313,8 +313,8 @@ impl Queue {
             let started = Instant::now();
             let queue = Arc::clone(self);
             let receiver =
-                pool.submit_background(seed_for(id), CancelToken::new(), move |kernel| {
-                    let outcome = body.prove(kernel);
+                pool.submit_background(seed_for(id), CancelToken::new(), move |_kernel| {
+                    let outcome = body.prove();
                     let state = body.proof_state();
                     queue.finish(meta, id, outcome, state, started.elapsed());
                 });
@@ -328,7 +328,7 @@ impl Queue {
         self: &Arc<Self>,
         meta: JobMeta,
         id: usize,
-        outcome: Result<(), nodecraft_ops::SessionError>,
+        outcome: Result<(), nodecraft_solidcore::SessionError>,
         state: ProofState,
         elapsed: Duration,
     ) {
@@ -344,7 +344,7 @@ impl Queue {
             Err(_) if matches!(&state, ProofState::Undecided(_)) => {
                 inner.stats.undecided += 1;
             }
-            Err(nodecraft_ops::SessionError::Invalid(failure)) => {
+            Err(nodecraft_solidcore::SessionError::Invalid(failure)) => {
                 inner.stats.refused += 1;
                 let report = ProofReport {
                     generation: meta.generation,
@@ -405,10 +405,7 @@ fn seed_for(id: usize) -> u64 {
 /// Whether the body is a closed solid (closed manifold or closed solids touching). Only such
 /// a body has an outward proof; an open sheet is skipped and stays Unknown.
 fn is_closed_solid(body: &SolidBody) -> bool {
-    use nodecraft_solidcore::solidcore::query::api_queries::brep_is_closed_touching_solids;
-    use nodecraft_solidcore::solidcore::topology::brep::p2::is_manifold_solid;
-    is_manifold_solid(body.brep()).unwrap_or(false)
-        || brep_is_closed_touching_solids(body.brep()).unwrap_or(false)
+    body.brep().is_solid()
 }
 
 /// A running evaluation's queue registration token; dropping it lets the proofs start.
@@ -554,7 +551,7 @@ mod tests {
         queue.finish(
             meta,
             1,
-            Err(nodecraft_ops::SessionError::Invalid(reason.to_owned())),
+            Err(nodecraft_solidcore::SessionError::Invalid(reason.to_owned())),
             ProofState::Undecided(reason.to_owned()),
             Duration::ZERO,
         );
@@ -569,7 +566,7 @@ mod tests {
     fn a_displayed_target_raises_an_intermediate_body_to_high() {
         let queue = Arc::new(Queue::new());
         let generation = queue.begin(&request());
-        let body = SolidBody::new(nodecraft_solidcore::solidcore::topology::Brep::default());
+        let body = SolidBody::new(crate::scx_test_empty_brep());
         queue.register_all(generation, [("a", ProofPriority::Intermediate, &body)]);
         {
             let inner = queue.lock();
@@ -615,9 +612,6 @@ mod tests {
     /// generation and skip this job: one pass is enough, with no retry.
     #[test]
     fn a_refused_body_is_reported_on_its_producer_with_downstream_warnings() {
-        use nodecraft_solidcore::solidcore::math::Point3;
-        use nodecraft_solidcore::solidcore::primitive::api_primitives::create_box;
-        use nodecraft_solidcore::solidcore::topology::face::p1::flip_face_orientation;
         let request: Request = serde_json::from_value(serde_json::json!({
             "requestId": 1,
             "targets": ["c"],
@@ -629,12 +623,7 @@ mod tests {
             ]
         }))
         .expect("request");
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let mut brep = create_box(&mut kernel, Point3::new(-10.0, -10.0, -10.0), 20.0, 20.0, 20.0)
-            .expect("box");
-        for face in brep.face_list().to_vec() {
-            flip_face_orientation(&mut brep, face).expect("flip");
-        }
+        let brep = crate::scx_test_inside_out_box([-10.0, -10.0, -10.0], [20.0, 20.0, 20.0]);
         let body = SolidBody::new(brep);
 
         let queue = Arc::new(Queue::new());
@@ -647,7 +636,7 @@ mod tests {
         let report =
             reports.iter().find(|report| report.producer == "a").expect("the producer is reported");
         assert_eq!(report.downstream, vec!["b", "c"]);
-        assert!(report.failure.contains("closed solid"), "{}", report.failure);
+        assert!(report.failure.contains("do not face out"), "{}", report.failure);
         assert_eq!(report.generation, generation);
         assert!(body.refused().is_some(), "the body keeps the refusal");
         assert_eq!(body.proof_attempts(), 1, "one proof, not one per reader");

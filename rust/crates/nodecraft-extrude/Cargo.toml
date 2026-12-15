@@ -4,12 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
+nodecraft-protocol = { path = "../nodecraft-protocol" }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+scx-brep = { workspace = true }
+scx-curve = { workspace = true }
+scx-make = { workspace = true }
+scx-num = { workspace = true }
+scx-planar = { workspace = true }
+scx-surface = { workspace = true }
+
 [dev-dependencies]
 nodecraft-layers = { path = "../nodecraft-layers" }
-solidcore-ops = { workspace = true }
-solidcore-record = { workspace = true }
-
-[dependencies]
-solidcore = { workspace = true }
-nodecraft-protocol = { path = "../nodecraft-protocol" }
-serde_json.workspace = true

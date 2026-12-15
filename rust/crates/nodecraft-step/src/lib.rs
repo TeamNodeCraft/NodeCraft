@@ -1,17 +1,20 @@
-//! NodeCraft's STEP/CAD adapter.
+//! NodeCraft's CAD import adapter.
 //!
 //! There is one route in and one route out:
 //!
-//! * [`cadir::read_cad`] decodes a CAD file with cadmpeg into CADIR and reads every body
-//!   region through `solidcore-cadir` into the schema-4 record the display mesher uses.
-//! * [`cadir_export`] maps schema-4 records (or a display mesh for the faceted format) into
-//!   CADIR and lets cadmpeg's STEP encoder write the file.
+//! * [`cadir::read_cad`] reads a CAD file. STEP text goes through `scx-p21` and `scx-step`.
+//!   Any other format cadmpeg recognises (FreeCAD `.FCStd`, Rhino `.3dm`, USD) goes through
+//!   [`cadmpeg_import`]: cadmpeg decodes it to its neutral model, which is converted field by
+//!   field into `scx_cadir::Model` and read by `scx_cadir::read`. Both give a [`CadImport`].
+//! * [`cadir_export`] maps B-rep records (or a display mesh for the faceted format) to STEP
+//!   with `scx-step::write`.
 //!
-//! No module in this crate writes or parses STEP Part 21 text, entity ids, headers, units
-//! or styles by hand. Names, colours, layers, occurrences and placements are CADIR data.
+//! cadmpeg is named only in [`cadmpeg_import`]. No module in this crate writes or parses
+//! STEP Part 21 text by hand.
 
 pub mod cadir;
 pub mod cadir_export;
+mod cadmpeg_import;
 
 pub use cadir::{
     CAD_EXTS, CadBody, CadFailure, CadImport, CadSolidTypeReport, CadTypeReport, MAX_INPUT_BYTES,

@@ -133,26 +133,13 @@ mod tests {
     /// Every body in the file becomes a Part body, with no first-body collapse.
     #[test]
     fn three_body_import_produces_three_bodies() {
-        use nodecraft_solidcore::solidcore::math::Point3;
-        use nodecraft_solidcore::solidcore::primitive::api_primitives::create_box;
-
         let directory =
             std::env::temp_dir().join(format!("sn-import-three-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("temp directory");
         let path = directory.join("three.step");
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
         let breps: Vec<_> = (0..3)
-            .map(|index| {
-                create_box(
-                    &mut kernel,
-                    Point3::new(index as f64 * 20.0, 0.0, 0.0),
-                    10.0,
-                    10.0,
-                    10.0,
-                )
-                .expect("box")
-            })
+            .map(|index| crate::scx_test_box([index as f64 * 20.0, 0.0, 0.0], [10.0, 10.0, 10.0]))
             .collect();
         nodecraft_step::write_breps_exact(path.to_str().expect("utf-8"), &breps).expect("write");
 

@@ -5,7 +5,7 @@
 //! together on the kernel pool, then advances to dependents.
 
 use crate::kernel_pool::{KernelPool, RevisionToken};
-use nodecraft_solidcore::solidcore::kernel::Kernel;
+use nodecraft_solidcore::ScxSession as Kernel;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type TaskJob<T> = Box<dyn FnOnce(&mut Kernel) -> Result<T, String> + Send + 'static>;

@@ -693,12 +693,8 @@ mod tests {
     use super::*;
 
     fn write_step(directory: &Path, name: &str) -> PathBuf {
-        use nodecraft_solidcore::solidcore::math::Point3;
-        use nodecraft_solidcore::solidcore::primitive::api_primitives::create_box;
         let path = directory.join(name);
-        let mut kernel = nodecraft_solidcore::kernel::kernel();
-        let brep =
-            create_box(&mut kernel, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).expect("box");
+        let brep = crate::scx_test_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
         nodecraft_step::write_breps_exact(path.to_str().expect("utf-8"), &[brep]).expect("write");
         path
     }

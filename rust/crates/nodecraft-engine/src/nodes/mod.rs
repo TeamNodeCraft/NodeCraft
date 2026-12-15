@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use nodecraft_protocol::{Connection, Node};
-use nodecraft_solidcore::solidcore::topology::Brep;
+use nodecraft_solidcore::Brep;
 
 use crate::node_task::{ExactNodeTask, TaskResult};
 use crate::{Eval, Part, RequestIndex, SketchOutput};
@@ -782,10 +782,7 @@ impl PartEval for EnginePartEval<'_, '_, '_> {
     }
 
     fn union_run(&mut self, node: NodeView<'_>) -> Option<UnionRun> {
-        if !matches!(
-            crate::boolean_mode(node.values),
-            Ok((nodecraft_bool::BooleanOp::Union, false))
-        ) {
+        if !matches!(crate::boolean_mode(node.values), Ok((scx_boolean::BooleanOp::Union, false))) {
             return None;
         }
         if self.input_state("a") != InputState::Active
@@ -1446,8 +1443,8 @@ mod tests {
         let first = primitive_brep(&box_node).expect("box");
         let second = primitive_brep(&box_node).expect("box");
         let part = Part::from_bodies(vec![
-            nodecraft_ops::SolidBody::new(first),
-            nodecraft_ops::SolidBody::new(second),
+            nodecraft_solidcore::SolidBody::new(first),
+            nodecraft_solidcore::SolidBody::new(second),
         ]);
         assert_eq!(part.bodies.len(), 2);
         assert_eq!(part.bodies[0].source_body, 0);

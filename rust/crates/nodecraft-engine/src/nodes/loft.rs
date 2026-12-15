@@ -120,7 +120,7 @@ mod tests {
         .expect("sketch loft request")
     }
 
-    fn volume(brep: &nodecraft_solidcore::solidcore::topology::Brep) -> f64 {
+    fn volume(brep: &nodecraft_solidcore::Brep) -> f64 {
         let record = nodecraft_step::record_of_brep(brep).expect("record");
         nodecraft_step::record_volume(&record).expect("volume")
     }
@@ -145,8 +145,8 @@ mod tests {
         assert_eq!(part.bodies.len(), 1);
         assert!(volume(&part.bodies[0].brep) > 0.0);
         let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
-        for vertex in part.bodies[0].brep.vertex_list() {
-            let z = part.bodies[0].brep.vertex(*vertex).expect("vertex").point.z;
+        for vertex in part.bodies[0].brep.vertices() {
+            let z = vertex.point().z;
             min_z = min_z.min(z);
             max_z = max_z.max(z);
         }

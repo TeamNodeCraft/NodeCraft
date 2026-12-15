@@ -1516,7 +1516,7 @@ impl Viewport {
                     .triangles
                     .iter()
                     .filter(|triangle| {
-                        triangle.iter().all(|index| (*index as usize) < face.uv.len())
+                        triangle.iter().all(|index| (*index as usize) < face.positions.len())
                     })
                     .count();
                 let id = if multiple {
@@ -4802,11 +4802,10 @@ mod tests {
     fn face_picking_uses_plan_brep_face_ids() {
         let mut face = nodecraft_layers::tess::FacePlan::default();
         face.face = 7;
-        face.uv = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
-        face.fixed = vec![
-            solidcore_record::Vec3::ZERO,
-            solidcore_record::Vec3::X,
-            solidcore_record::Vec3::Y,
+        face.positions = vec![
+            nodecraft_solidcore::scx_num::vector3d::Point3::new(0.0, 0.0, 0.0),
+            nodecraft_solidcore::scx_num::vector3d::Point3::new(1.0, 0.0, 0.0),
+            nodecraft_solidcore::scx_num::vector3d::Point3::new(0.0, 1.0, 0.0),
         ];
         face.triangles = vec![[0, 1, 2]];
         let mut plan = nodecraft_layers::tess::TessPlan::default();
@@ -4855,16 +4854,11 @@ mod tests {
 
     #[test]
     fn edit_ghost_plan_edges_are_body_scoped_brep_edges() {
+        use nodecraft_solidcore::scx_num::vector3d::Point3;
         let mut first = nodecraft_layers::tess::TessPlan::default();
-        first.edges = vec![vec![
-            solidcore_record::Vec3::new(0.0, 0.0, 0.0),
-            solidcore_record::Vec3::new(1.0, 0.0, 0.0),
-        ]];
+        first.edges = vec![vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)]];
         let mut second = nodecraft_layers::tess::TessPlan::default();
-        second.edges = vec![vec![
-            solidcore_record::Vec3::new(0.0, 1.0, 0.0),
-            solidcore_record::Vec3::new(1.0, 1.0, 0.0),
-        ]];
+        second.edges = vec![vec![Point3::new(0.0, 1.0, 0.0), Point3::new(1.0, 1.0, 0.0)]];
         let plan = |plan| nodecraft_display::PlanInstance {
             target: "input".into(),
             plan: std::sync::Arc::new(plan),

@@ -7,6 +7,9 @@ license.workspace = true
 # solidcore has no wedge (or generic profile-extrusion) primitive, so the wedge is
 # tessellated analytically; the only dependency is the shared mesh protocol.
 [dependencies]
+nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
 nodecraft-protocol = { path = "../nodecraft-protocol" }
-solidcore-record = { workspace = true }
-solidcore-ops = { workspace = true }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+scx-make = { workspace = true }
+scx-num = { workspace = true }
+scx-planar = { workspace = true }

@@ -31,7 +31,7 @@ impl BuiltinNode for Extrude {
                         .output
                         .into_brep()
                         .ok_or_else(|| "sketch extrude task returned no shape".to_owned())?;
-                    bodies.push(nodecraft_ops::SolidBody::new(brep));
+                    bodies.push(nodecraft_solidcore::SolidBody::new(brep));
                 }
                 Ok(Part::from_bodies(bodies))
             }
@@ -54,7 +54,7 @@ impl BuiltinNode for Extrude {
                     ));
                 }
                 let profile = solids.pop().ok_or("Extrude source Part is empty")?;
-                let face_count = profile.brep().faces().ids().count();
+                let face_count = profile.brep().faces().count();
                 let openings = resolve_face_references(&references, &[face_count])?;
                 let index = *openings[0]
                     .first()
@@ -152,7 +152,7 @@ mod tests {
         .expect("body extrude request")
     }
 
-    fn volume(brep: &nodecraft_solidcore::solidcore::topology::Brep) -> f64 {
+    fn volume(brep: &nodecraft_solidcore::Brep) -> f64 {
         let record = nodecraft_step::record_of_brep(brep).expect("record");
         nodecraft_step::record_volume(&record).expect("volume")
     }
@@ -269,8 +269,8 @@ mod tests {
     ) {
         let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for body in &part.bodies {
-            for vertex in body.brep.vertex_list() {
-                let point = body.brep.vertex(*vertex).expect("vertex").point;
+            for vertex in body.brep.vertices() {
+                let point = vertex.point();
                 for (axis, value) in [point.x, point.y, point.z].into_iter().enumerate() {
                     min[axis] = min[axis].min(value);
                     max[axis] = max[axis].max(value);
@@ -287,8 +287,8 @@ mod tests {
     fn z_range(part: &nodecraft_exact::ExactPart) -> (f64, f64) {
         let mut range = (f64::INFINITY, f64::NEG_INFINITY);
         for body in &part.bodies {
-            for vertex in body.brep.vertex_list() {
-                let z = body.brep.vertex(*vertex).expect("vertex").point.z;
+            for vertex in body.brep.vertices() {
+                let z = vertex.point().z;
                 range = (range.0.min(z), range.1.max(z));
             }
         }
@@ -346,29 +346,11 @@ mod tests {
         assert_eq!(part.bodies.len(), 1);
         let (low, high) = z_range(part);
         assert!((low + 20.0).abs() < 1.0e-6 && (high - 25.0).abs() < 1.0e-6, "z {low}..{high}");
-        let mut kernel = nodecraft_kernel_profile::kernel();
-        let copy = nodecraft_solidcore::solidcore::topology::brep::p3::brep_copy(
-            &mut kernel,
-            &part.bodies[0].brep,
-        )
-        .expect("copy");
-        let (record, _) = nodecraft_ops::SolidBody::new(copy)
-            .ops_copy(&mut kernel)
-            .expect("operand")
-            .to_record()
-            .expect("record");
-        let kinds: Vec<String> = record
-            .faces
-            .iter()
-            .map(|face| {
-                format!("{:?}", face.surface).split([' ', '{', '(']).next().unwrap_or("").to_owned()
-            })
-            .collect();
-        let blends = record
-            .faces
-            .iter()
-            .filter(|face| matches!(face.surface, solidcore_record::brep::Surface::Blend { .. }))
-            .count();
+        // The copy keeps the exact blend marks; the round must stay one exact blend.
+        let copy = part.bodies[0].brep.clone();
+        let kinds: Vec<String> =
+            copy.blend_marks().values().map(|kind| format!("{kind:?}")).collect();
+        let blends = copy.blend_marks().len();
         assert_eq!(blends, 1, "the round stays an exact blend: {kinds:?}");
     }
 }

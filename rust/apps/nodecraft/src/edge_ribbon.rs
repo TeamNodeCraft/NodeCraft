@@ -906,17 +906,15 @@ mod tests {
 
     #[test]
     fn plan_edges_are_uploaded_once_per_plan_and_indexed_by_edge() {
+        use nodecraft_solidcore::scx_num::vector3d::Point3;
         let plan = TessPlan {
             edges: vec![
                 vec![
-                    solidcore_record::Vec3::new(0.0, 0.0, 0.0),
-                    solidcore_record::Vec3::new(1.0, 0.0, 0.0),
-                    solidcore_record::Vec3::new(1.0, 1.0, 0.0),
+                    Point3::new(0.0, 0.0, 0.0),
+                    Point3::new(1.0, 0.0, 0.0),
+                    Point3::new(1.0, 1.0, 0.0),
                 ],
-                vec![
-                    solidcore_record::Vec3::new(0.0, 0.0, 1.0),
-                    solidcore_record::Vec3::new(1.0, 0.0, 1.0),
-                ],
+                vec![Point3::new(0.0, 0.0, 1.0), Point3::new(1.0, 0.0, 1.0)],
             ],
             ..TessPlan::default()
         };

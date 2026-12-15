@@ -595,7 +595,7 @@ pub mod placement_stats {
 #[derive(Clone, Debug)]
 pub struct ExactBody {
     pub key: BodyKey,
-    pub brep: Arc<solidcore::topology::Brep>,
+    pub brep: Arc<nodecraft_solidcore::Brep>,
     pub placement: Placement,
 }
 
@@ -608,7 +608,7 @@ pub struct ExactPart {
 
 impl ExactBody {
     #[must_use]
-    pub fn new(key: BodyKey, brep: Arc<solidcore::topology::Brep>) -> Self {
+    pub fn new(key: BodyKey, brep: Arc<nodecraft_solidcore::Brep>) -> Self {
         Self { key, brep, placement: Placement::identity() }
     }
 
@@ -621,171 +621,68 @@ impl ExactBody {
 
 impl ExactPart {
     #[must_use]
-    pub fn singleton(key: BodyKey, brep: Arc<solidcore::topology::Brep>) -> Self {
+    pub fn singleton(key: BodyKey, brep: Arc<nodecraft_solidcore::Brep>) -> Self {
         Self { bodies: vec![ExactBody::new(key, brep)] }
     }
 
     /// Bake each body's placement into standalone B-reps for export and exact
     /// consumers. Display planning never mutates these B-reps.
-    pub fn realized_breps(&self) -> Result<Vec<solidcore::topology::Brep>, String> {
-        let mut kernel = nodecraft_kernel_profile::kernel();
+    pub fn realized_breps(&self) -> Result<Vec<nodecraft_solidcore::Brep>, String> {
         let mut breps = Vec::with_capacity(self.bodies.len());
         for body in &self.bodies {
-            let mut brep = body
-                .brep
-                .clone_standing_for_self()
-                .map_err(|error| format!("export B-rep copy: {error}"))?;
-            realize_brep(&mut kernel, &mut brep, &body.placement)?;
-            breps.push(brep);
+            breps.push(realize_brep(&body.brep, &body.placement)?);
         }
         Ok(breps)
     }
 }
 
-/// Apply a body's one placement value to its B-rep.
+/// Convert a NodeCraft [`Affine3`] into an `scx` [`scx_num::math::Affine`].
+#[must_use]
+pub fn affine_to_scx(matrix: Affine3) -> scx_num::math::Affine {
+    let x = matrix.linear_column(0);
+    let y = matrix.linear_column(1);
+    let z = matrix.linear_column(2);
+    let t = matrix.translation();
+    scx_num::math::Affine::from_axes(
+        scx_num::vector3d::Vec3::new(x[0], x[1], x[2]),
+        scx_num::vector3d::Vec3::new(y[0], y[1], y[2]),
+        scx_num::vector3d::Vec3::new(z[0], z[1], z[2]),
+        scx_num::vector3d::Point3::new(t[0], t[1], t[2]),
+    )
+}
+
+/// Apply a body's one placement value to its B-rep, returning a new immutable B-rep.
 ///
-/// The composed matrix is a uniform scale times an orthogonal map (the only
-/// operations are rigid placement, reflection and uniform scale), so it splits
-/// into an optional fixed reflection, a rotation and a uniform scale. The
-/// reflection is applied first and the rest in one kernel transform call. This
-/// is the exact B-rep realiser; it does not replay a per-body operation list.
+/// `scx_brep::Draft::transform` handles rigid motion, reflection (reversing face
+/// sides and edge radial order automatically) and uniform scaling in one step.
 pub fn realize_brep(
-    kernel: &mut solidcore::kernel::Kernel,
-    brep: &mut solidcore::topology::Brep,
+    brep: &nodecraft_solidcore::Brep,
     placement: &Placement,
-) -> Result<(), String> {
+) -> Result<nodecraft_solidcore::Brep, String> {
     if placement.is_identity() {
-        return Ok(());
+        return Ok(brep.clone());
     }
-    let matrix = *placement.matrix();
-    let determinant = matrix.determinant();
-    let scale = determinant.abs().cbrt();
-    // A zero/NaN scale (or a matrix with shear, which these operations cannot
-    // produce) cannot be represented as rotation*scale. Replay the short chain
-    // for that degenerate case only; normal placements never take this path.
-    if !scale.is_finite() || scale <= 1.0e-12 {
-        for transform in placement.ops() {
-            apply_transform_brep(kernel, brep, transform)?;
-        }
-        return Ok(());
-    }
-    // Strip the uniform scale, leaving an orthogonal map. A negative
-    // determinant is a reflection; split out a fixed z reflection so the
-    // remaining axes are right-handed (the kernel's placement is right-handed).
-    let mut rotation = matrix.scaled(1.0 / scale);
-    let reflected = determinant < 0.0;
-    if reflected {
-        rotation = rotation.with_negated_z_column();
-        mirror_z0_brep(kernel, brep)?;
-    }
-    let x_axis = rotation.linear_column(0);
-    let y_axis = rotation.linear_column(1);
-    let translation = matrix.translation();
-    let axes = solidcore::geom::axis2_placement::Axis2Placement::new(
-        solidcore::math::Point3::new(translation[0], translation[1], translation[2]),
-        solidcore::math::Vec3::new(x_axis[0], x_axis[1], x_axis[2]),
-        solidcore::math::Vec3::new(y_axis[0], y_axis[1], y_axis[2]),
-    );
-    solidcore::topology::brep::p5::transform(
-        kernel,
-        brep,
-        &axes,
-        Some(solidcore::math::Vec3::new(scale, scale, scale)),
-        true,
-    )
-    .map_err(|error| error.to_string())
+    let doc = nodecraft_kernel_profile::document();
+    let affine = affine_to_scx(*placement.matrix());
+    let mut draft = brep.inner().edit();
+    draft.transform(&affine, &doc).map_err(|error| error.to_string())?;
+    let (transformed, _changes) = draft.finish(&doc).map_err(|error| error.to_string())?;
+    Ok(brep.with_inner(transformed))
 }
 
-/// Apply one placement operation. Only the degenerate fallback uses this; body
-/// placement goes through [`realize_brep`].
+/// Apply one placement operation. Only tests use this as an equivalence oracle;
+/// body placement goes through [`realize_brep`].
+#[cfg(test)]
 fn apply_transform_brep(
-    kernel: &mut solidcore::kernel::Kernel,
-    brep: &mut solidcore::topology::Brep,
+    brep: &nodecraft_solidcore::Brep,
     transform: DisplayTransform,
-) -> Result<(), String> {
-    use solidcore::geom::axis2_placement::Axis2Placement;
-    use solidcore::math::{Point3, Vec3};
-    match transform {
-        DisplayTransform::Place { offset, rotation } => {
-            let (rx, ry, rz) =
-                (rotation[0].to_radians(), rotation[1].to_radians(), rotation[2].to_radians());
-            let (sx, cx) = rx.sin_cos();
-            let (sy, cy) = ry.sin_cos();
-            let (sz, cz) = rz.sin_cos();
-            let x_axis = Vec3::new(cy * cz, cy * sz, -sy);
-            let y_axis = Vec3::new(sx * sy * cz - cx * sz, sx * sy * sz + cx * cz, sx * cy);
-            let placement =
-                Axis2Placement::new(Point3::new(offset[0], offset[1], offset[2]), x_axis, y_axis);
-            solidcore::topology::brep::p5::transform(kernel, brep, &placement, None, true)
-                .map_err(|error| error.to_string())
-        }
-        DisplayTransform::Mirror { plane, offset } => {
-            let (origin, x_axis, y_axis) = match plane {
-                "xz" => (
-                    Point3::new(0.0, offset, 0.0),
-                    Vec3::new(1.0, 0.0, 0.0),
-                    Vec3::new(0.0, 0.0, 1.0),
-                ),
-                "yz" => (
-                    Point3::new(offset, 0.0, 0.0),
-                    Vec3::new(0.0, 1.0, 0.0),
-                    Vec3::new(0.0, 0.0, 1.0),
-                ),
-                _ => (
-                    Point3::new(0.0, 0.0, offset),
-                    Vec3::new(1.0, 0.0, 0.0),
-                    Vec3::new(0.0, 1.0, 0.0),
-                ),
-            };
-            let mut standalone = solidcore::topology::brep::p3::brep_copy(kernel, brep)
-                .map_err(|error| error.to_string())?;
-            solidcore::topology::brep::mirror::mirror(
-                kernel,
-                &mut standalone,
-                &Axis2Placement::new(origin, x_axis, y_axis),
-            )
-            .map_err(|error| error.to_string())?;
-            *brep = standalone;
-            Ok(())
-        }
-        DisplayTransform::Scale { factor } => {
-            let placement = Axis2Placement::new(
-                Point3::new(0.0, 0.0, 0.0),
-                Vec3::new(1.0, 0.0, 0.0),
-                Vec3::new(0.0, 1.0, 0.0),
-            );
-            solidcore::topology::brep::p5::transform(
-                kernel,
-                brep,
-                &placement,
-                Some(Vec3::new(factor, factor, factor)),
-                true,
-            )
-            .map_err(|error| error.to_string())
-        }
-    }
-}
-
-fn mirror_z0_brep(
-    kernel: &mut solidcore::kernel::Kernel,
-    brep: &mut solidcore::topology::Brep,
-) -> Result<(), String> {
-    use solidcore::geom::axis2_placement::Axis2Placement;
-    use solidcore::math::{Point3, Vec3};
-    let mut standalone = solidcore::topology::brep::p3::brep_copy(kernel, brep)
-        .map_err(|error| error.to_string())?;
-    solidcore::topology::brep::mirror::mirror(
-        kernel,
-        &mut standalone,
-        &Axis2Placement::new(
-            Point3::new(0.0, 0.0, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        ),
-    )
-    .map_err(|error| error.to_string())?;
-    *brep = standalone;
-    Ok(())
+) -> Result<nodecraft_solidcore::Brep, String> {
+    let doc = nodecraft_kernel_profile::document();
+    let affine = affine_to_scx(transform.matrix());
+    let mut draft = brep.inner().edit();
+    draft.transform(&affine, &doc).map_err(|error| error.to_string())?;
+    let (transformed, _changes) = draft.finish(&doc).map_err(|error| error.to_string())?;
+    Ok(brep.with_inner(transformed))
 }
 
 #[cfg(test)]
@@ -912,31 +809,39 @@ mod tests {
 
     #[test]
     fn realized_brep_matches_the_old_operation_replay() {
-        let mut kernel = nodecraft_kernel_profile::kernel();
-        let brep = solidcore::primitive::api_primitives::create_box(
-            &mut kernel,
-            solidcore::math::Point3::new(-2.0, -3.0, -4.0),
-            4.0,
-            6.0,
-            8.0,
+        let frame = scx_num::frame::Frame::new(
+            scx_num::vector3d::Point3::new(-2.0, -3.0, -4.0),
+            scx_num::vector3d::Vec3::Z,
+            scx_num::vector3d::Vec3::X,
         )
+        .expect("frame");
+        let made = nodecraft_solidcore::with_cx(|cx| {
+            scx_make::block(
+                &frame,
+                [
+                    scx_num::units::Length::from_mm(4.0),
+                    scx_num::units::Length::from_mm(6.0),
+                    scx_num::units::Length::from_mm(8.0),
+                ],
+                cx,
+            )
+        })
         .expect("box");
+        let brep = nodecraft_solidcore::Brep::new(made.body);
         let ops = sample_ops();
         let placement = Placement::from_ops(ops.iter().copied());
 
-        let mut composed = brep.clone_standing_for_self().expect("copy");
-        realize_brep(&mut kernel, &mut composed, &placement).expect("realise composed");
+        let composed = realize_brep(&brep, &placement).expect("realise composed");
 
-        let mut replayed = brep.clone_standing_for_self().expect("copy");
+        let mut replayed = brep.clone();
         for operation in &ops {
-            apply_transform_brep(&mut kernel, &mut replayed, *operation).expect("replay");
+            replayed = apply_transform_brep(&replayed, *operation).expect("replay");
         }
 
-        let points = |brep: &solidcore::topology::Brep| {
-            brep.vertex_list()
-                .iter()
+        let points = |brep: &nodecraft_solidcore::Brep| {
+            brep.vertices()
                 .map(|vertex| {
-                    let point = brep.vertex(*vertex).expect("vertex").point;
+                    let point = vertex.point();
                     [point.x, point.y, point.z]
                 })
                 .collect::<Vec<_>>()
