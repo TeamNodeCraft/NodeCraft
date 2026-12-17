@@ -51,32 +51,32 @@ solidcore-record = { git = "https://github.com/tangency-labs/solidcraft", rev = 
 solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 
 # scx kernel (layered refactor of solidcore)
-scx-num = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-algo = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-nurbs = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-nurbs-surface = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-curve = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-surface = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-planar = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-brep = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-record = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-make = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-boolean = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-blend = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-offset = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-local = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-taper = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-stitch = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-repair = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-check = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-bodyq = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-mass = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-tess = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-tess-model = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-step = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-p21 = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-cadir = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
-scx-import-sc = { git = "https://github.com/tangency-labs/scx", rev = "b21a131499fa45c4ac857aa4c1ce2597f42af9a5" }
+scx-num = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-algo = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-nurbs = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-nurbs-surface = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-curve = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-surface = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-planar = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-brep = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-record = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-make = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-boolean = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-blend = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-offset = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-local = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-taper = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-stitch = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-repair = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-check = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-bodyq = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-mass = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-tess = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-tess-model = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-step = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-p21 = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-cadir = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-import-sc = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
 # cadmpeg (CADIR) is pinned to exactly the versions and features SolidCraft pins.
 cadmpeg-core = "=0.6.12"
 cadmpeg-ir = "=0.6.12"
