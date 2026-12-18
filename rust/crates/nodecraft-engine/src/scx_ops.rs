@@ -76,6 +76,35 @@ pub(crate) fn union_all(
     Ok(solid)
 }
 
+/// Subtract many tool bodies from `target` in one `scx_boolean::boolean_all` call.
+///
+/// Returns `Ok(None)` when the subtraction removes the entire target body.
+pub(crate) fn subtract_all(
+    session: &mut ScxSession,
+    target: &SolidBody,
+    tools: &[SolidBody],
+) -> Result<Option<SolidBody>, SessionError> {
+    if tools.is_empty() {
+        return Ok(Some(target.clone()));
+    }
+    let tool_inners: Vec<&scx_brep::Brep> = tools.iter().map(|s| s.brep().inner()).collect();
+    let tool_wraps: Vec<&Brep> = tools.iter().map(SolidBody::brep).collect();
+    let done = session
+        .with_cx(|cx| {
+            scx_boolean::boolean_all(target.brep().inner(), &tool_inners, BooleanOp::Subtract, cx)
+        })
+        .map_err(|error| map_scx_error(OpKind::Boolean, error.kind(), &error))?;
+    if done.body.faces().len() == 0 {
+        return Ok(None);
+    }
+    let carried = target.brep().carry_changes(done.body, &done.changes, &tool_wraps);
+    let solid = SolidBody::from_result(carried, false);
+    if validation() == Validation::EachStep {
+        solid.prove()?;
+    }
+    Ok(Some(solid))
+}
+
 /// N-ary list Boolean directly over `scx_boolean::boolean_all`.
 pub(crate) fn boolean_lists(
     session: &mut ScxSession,
@@ -95,27 +124,9 @@ pub(crate) fn boolean_lists(
             results.push(union_all(session, &all)?);
         }
         BooleanOp::Subtract => {
-            let tools: Vec<&scx_brep::Brep> = b.iter().map(|s| s.brep().inner()).collect();
-            let tool_wraps: Vec<&Brep> = b.iter().map(SolidBody::brep).collect();
             for target in a {
-                if tools.is_empty() {
-                    results.push(target.clone());
-                    continue;
-                }
-                let done = session
-                    .with_cx(|cx| {
-                        scx_boolean::boolean_all(
-                            target.brep().inner(),
-                            &tools,
-                            BooleanOp::Subtract,
-                            cx,
-                        )
-                    })
-                    .map_err(|error| map_scx_error(OpKind::Boolean, error.kind(), &error))?;
-                if done.body.faces().len() > 0 {
-                    let carried =
-                        target.brep().carry_changes(done.body, &done.changes, &tool_wraps);
-                    results.push(SolidBody::new(carried));
+                if let Some(solid) = subtract_all(session, target, b)? {
+                    results.push(solid);
                 }
             }
         }

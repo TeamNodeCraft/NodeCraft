@@ -1879,7 +1879,10 @@ impl NodeCraftApp {
         }
         let had_mesh = self.mesh.is_some();
         let same_target = self.viewport.displayed_target() == Some(display_target.as_str());
-        self.mesh = Some(planned.bounds_mesh.clone());
+        let has_geometry = !plans.is_empty()
+            || !planned.bounds_mesh.vertices.is_empty()
+            || !planned.bounds_mesh.faces.is_empty();
+        self.mesh = has_geometry.then(|| planned.bounds_mesh.clone());
         let diagnostics =
             planned.stats.iter().flat_map(|stats| stats.diagnostics.iter().cloned()).collect();
         // One hand-off: plans, edge/picking display, diagnostics and target
@@ -1897,7 +1900,8 @@ impl NodeCraftApp {
                 self.camera_initialized,
                 had_mesh,
                 same_target,
-                std::mem::take(&mut self.preserve_view_for_next_mesh),
+                std::mem::take(&mut self.preserve_view_for_next_mesh)
+                    || self.editing_sketch.is_some(),
                 explicit_view,
             );
         // No immediate clear here: `set_display` carries the retirement with

@@ -16,6 +16,7 @@ members = [
   "crates/nodecraft-expr",
   "crates/nodecraft-dock",
   "crates/nodecraft-color-picker",
+  "crates/nodecraft-script-editor",
   "crates/nodecraft-session",
   "crates/nodecraft-solidcore",
   "crates/nodecraft-kernel-profile",
@@ -47,6 +48,7 @@ license = "MIT OR Apache-2.0"
 serde = { version = "1", features = ["derive"] }
 rayon = "1"
 serde_json = "1"
+rhai = { version = "1", features = ["sync", "serde"] }
 solidcore-record = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 

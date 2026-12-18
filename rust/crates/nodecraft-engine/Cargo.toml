@@ -34,6 +34,7 @@ scx-surface = { workspace = true }
 solidcraft-sketch.workspace = true
 solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 serde_json.workspace = true
+rhai.workspace = true
 base64 = "0.22"
 flate2 = "1.1"
 sha2 = "0.11"

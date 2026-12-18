@@ -42,13 +42,29 @@ pub enum Command {
     Translucent(bool),
     Capture(String),
     ActivateTab(usize),
+    CreateScriptNode {
+        name: Option<String>,
+        code: Option<String>,
+        params: Option<serde_json::Map<String, serde_json::Value>>,
+        connect_from: Option<String>,
+        open_editor: bool,
+    },
+    EditScriptNode {
+        node: Option<String>,
+        code: Option<String>,
+        replace_range: Option<(usize, usize, String)>,
+        name: Option<String>,
+        params: Option<serde_json::Map<String, serde_json::Value>>,
+        open_editor: Option<bool>,
+    },
+    ScriptEditorState,
     State,
 }
 
 impl Command {
     /// Read-only commands do not need another frame after they reply.
     pub fn changes_state(&self) -> bool {
-        !matches!(self, Command::State)
+        !matches!(self, Command::State | Command::ScriptEditorState)
     }
 }
 
@@ -370,6 +386,37 @@ fn handle(mut stream: TcpStream, tx: Sender<Request>, ctx: egui::Context) {
                 return;
             }
         },
+        "/script/create" => match parse_script_create(&body) {
+            Ok(command) => command,
+            Err(error) => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    &format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        serde_json::to_string(&error)
+                            .unwrap_or_else(|_| "\"invalid script create request\"".into())
+                    ),
+                );
+                return;
+            }
+        },
+        "/script/edit" => match parse_script_edit(&body) {
+            Ok(command) => command,
+            Err(error) => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    &format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        serde_json::to_string(&error)
+                            .unwrap_or_else(|_| "\"invalid script edit request\"".into())
+                    ),
+                );
+                return;
+            }
+        },
+        "/script/state" => Command::ScriptEditorState,
         "/state" => Command::State,
         _ => {
             let _ = respond(&mut stream, 404, "{\"ok\":false,\"error\":\"unknown endpoint\"}");
@@ -438,10 +485,169 @@ mod tests {
     #[test]
     fn only_read_only_commands_skip_the_repaint_request() {
         assert!(!Command::State.changes_state());
+        assert!(!Command::ScriptEditorState.changes_state());
         assert!(Command::SelectNode("u10".to_owned()).changes_state());
         assert!(Command::FitGraph.changes_state());
         assert!(Command::Capture("shot.png".to_owned()).changes_state());
+        assert!(
+            Command::CreateScriptNode {
+                name: None,
+                code: None,
+                params: None,
+                connect_from: None,
+                open_editor: false,
+            }
+            .changes_state()
+        );
+        assert!(
+            Command::EditScriptNode {
+                node: None,
+                code: None,
+                replace_range: None,
+                name: None,
+                params: None,
+                open_editor: None,
+            }
+            .changes_state()
+        );
     }
+
+    #[test]
+    fn script_routes_parse_create_and_edit_payloads() {
+        let cmd = parse_script_create(
+            r#"{"name":"Nut","code":"scx.box(1.0,2.0,3.0)","params":{"w":10},"connectFrom":"box","openEditor":true}"#,
+        )
+        .expect("valid create payload");
+        match cmd {
+            Command::CreateScriptNode { name, code, params, connect_from, open_editor } => {
+                assert_eq!(name.as_deref(), Some("Nut"));
+                assert_eq!(code.as_deref(), Some("scx.box(1.0,2.0,3.0)"));
+                assert_eq!(params.as_ref().and_then(|p| p.get("w")), Some(&serde_json::json!(10)));
+                assert_eq!(connect_from.as_deref(), Some("box"));
+                assert!(open_editor);
+            }
+            _ => panic!("expected CreateScriptNode"),
+        }
+
+        let empty_create = parse_script_create("").expect("empty body defaults to empty object");
+        assert!(matches!(
+            empty_create,
+            Command::CreateScriptNode {
+                name: None,
+                code: None,
+                params: None,
+                connect_from: None,
+                open_editor: false,
+            }
+        ));
+
+        let edit_cmd = parse_script_edit(
+            r#"{"node":"s1","startChar":4,"endChar":7,"replacement":"sphere","openEditor":true}"#,
+        )
+        .expect("valid range edit payload");
+        match edit_cmd {
+            Command::EditScriptNode { node, code, replace_range, open_editor, .. } => {
+                assert_eq!(node.as_deref(), Some("s1"));
+                assert!(code.is_none());
+                assert_eq!(replace_range, Some((4, 7, "sphere".to_owned())));
+                assert_eq!(open_editor, Some(true));
+            }
+            _ => panic!("expected EditScriptNode"),
+        }
+
+        assert!(
+            parse_script_edit(r#"{"code":"x","startChar":0,"endChar":1,"replacement":"y"}"#)
+                .is_err()
+        );
+        assert!(parse_script_edit(r#"{"startChar":0,"endChar":1}"#).is_err());
+    }
+}
+
+fn parse_json_object_body(body: &str) -> Result<serde_json::Value, String> {
+    if body.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|error| error.to_string())?;
+    if !value.is_object() {
+        return Err("expected a JSON object".to_owned());
+    }
+    Ok(value)
+}
+
+fn optional_string(value: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("expected string for {key}")),
+    }
+}
+
+fn optional_params(
+    value: &serde_json::Value,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+    match value.get("params") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(map)) => Ok(Some(map.clone())),
+        Some(_) => Err("expected object for params".to_owned()),
+    }
+}
+
+fn optional_bool(value: &serde_json::Value, key: &str) -> Result<Option<bool>, String> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(format!("expected boolean for {key}")),
+    }
+}
+
+fn parse_script_create(body: &str) -> Result<Command, String> {
+    let value = parse_json_object_body(body)?;
+    Ok(Command::CreateScriptNode {
+        name: optional_string(&value, "name")?,
+        code: optional_string(&value, "code")?,
+        params: optional_params(&value)?,
+        connect_from: optional_string(&value, "connectFrom")?,
+        open_editor: optional_bool(&value, "openEditor")?.unwrap_or(false),
+    })
+}
+
+fn parse_script_edit(body: &str) -> Result<Command, String> {
+    let value = parse_json_object_body(body)?;
+    let node = optional_string(&value, "node")?;
+    let code = optional_string(&value, "code")?;
+    let name = optional_string(&value, "name")?;
+    let params = optional_params(&value)?;
+    let open_editor = optional_bool(&value, "openEditor")?;
+
+    let start = value.get("startChar").filter(|v| !v.is_null());
+    let end = value.get("endChar").filter(|v| !v.is_null());
+    let replacement = value.get("replacement").filter(|v| !v.is_null());
+    let replace_range = match (start, end, replacement) {
+        (None, None, None) => None,
+        (Some(s), Some(e), Some(r)) => {
+            let start_char = s
+                .as_u64()
+                .ok_or_else(|| "expected non-negative integer for startChar".to_owned())?
+                as usize;
+            let end_char =
+                e.as_u64().ok_or_else(|| "expected non-negative integer for endChar".to_owned())?
+                    as usize;
+            let text =
+                r.as_str().ok_or_else(|| "expected string for replacement".to_owned())?.to_owned();
+            Some((start_char, end_char, text))
+        }
+        _ => {
+            return Err(
+                "expected startChar, endChar, and replacement together for a range edit".to_owned()
+            );
+        }
+    };
+
+    if code.is_some() && replace_range.is_some() {
+        return Err("provide either code or startChar/endChar/replacement, not both".to_owned());
+    }
+
+    Ok(Command::EditScriptNode { node, code, replace_range, name, params, open_editor })
 }
 
 fn respond(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {

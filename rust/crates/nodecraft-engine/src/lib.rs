@@ -11,6 +11,8 @@ mod cache;
 mod display_eval;
 mod exact_eval;
 pub mod import_io;
+pub mod script_rhai;
+pub mod scx_host;
 mod scx_ops;
 pub use import_io::ImportContext;
 

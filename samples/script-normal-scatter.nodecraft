@@ -1,0 +1,54 @@
+{
+  "definitions": [],
+  "id": "Normal Scatter",
+  "root": {
+    "connections": [
+      {"from":"solid","in":"target","out":"shape","to":"script"},
+      {"from":"solid-copy1","in":"item","out":"shape","to":"script"}
+    ],
+    "id": "root",
+    "interface": {"inputs":[],"outputs":[]},
+    "kind": "graph",
+    "name": "Root",
+    "nodes": [
+      {
+        "expressions": {"count":"500","embed":".5","spacing":"2"},
+        "id": "script",
+        "suppressed": false,
+        "type": "script",
+        "values": {
+          "code": "fn inputs() {\n    [\"target\", \"item\"]\n}\n\nfn outputs() {\n    [\"shape\"]\n}\n\nfn controls() {\n    [\n        choice(\"mode\", \"Boolean\", \"add\", [\n            [\"add\", \"Add (Union)\"],\n            [\"subtract\", \"Subtract (Cut)\"],\n            [\"separate\", \"Separate\"],\n        ]),\n        number(\"count\", \"Count\", 36.0, 1.0, 2000.0, 1.0),\n        length(\"spacing\", \"Min Spacing\", 4.0, 0.0, 100.0, 0.5),\n        number(\"seed\", \"Seed\", 7.0, 0.0, 9999.0, 1.0),\n        length(\"embed\", \"Embed Depth\", 0.5, -10.0, 10.0, 0.25),\n        switch(\"include_host\", \"Keep Target\", true),\n    ]\n}\n\n// Target surface: wired \"target\" input, or fallback to \"item\".\nlet host = if scx.has_input(\"target\") {\n    scx.input(\"target\")\n} else {\n    scx.input(\"item\")\n};\n\n// Item to scatter: wired \"item\" input, or a fallback cone.\nlet proto = if scx.has_input(\"item\") {\n    let raw = scx.input(\"item\");\n    let b = scx.bounds(raw);\n    let cx = (b[0] + b[3]) * 0.5;\n    let cy = (b[1] + b[4]) * 0.5;\n    scx.translate(raw, -cx, -cy, -b[2] - embed)\n} else {\n    scx.translate(scx.cone(1.8, 0.0, 5.0), 0.0, 0.0, 2.5 - embed)\n};\n\nlet samples = scx.sample_surface(host, count, seed, spacing);\nlet placed = [];\nfor s in samples {\n    placed.push(scx.place_on_normal(proto, s));\n}\n\nlet output = if placed.is_empty() {\n    host\n} else if mode == \"add\" {\n    let all = [];\n    if include_host {\n        all.push(host);\n    }\n    for p in placed {\n        all.push(p);\n    }\n    let result = all[0];\n    try {\n        result = scx.union_all(all);\n    } catch (err) {\n        let i = 1;\n        while i < all.len() {\n            try {\n                result = scx.union(result, all[i]);\n            } catch (e) {}\n            i += 1;\n        }\n    }\n    result\n} else if mode == \"subtract\" {\n    let result = host;\n    try {\n        result = scx.subtract_all(host, placed);\n    } catch (err) {\n        for p in placed {\n            try {\n                result = scx.subtract(result, p);\n            } catch (e) {}\n        }\n    }\n    result\n} else {\n    let out = [];\n    if include_host {\n        out.push(host);\n    }\n    for p in placed {\n        out.push(p);\n    }\n    out\n};\n\noutput\n",
+          "count": 500.0,
+          "embed": 0.5,
+          "include_host": true,
+          "inputs": ["target","item"],
+          "language": "rhai",
+          "mode": "subtract",
+          "name": "Normal Scatter",
+          "outputs": ["shape"],
+          "spacing": 2.0
+        },
+        "x": 356.31460186326876,
+        "y": 162.47129678633064
+      },
+      {
+        "id": "solid",
+        "suppressed": false,
+        "type": "solid",
+        "values": {"primitiveType":"sphere"},
+        "x": 279.00155451893806,
+        "y": -48.470232700929046
+      },
+      {
+        "expressions": {"bottomRadius":"2","height":"10","length":"5","radius":"1","topRadius":"1","width":"5"},
+        "id": "solid-copy1",
+        "suppressed": false,
+        "type": "solid",
+        "values": {"bottomRadius":2.0,"height":10.0,"length":5.0,"primitiveType":"sphere","radius":1.0,"topRadius":1.0,"width":5.0},
+        "x": 491.28762351581827,
+        "y": -41.399657170288265
+      }
+    ]
+  },
+  "schemaVersion": 1
+}

@@ -169,6 +169,13 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!("groupoutput", GEOMETRY, ValueKind::Geometry, true, true),
     descriptor!("time", GEOMETRY, ValueKind::Geometry, true, true),
     descriptor!("sceneTransform", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!(
+        "script",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -833,7 +840,131 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "chamfer",
     "fillet",
     "look",
+    "script",
 ];
+
+// ---------------------------------------------------------------------------
+// Dynamic script-node control schema
+// ---------------------------------------------------------------------------
+
+/// Widget kind for a user-defined control declared by a `script` node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScriptControlKind {
+    Length,
+    Angle,
+    Unitless,
+    Switch,
+    Text,
+    Choice,
+}
+
+/// Dynamic inspector control definition emitted by a `script` node's `controls()`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptControl {
+    pub key: String,
+    pub label: String,
+    pub kind: ScriptControlKind,
+    pub default: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<(String, String)>,
+}
+
+pub const DEFAULT_SCRIPT_LANGUAGE: &str = "rhai";
+
+pub const DEFAULT_SCRIPT_CODE: &str = r#"fn controls() {
+    [
+        length("width", "Width", 30.0, 2.0, 200.0, 0.5),
+        length("height", "Height", 20.0, 2.0, 200.0, 0.5),
+        length("hole_radius", "Hole Radius", 6.0, 0.0, 80.0, 0.5),
+        length("fillet_radius", "Fillet", 2.0, 0.0, 20.0, 0.25),
+    ]
+}
+
+let body = scx.box(width, width, height);
+if hole_radius > 0.0 {
+    let hole = scx.cylinder(hole_radius, height + 2.0);
+    body = scx.subtract(body, hole);
+}
+if fillet_radius > 0.0 {
+    body = scx.fillet_all(body, fillet_radius);
+}
+body"#;
+
+pub const MAX_SCRIPT_PORTS: usize = 8;
+
+/// Whether `key` is reserved by the `script` node itself and cannot be used as
+/// a dynamic control key.
+#[must_use]
+pub fn is_reserved_script_field(key: &str) -> bool {
+    matches!(key, "code" | "language" | "controls" | "inputs" | "outputs" | "name")
+}
+
+/// Whether `node_type` is the procedural Rhai `script` node.
+#[must_use]
+pub fn is_script_node(node_type: &str) -> bool {
+    node_type == "script"
+}
+
+/// Parse `values[field]` (`"inputs"` or `"outputs"`) into deduplicated,
+/// non-empty trimmed port names, preserving declaration order (capped at 8).
+///
+/// Absent or non-array values default to `["shape"]`; an explicit empty array
+/// `[]` returns an empty `Vec`.
+#[must_use]
+pub fn parse_script_ports(values: &serde_json::Value, field: &str) -> Vec<String> {
+    let Some(items) = values.get(field).and_then(serde_json::Value::as_array) else {
+        return vec!["shape".to_owned()];
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut ports = Vec::with_capacity(items.len().min(MAX_SCRIPT_PORTS));
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            ports.push(trimmed.to_owned());
+            if ports.len() >= MAX_SCRIPT_PORTS {
+                break;
+            }
+        }
+    }
+    ports
+}
+
+/// Parse `values["controls"]` into validated, deduplicated [`ScriptControl`]s,
+/// preserving declaration order while skipping invalid, empty, or reserved keys.
+#[must_use]
+pub fn parse_script_controls(values: &serde_json::Value) -> Vec<ScriptControl> {
+    let Some(items) = values.get("controls").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut controls = Vec::new();
+    for item in items {
+        let Ok(control) = serde_json::from_value::<ScriptControl>(item.clone()) else {
+            continue;
+        };
+        if control.key.trim().is_empty() || is_reserved_script_field(&control.key) {
+            continue;
+        }
+        if seen.insert(control.key.clone()) {
+            controls.push(control);
+        }
+    }
+    controls
+}
 
 /// Whether this node type owns a CAD source path that can be ingested,
 /// watched or rewritten relative to the document folder. A contract capability
@@ -1031,6 +1162,7 @@ mod tests {
             "linkedpart",
             "time",
             "sceneTransform",
+            "script",
         ] {
             assert!(descriptor(node_type).is_some(), "missing descriptor for {node_type}");
         }
@@ -1388,6 +1520,169 @@ mod capability_tests {
         assert_eq!(
             resolve_choice("fuse", &serde_json::json!({"op": "intersect"}), "mode").as_deref(),
             Some("intersect")
+        );
+    }
+
+    #[test]
+    fn script_control_round_trips_json() {
+        let controls = vec![
+            ScriptControl {
+                key: "width".into(),
+                label: "Width".into(),
+                kind: ScriptControlKind::Length,
+                default: serde_json::json!(30.0),
+                min: Some(2.0),
+                max: Some(200.0),
+                step: Some(0.5),
+                choices: Vec::new(),
+            },
+            ScriptControl {
+                key: "angle".into(),
+                label: "Angle".into(),
+                kind: ScriptControlKind::Angle,
+                default: serde_json::json!(45.0),
+                min: Some(-180.0),
+                max: Some(180.0),
+                step: Some(1.0),
+                choices: Vec::new(),
+            },
+            ScriptControl {
+                key: "count".into(),
+                label: "Count".into(),
+                kind: ScriptControlKind::Unitless,
+                default: serde_json::json!(4.0),
+                min: Some(1.0),
+                max: Some(20.0),
+                step: Some(1.0),
+                choices: Vec::new(),
+            },
+            ScriptControl {
+                key: "hollow".into(),
+                label: "Hollow".into(),
+                kind: ScriptControlKind::Switch,
+                default: serde_json::json!(true),
+                min: None,
+                max: None,
+                step: None,
+                choices: Vec::new(),
+            },
+            ScriptControl {
+                key: "tag".into(),
+                label: "Tag".into(),
+                kind: ScriptControlKind::Text,
+                default: serde_json::json!("part"),
+                min: None,
+                max: None,
+                step: None,
+                choices: Vec::new(),
+            },
+            ScriptControl {
+                key: "profile".into(),
+                label: "Profile".into(),
+                kind: ScriptControlKind::Choice,
+                default: serde_json::json!("square"),
+                min: None,
+                max: None,
+                step: None,
+                choices: vec![("square".into(), "Square".into()), ("round".into(), "Round".into())],
+            },
+        ];
+        let json = serde_json::to_value(&controls).expect("serialize script controls");
+        assert_eq!(json[0]["kind"], "length");
+        assert!(json[3].get("min").is_none());
+        assert!(json[3].get("choices").is_none());
+        let decoded: Vec<ScriptControl> =
+            serde_json::from_value(json).expect("deserialize script controls");
+        assert_eq!(decoded, controls);
+    }
+
+    #[test]
+    fn parse_script_controls_filters_invalid_reserved_and_duplicate_keys() {
+        let values = serde_json::json!({
+            "controls": [
+                {
+                    "key": "width",
+                    "label": "Width",
+                    "kind": "length",
+                    "default": 30.0,
+                    "min": 2.0,
+                    "max": 200.0,
+                    "step": 0.5
+                },
+                {"key": "", "label": "Empty", "kind": "length", "default": 1.0},
+                {"key": "   ", "label": "Whitespace", "kind": "length", "default": 1.0},
+                {"key": "code", "label": "Code", "kind": "text", "default": ""},
+                {"key": "language", "label": "Language", "kind": "text", "default": "rhai"},
+                {"key": "controls", "label": "Controls", "kind": "text", "default": ""},
+                {"key": "name", "label": "Name", "kind": "text", "default": ""},
+                {"key": "broken", "kind": "unknownKind"},
+                {
+                    "key": "width",
+                    "label": "Duplicate Width",
+                    "kind": "length",
+                    "default": 99.0
+                },
+                {
+                    "key": "enabled",
+                    "label": "Enabled",
+                    "kind": "switch",
+                    "default": false
+                }
+            ]
+        });
+
+        let parsed = parse_script_controls(&values);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].key, "width");
+        assert_eq!(parsed[0].label, "Width");
+        assert_eq!(parsed[1].key, "enabled");
+        assert_eq!(parsed[1].kind, ScriptControlKind::Switch);
+        assert!(parse_script_controls(&serde_json::json!({})).is_empty());
+        assert!(parse_script_controls(&serde_json::json!({"controls": "bad"})).is_empty());
+    }
+
+    #[test]
+    fn script_descriptor_and_defaults_are_registered() {
+        let desc = descriptor("script").expect("script descriptor");
+        assert_eq!(desc.output, ValueKind::Geometry);
+        assert!(desc.exact);
+        assert!(desc.mesh);
+        assert_eq!(
+            desc.inputs,
+            &[PortSpec { name: "shape", kind: ValueKind::Any, required: false }]
+        );
+        assert!(part_display_supported("script"));
+        assert_eq!(DEFAULT_SCRIPT_LANGUAGE, "rhai");
+        assert!(DEFAULT_SCRIPT_CODE.contains("fn controls()"));
+        assert!(is_reserved_script_field("code"));
+        assert!(is_reserved_script_field("language"));
+        assert!(is_reserved_script_field("controls"));
+        assert!(is_reserved_script_field("inputs"));
+        assert!(is_reserved_script_field("outputs"));
+        assert!(is_reserved_script_field("name"));
+        assert!(!is_reserved_script_field("width"));
+    }
+
+    #[test]
+    fn parse_script_ports_defaults_deduplicates_trims_and_caps_at_eight() {
+        assert_eq!(parse_script_ports(&serde_json::json!({}), "inputs"), vec!["shape"]);
+        assert_eq!(
+            parse_script_ports(&serde_json::json!({"inputs": "bad"}), "inputs"),
+            vec!["shape"]
+        );
+        assert!(parse_script_ports(&serde_json::json!({"inputs": []}), "inputs").is_empty());
+        assert_eq!(
+            parse_script_ports(
+                &serde_json::json!({
+                    "inputs": [" target ", "", "   ", 42, "item", "target", "extra1", "extra2", "extra3", "extra4", "extra5", "extra6", "extra7"]
+                }),
+                "inputs"
+            ),
+            vec!["target", "item", "extra1", "extra2", "extra3", "extra4", "extra5", "extra6"]
+        );
+        assert_eq!(
+            parse_script_ports(&serde_json::json!({"outputs": ["out_a", "out_b"]}), "outputs"),
+            vec!["out_a", "out_b"]
         );
     }
 }

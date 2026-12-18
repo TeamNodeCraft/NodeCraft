@@ -85,7 +85,7 @@ enum Widget {
         step: f64,
         kind: nodecraft_node_contract::NumberKind,
     },
-    Choice(&'static [(&'static str, &'static str)]),
+    Choice(Vec<(String, String)>),
 }
 
 #[derive(Clone)]
@@ -112,9 +112,11 @@ fn choice(
     key: &'static str,
     label: &'static str,
     default: &'static str,
-    choices: &'static [(&'static str, &'static str)],
+    choices: &[(&str, &str)],
 ) -> FieldSpec {
-    field(key, label, Value::String(default.to_owned()), Widget::Choice(choices))
+    let owned_choices =
+        choices.iter().map(|(value, text)| ((*value).to_owned(), (*text).to_owned())).collect();
+    field(key, label, Value::String(default.to_owned()), Widget::Choice(owned_choices))
 }
 
 fn primitive_specs(node: &GraphNode) -> Vec<FieldSpec> {
@@ -424,9 +426,49 @@ fn contract_field_specs(fields: &[nodecraft_node_contract::NodeFieldSpec]) -> Ve
                 nodecraft_node_contract::FieldKind::Number { min, max, step, kind } => {
                     Widget::Number { min, max, step, kind }
                 }
-                nodecraft_node_contract::FieldKind::Choice(choices) => Widget::Choice(choices),
+                nodecraft_node_contract::FieldKind::Choice(choices) => Widget::Choice(
+                    choices
+                        .iter()
+                        .map(|(value, text)| ((*value).to_owned(), (*text).to_owned()))
+                        .collect(),
+                ),
             };
             FieldSpec { key: spec.key.to_owned(), label: spec.label.to_owned(), default, widget }
+        })
+        .collect()
+}
+
+/// Convert `script` node controls resolved from Rhai or stored schema into
+/// standard inspector [`FieldSpec`]s so dynamic controls share the same widgets.
+fn script_control_specs(node: &GraphNode) -> Vec<FieldSpec> {
+    use nodecraft_node_contract::{NumberKind, ScriptControlKind};
+    nodecraft_engine::script_rhai::resolve_script_controls(&node.values)
+        .into_iter()
+        .map(|control| {
+            let widget = match control.kind {
+                ScriptControlKind::Length => Widget::Number {
+                    min: control.min,
+                    max: control.max,
+                    step: control.step.unwrap_or(0.5),
+                    kind: NumberKind::Length,
+                },
+                ScriptControlKind::Angle => Widget::Number {
+                    min: control.min,
+                    max: control.max,
+                    step: control.step.unwrap_or(1.0),
+                    kind: NumberKind::Angle,
+                },
+                ScriptControlKind::Unitless => Widget::Number {
+                    min: control.min,
+                    max: control.max,
+                    step: control.step.unwrap_or(1.0),
+                    kind: NumberKind::Unitless,
+                },
+                ScriptControlKind::Switch => Widget::Switch,
+                ScriptControlKind::Text => Widget::Text,
+                ScriptControlKind::Choice => Widget::Choice(control.choices),
+            };
+            FieldSpec { key: control.key, label: control.label, default: control.default, widget }
         })
         .collect()
 }
@@ -449,13 +491,14 @@ fn known_specs(node: &GraphNode) -> Vec<FieldSpec> {
             text("directory", "Directory", ""),
             switch("overwrite", "Overwrite", false),
         ],
+        "script" => script_control_specs(node),
         _ => Vec::new(),
     }
 }
 
 /// Values restored by the inspector reset action. This replaces settings for the
 /// node type while preserving asset/geometry payloads (STEP paths, sketch and
-/// spline point data) that are not settings.
+/// spline point data, and script source/schema) that are not settings.
 pub fn reset_values(node: &GraphNode) -> Vec<Change> {
     let mut values = serde_json::Map::new();
     for spec in known_specs(node) {
@@ -473,7 +516,9 @@ pub fn reset_values(node: &GraphNode) -> Vec<Change> {
         }
         _ => {}
     }
-    for key in ["path", "sketch", "points"] {
+    for key in
+        ["path", "sketch", "points", "code", "language", "controls", "inputs", "outputs", "name"]
+    {
         if let Some(value) = node.values.get(key) {
             values.insert(key.to_owned(), value.clone());
         }
@@ -686,13 +731,13 @@ fn draw_choice(
     ui: &mut Ui,
     key: &str,
     value: &mut String,
-    choices: &[(&str, &str)],
+    choices: &[(String, String)],
     width: f32,
 ) -> bool {
     let selected = choices
         .iter()
-        .find(|(candidate, _)| *candidate == value.as_str())
-        .map(|(_, label)| *label)
+        .find(|(candidate, _)| candidate.as_str() == value.as_str())
+        .map(|(_, label)| label.as_str())
         .unwrap_or(value.as_str());
     let mut changed = false;
     egui::ComboBox::from_id_salt(format!("inspector-{key}"))
@@ -700,7 +745,7 @@ fn draw_choice(
         .width(width)
         .show_ui(ui, |ui| {
             for (candidate, label) in choices {
-                if ui.selectable_value(value, (*candidate).to_owned(), *label).changed() {
+                if ui.selectable_value(value, candidate.clone(), label.as_str()).changed() {
                     changed = true;
                 }
             }
@@ -817,6 +862,12 @@ pub fn node_title(node: &GraphNode) -> String {
         let kind = node.values.get("primitiveType").and_then(Value::as_str).unwrap_or("box");
         return nodecraft_node_contract::primitive_label(kind)
             .map_or_else(|| title_case(kind), str::to_owned);
+    }
+    if node.node_type == "script"
+        && let Some(name) = node.values.get("name").and_then(Value::as_str).map(str::trim)
+        && !name.is_empty()
+    {
+        return name.to_owned();
     }
     if let Some(metadata) = metadata {
         return metadata.label.to_owned();
@@ -1343,15 +1394,18 @@ fn step_import_fields(
         });
     }
     let path_mode = step_import_field("pathMode");
-    let path_mode_choices = match path_mode.kind {
-        nodecraft_node_contract::FieldKind::Choice(choices) => choices,
+    let path_mode_choices: Vec<(String, String)> = match path_mode.kind {
+        nodecraft_node_contract::FieldKind::Choice(choices) => choices
+            .iter()
+            .map(|(value, label)| ((*value).to_owned(), (*label).to_owned()))
+            .collect(),
         _ => unreachable!("stepimporter.pathMode is a choice field"),
     };
     let mut mode = nodecraft_engine::import_io::path_mode(&node.values).to_owned();
     let mut selected_mode = None;
     ui.add_enabled_ui(controls_enabled, |ui| {
         field_row(ui, path_mode.label, |ui, control_width| {
-            if draw_choice(ui, path_mode.key, &mut mode, path_mode_choices, control_width) {
+            if draw_choice(ui, path_mode.key, &mut mode, &path_mode_choices, control_width) {
                 selected_mode = Some(mode.clone());
             }
         });
@@ -1517,6 +1571,23 @@ fn action_buttons(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
     }
 }
 
+fn script_name_field(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
+    let mut name = node.values.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+    field_row(ui, "Name", |ui, control_width| {
+        if ui
+            .add_sized(
+                [control_width, FIELD_ROW_HEIGHT],
+                egui::TextEdit::singleline(&mut name).hint_text("Script name"),
+            )
+            .changed()
+        {
+            output
+                .changes
+                .push(Change { field: "name".to_owned(), value: Value::String(name.clone()) });
+        }
+    });
+}
+
 /// The loaded STEP file's display name, without its extension.
 fn step_file_name(node: &GraphNode) -> Option<String> {
     let path = node.values.get("path").and_then(Value::as_str)?;
@@ -1656,6 +1727,9 @@ pub fn show(
                 active_selection == Some("edges"),
             );
             ui.add_space(6.0);
+        }
+        if node.node_type == "script" {
+            script_name_field(ui, node, &mut output);
         }
         for spec in &specs {
             let mut value = current_value(node, spec);
@@ -1832,7 +1906,13 @@ mod tests {
                 rows = spline_points(ui, &node, &mut output);
                 let mut value = "a".to_owned();
                 field_row(ui, "Popup", |ui, width| {
-                    draw_choice(ui, "test-popup", &mut value, &[("a", "A")], width);
+                    draw_choice(
+                        ui,
+                        "test-popup",
+                        &mut value,
+                        &[("a".to_owned(), "A".to_owned())],
+                        width,
+                    );
                     popup_right = Some(ui.max_rect().right());
                 });
             },
@@ -2629,5 +2709,227 @@ mod tests {
             vec!["face:2".to_owned(), "body:1:face:5".to_owned()],
         );
         assert!(topology_reference_ids(&node, "edges").is_empty());
+    }
+
+    #[test]
+    fn script_node_known_specs_reads_controls_from_rhai_code() {
+        let script = node(
+            "script",
+            serde_json::json!({
+                "language": nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE,
+                "code": nodecraft_node_contract::DEFAULT_SCRIPT_CODE,
+            }),
+        );
+        let specs = known_specs(&script);
+        let keys: Vec<&str> = specs.iter().map(|spec| spec.key.as_str()).collect();
+        assert_eq!(keys, ["width", "height", "hole_radius", "fillet_radius"]);
+
+        let check = |idx: usize, label: &str, default: f64, min: f64, max: f64, step: f64| {
+            let spec = &specs[idx];
+            assert_eq!(spec.label, label);
+            assert_eq!(spec.default, serde_json::json!(default));
+            assert!(matches!(
+                spec.widget,
+                Widget::Number {
+                    min: Some(actual_min),
+                    max: Some(actual_max),
+                    step: actual_step,
+                    kind: nodecraft_node_contract::NumberKind::Length,
+                } if (actual_min - min).abs() < 1e-9
+                    && (actual_max - max).abs() < 1e-9
+                    && (actual_step - step).abs() < 1e-9
+            ));
+        };
+        check(0, "Width", 30.0, 2.0, 200.0, 0.5);
+        check(1, "Height", 20.0, 2.0, 200.0, 0.5);
+        check(2, "Hole Radius", 6.0, 0.0, 80.0, 0.5);
+        check(3, "Fillet", 2.0, 0.0, 20.0, 0.25);
+    }
+
+    #[test]
+    fn script_node_known_specs_supports_all_control_kinds() {
+        let code = r#"fn controls() {
+    [
+        switch("chamfer_top", "Chamfer Top", true),
+        text("tag", "Tag", "rev-a"),
+        choice("profile", "Profile", "round", [["round", "Round"], ["square", "Square"]]),
+        angle("twist", "Twist", 45.0, -180.0, 180.0, ()),
+        number("spokes", "Spokes", 6, 1, 24, 1),
+    ]
+}
+scx.box(10.0, 10.0, 10.0)"#;
+        let script = node("script", serde_json::json!({ "language": "rhai", "code": code }));
+        let specs = known_specs(&script);
+        assert_eq!(specs.len(), 5);
+
+        assert_eq!(specs[0].key, "chamfer_top");
+        assert_eq!(specs[0].default, serde_json::json!(true));
+        assert!(matches!(specs[0].widget, Widget::Switch));
+
+        assert_eq!(specs[1].key, "tag");
+        assert_eq!(specs[1].default, serde_json::json!("rev-a"));
+        assert!(matches!(specs[1].widget, Widget::Text));
+
+        assert_eq!(specs[2].key, "profile");
+        assert_eq!(specs[2].default, serde_json::json!("round"));
+        match &specs[2].widget {
+            Widget::Choice(choices) => {
+                assert_eq!(
+                    choices,
+                    &vec![
+                        ("round".to_owned(), "Round".to_owned()),
+                        ("square".to_owned(), "Square".to_owned()),
+                    ]
+                );
+            }
+            _ => panic!("expected Widget::Choice"),
+        }
+
+        assert_eq!(specs[3].key, "twist");
+        assert_eq!(specs[3].default, serde_json::json!(45.0));
+        assert!(matches!(
+            specs[3].widget,
+            Widget::Number {
+                min: Some(-180.0),
+                max: Some(180.0),
+                step: 1.0,
+                kind: nodecraft_node_contract::NumberKind::Angle,
+            }
+        ));
+
+        assert_eq!(specs[4].key, "spokes");
+        assert_eq!(specs[4].default, serde_json::json!(6.0));
+        assert!(matches!(
+            specs[4].widget,
+            Widget::Number {
+                min: Some(1.0),
+                max: Some(24.0),
+                step: 1.0,
+                kind: nodecraft_node_contract::NumberKind::Unitless,
+            }
+        ));
+    }
+
+    #[test]
+    fn script_node_reset_restores_control_defaults_and_preserves_code() {
+        let code = nodecraft_node_contract::DEFAULT_SCRIPT_CODE;
+        let script = node(
+            "script",
+            serde_json::json!({
+                "name": "Mounting Plate",
+                "language": "rhai",
+                "code": code,
+                "inputs": ["target", "item"],
+                "outputs": ["shape"],
+                "width": 95.0,
+                "height": 42.0,
+                "hole_radius": 12.0,
+                "fillet_radius": 4.5,
+            }),
+        );
+        let reset = reset_values(&script);
+        assert!(reset.iter().any(|c| c.field == "width" && c.value == serde_json::json!(30.0)));
+        assert!(reset.iter().any(|c| c.field == "height" && c.value == serde_json::json!(20.0)));
+        assert!(
+            reset.iter().any(|c| c.field == "hole_radius" && c.value == serde_json::json!(6.0))
+        );
+        assert!(
+            reset.iter().any(|c| c.field == "fillet_radius" && c.value == serde_json::json!(2.0))
+        );
+        assert!(reset.iter().any(|c| c.field == "code" && c.value == serde_json::json!(code)));
+        assert!(
+            reset.iter().any(|c| c.field == "language" && c.value == serde_json::json!("rhai"))
+        );
+        assert!(
+            reset
+                .iter()
+                .any(|c| c.field == "inputs" && c.value == serde_json::json!(["target", "item"]))
+        );
+        assert!(
+            reset.iter().any(|c| c.field == "outputs" && c.value == serde_json::json!(["shape"]))
+        );
+        assert!(
+            reset
+                .iter()
+                .any(|c| c.field == "name" && c.value == serde_json::json!("Mounting Plate"))
+        );
+    }
+
+    #[test]
+    fn script_node_title_uses_non_empty_name_and_falls_back_to_script() {
+        let named = node("script", serde_json::json!({ "name": "  Hex Nut  " }));
+        assert_eq!(node_title(&named), "Hex Nut");
+
+        let blank = node("script", serde_json::json!({ "name": "   " }));
+        assert_eq!(node_title(&blank), "Script");
+
+        let unnamed = node("script", serde_json::json!({}));
+        assert_eq!(node_title(&unnamed), "Script");
+    }
+
+    #[test]
+    fn script_name_field_emits_name_change_on_edit() {
+        let ctx = egui::Context::default();
+        let script = node(
+            "script",
+            serde_json::json!({
+                "name": "Old",
+                "language": "rhai",
+                "code": "scx.box(10.0, 10.0, 10.0)",
+            }),
+        );
+        let base_raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(248.0, 400.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut click_pos = egui::Pos2::ZERO;
+        let run_show = |raw: egui::RawInput, click_pos: &mut egui::Pos2| -> Output {
+            let mut out = Output::default();
+            let mut frame = ctx.run_ui(raw, |ui| {
+                ui.set_width(248.0);
+                let top = ui.cursor().top();
+                out = show(ui, &script, &[], None, false, false, false, None, false, None, None);
+                *click_pos = egui::pos2(180.0, top + 28.0);
+            });
+            frame.textures_delta.clear();
+            out
+        };
+
+        // Frame 0: initial layout so egui registers widget rects.
+        let _ = run_show(base_raw.clone(), &mut click_pos);
+
+        // Frame 1: click inside the Name TextEdit in the control column.
+        let mut click_raw = base_raw.clone();
+        click_raw.events.push(egui::Event::PointerMoved(click_pos));
+        click_raw.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        click_raw.events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_show(click_raw, &mut click_pos);
+
+        // Frame 2: type into the focused Name TextEdit.
+        let mut type_raw = base_raw;
+        type_raw.events.push(egui::Event::Text("2".to_owned()));
+        let output = run_show(type_raw, &mut click_pos);
+        assert!(
+            output
+                .changes
+                .iter()
+                .any(|change| change.field == "name" && change.value == serde_json::json!("Old2")),
+            "expected name change in {:?}",
+            output.changes,
+        );
     }
 }

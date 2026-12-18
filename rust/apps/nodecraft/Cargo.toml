@@ -49,6 +49,7 @@ nodecraft-expr = { path = "../../crates/nodecraft-expr" }
 nodecraft-search = { path = "../../crates/nodecraft-search" }
 nodecraft-dock = { path = "../../crates/nodecraft-dock" }
 nodecraft-color-picker = { path = "../../crates/nodecraft-color-picker" }
+nodecraft-script-editor = { path = "../../crates/nodecraft-script-editor" }
 # One app-wide file watcher. Pinned to the latest stable release older than two
 # weeks at the time of writing (8.2.2 was too new).
 notify = "=8.2.1"

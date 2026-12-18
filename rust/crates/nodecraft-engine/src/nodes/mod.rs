@@ -51,6 +51,7 @@ mod mirror;
 mod offsetfaces;
 mod primitive;
 mod scatter;
+mod script;
 mod shell;
 mod sketch;
 mod spline;
@@ -908,6 +909,7 @@ static NODES: &[&dyn BuiltinNode] = &[
     &mirror::Mirror,
     &offsetfaces::OffsetFaces,
     &scatter::Scatter,
+    &script::ScriptNode,
     &shell::Shell,
     &sketch::SketchNode,
     &spline::Spline,

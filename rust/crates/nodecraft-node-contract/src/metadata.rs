@@ -22,6 +22,7 @@ pub enum DockSection {
     Organise,
     Animate,
     Io,
+    Scripts,
 }
 
 /// Where a node type's icon key comes from.
@@ -496,6 +497,25 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         false,
         None,
     ),
+    docked(
+        with_dock_label(
+            plain(
+                "script",
+                "graph",
+                "Script",
+                "SCRIPT",
+                "Script",
+                "Script",
+                "Generates or modifies geometry using a Rhai script and custom controls.",
+            ),
+            "New Script",
+        ),
+        DockSection::Scripts,
+        "",
+        0,
+        false,
+        None,
+    ),
     // Legacy document node types: the canvas and inspector still resolve them so
     // an older file keeps its icon and title.
     plain("box", "box", "Node", "VALUES", "Box", "Box", ""),
@@ -709,5 +729,17 @@ mod tests {
             ),
         );
         assert_eq!(description("graph", &serde_json::json!({})), None);
+        let script = metadata("script").expect("script metadata");
+        assert_eq!(script.icon, "graph");
+        assert_eq!(script.label, "Script");
+        assert_eq!(script.card_label, "Script");
+        assert_eq!(script.dock_label, "New Script");
+        assert_eq!(script.category, "Script");
+        assert_eq!(script.section, "SCRIPT");
+        assert_eq!(
+            script.dock.map(|dock| (dock.section, dock.group, dock.order)),
+            Some((DockSection::Scripts, "", 0))
+        );
+        assert!(description("script", &serde_json::json!({})).is_some());
     }
 }

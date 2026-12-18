@@ -17,6 +17,14 @@ impl DisplayMesh {
     pub fn render_mesh(&self, lod: usize) -> &CraftMesh {
         self.lods.get(lod.saturating_sub(1)).map_or(&self.mesh, |lod| &lod.mesh)
     }
+
+    /// True when this display carries at least one vertex or edge. An empty
+    /// mesh (for example from a sketch-only target) has no 3D bounds and must
+    /// not be framed as a 1 mm solid at the origin.
+    #[must_use]
+    pub fn has_geometry(&self) -> bool {
+        !self.mesh.positions.is_empty() || !self.edges.is_empty()
+    }
 }
 
 #[derive(Clone)]

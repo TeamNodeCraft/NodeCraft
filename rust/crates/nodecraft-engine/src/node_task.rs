@@ -112,21 +112,82 @@ impl NodeInputs {
 /// Exact work that can execute on a single kernel worker.
 pub(crate) enum ExactNodeTask {
     Primitive(Node),
-    Boolean { op: BooleanOp, a: Vec<SolidBody>, b: Vec<SolidBody> },
-    Extrude { body: SolidBody, face_index: usize, amount: f64 },
-    ExtrudeSketch { output: std::sync::Arc<crate::SketchOutput>, amount: f64 },
-    Fillet { body: SolidBody, values: serde_json::Value },
-    Shell { body: SolidBody, signed_thickness: f64, openings: Vec<usize> },
-    Mirror { brep: Brep, values: serde_json::Value },
-    LoftSketch { bottom: crate::SketchOutput, top: crate::SketchOutput, ruled: bool },
-    Chamfer { body: SolidBody, values: serde_json::Value },
-    SurfaceLoft { sections: Vec<crate::SketchOutput>, ruled: bool },
-    BooleanLists { op: BooleanOp, a: Vec<SolidBody>, b: Vec<SolidBody> },
-    ExtrudeFeature { body: SolidBody, face_index: usize, amount: f64, operation: String },
-    OffsetFaces { body: SolidBody, faces: Vec<usize>, distance: f64 },
-    LookMany { breps: Vec<std::sync::Arc<Brep>>, colour: [f64; 3] },
-    Realize { body: SolidBody, placement: nodecraft_exact::Placement },
-    FaceLoft { bottom: Brep, top: Brep, ruled: bool, cap_ends: bool },
+    Boolean {
+        op: BooleanOp,
+        a: Vec<SolidBody>,
+        b: Vec<SolidBody>,
+    },
+    Extrude {
+        body: SolidBody,
+        face_index: usize,
+        amount: f64,
+    },
+    ExtrudeSketch {
+        output: std::sync::Arc<crate::SketchOutput>,
+        amount: f64,
+    },
+    Fillet {
+        body: SolidBody,
+        values: serde_json::Value,
+    },
+    Shell {
+        body: SolidBody,
+        signed_thickness: f64,
+        openings: Vec<usize>,
+    },
+    Mirror {
+        brep: Brep,
+        values: serde_json::Value,
+    },
+    LoftSketch {
+        bottom: crate::SketchOutput,
+        top: crate::SketchOutput,
+        ruled: bool,
+    },
+    Chamfer {
+        body: SolidBody,
+        values: serde_json::Value,
+    },
+    SurfaceLoft {
+        sections: Vec<crate::SketchOutput>,
+        ruled: bool,
+    },
+    BooleanLists {
+        op: BooleanOp,
+        a: Vec<SolidBody>,
+        b: Vec<SolidBody>,
+    },
+    ExtrudeFeature {
+        body: SolidBody,
+        face_index: usize,
+        amount: f64,
+        operation: String,
+    },
+    OffsetFaces {
+        body: SolidBody,
+        faces: Vec<usize>,
+        distance: f64,
+    },
+    LookMany {
+        breps: Vec<std::sync::Arc<Brep>>,
+        colour: [f64; 3],
+    },
+    Realize {
+        body: SolidBody,
+        placement: nodecraft_exact::Placement,
+    },
+    FaceLoft {
+        bottom: Brep,
+        top: Brep,
+        ruled: bool,
+        cap_ends: bool,
+    },
+    Script {
+        language: String,
+        code: String,
+        params: serde_json::Map<String, serde_json::Value>,
+        named_inputs: Vec<(String, Vec<SolidBody>)>,
+    },
 }
 
 impl ExactNodeTask {
@@ -147,6 +208,7 @@ impl ExactNodeTask {
                 | "loft"
                 | "surfaceloft"
                 | "chamfer"
+                | "script"
         )
     }
 
@@ -262,6 +324,11 @@ impl ExactNodeTask {
             Self::Boolean { op, a, b } => {
                 let (results, _warnings) = boolean_solids(kernel, &a, &b, op)?;
                 boolean_shape(kernel, results)
+            }
+            Self::Script { language, code, params, named_inputs } => {
+                let (bodies, _warnings) =
+                    run_script_task(kernel, &language, &code, &params, named_inputs)?;
+                Ok(NodeOutput::Shapes(bodies))
             }
         }
     }
@@ -390,8 +457,21 @@ fn run_edge_session(
     Ok((blended.brep, blended.warnings))
 }
 
+fn run_script_task(
+    kernel: &mut Kernel,
+    language: &str,
+    code: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+    named_inputs: Vec<(String, Vec<SolidBody>)>,
+) -> Result<(Vec<SolidBody>, Vec<String>), String> {
+    if language != "rhai" {
+        return Err(format!("Unsupported script language {language:?}; expected \"rhai\"."));
+    }
+    crate::script_rhai::run_rhai_script_with_named_inputs(kernel, code, params, named_inputs)
+}
+
 impl ExactNodeTask {
-    /// Run a task that can produce warnings (fillet/chamfer, and a Boolean whose result
+    /// Run a task that can produce warnings (fillet/chamfer, script, and a Boolean whose result
     /// is empty); every other task is delegated to `run` and has no warnings.
     fn run_warned(self, kernel: &mut Kernel) -> Result<TaskResult, String> {
         match self {
@@ -414,6 +494,11 @@ impl ExactNodeTask {
                 let (results, warnings) = boolean_solids(kernel, &a, &b, op)?;
                 let output = boolean_shape(kernel, results)?;
                 Ok(TaskResult { output, warnings })
+            }
+            Self::Script { language, code, params, named_inputs } => {
+                let (bodies, warnings) =
+                    run_script_task(kernel, &language, &code, &params, named_inputs)?;
+                Ok(TaskResult { output: NodeOutput::Shapes(bodies), warnings })
             }
             other => other.run(kernel).map(TaskResult::from),
         }

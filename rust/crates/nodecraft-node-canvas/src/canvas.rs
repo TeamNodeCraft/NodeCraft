@@ -510,6 +510,65 @@ impl NodeEditor {
         )
     }
 
+    /// Right-edge resize interaction and edge grip for the floating panel.
+    ///
+    /// Returns `true` when the divider is hovered, clicked, dragged, or just
+    /// finished dragging so callers can suppress underlying canvas actions.
+    pub fn interact_panel_resize(&mut self, ui: &egui::Ui, viewport: Rect, panel: Rect) -> bool {
+        if self.maximized {
+            self.resize_dragging = false;
+            self.resize_start = None;
+            return false;
+        }
+        // Vertical grab divider. Interaction is created after the panel contents so
+        // dragging the strip resizes the panel rather than panning or editing inside it.
+        let divider = Rect::from_min_max(
+            Pos2::new(panel.max.x - 4.0, panel.min.y + 12.0),
+            Pos2::new(panel.max.x + 4.0, panel.max.y - 12.0),
+        );
+        let resize =
+            ui.interact(divider, egui::Id::new("node-editor-resize"), Sense::click_and_drag());
+        self.resize_dragging = resize.drag_started() || resize.dragged() || resize.drag_stopped();
+        let divider_active =
+            resize.hovered() || resize.clicked() || resize.dragged() || resize.drag_stopped();
+        if resize.hovered() || resize.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if resize.drag_started() {
+            // Anchor the drag to the pointer, not to per-frame deltas. If the
+            // pointer overshoots min/max, moving back must first recover that
+            // overshoot before the divider moves again.
+            self.resize_start =
+                resize.interact_pointer_pos().map(|pointer| (panel.width(), pointer.x));
+        }
+        if resize.dragged() {
+            if let Some((start_width, start_pointer)) = self.resize_start {
+                if let Some(pointer) = resize.interact_pointer_pos() {
+                    self.width = (start_width + (pointer.x - start_pointer))
+                        .clamp(PANEL_MIN, (viewport.width() * PANEL_MAX_FRACTION).max(PANEL_MIN));
+                }
+            }
+        }
+        if resize.drag_stopped() {
+            self.resize_start = None;
+        }
+        // The inspector's edge grip, mirrored onto the panel's right side.
+        let grip = if resize.hovered() || resize.dragged() {
+            self.theme.color(self.theme.highlight)
+        } else {
+            self.theme.with_alpha(self.theme.muted, 70)
+        };
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(panel.max.x - 1.0, panel.center().y - 26.0),
+                Pos2::new(panel.max.x + 1.0, panel.center().y + 26.0),
+            ),
+            egui::CornerRadius::same(1),
+            grip,
+        );
+        divider_active
+    }
+
     /// The graph-space rectangle the viewport currently shows, below the panel
     /// header. Every caller that maps between screen and graph coordinates uses
     /// this one rect.
@@ -1930,62 +1989,13 @@ impl NodeEditor {
                     }
                 }
 
-                // Vertical grab divider. Interaction is created after the canvas so
-                // dragging the strip resizes the panel rather than panning the graph.
-                let divider = Rect::from_min_max(
-                    Pos2::new(panel.max.x - 4.0, panel.min.y + 12.0),
-                    Pos2::new(panel.max.x + 4.0, panel.max.y - 12.0),
-                );
-                let resize =
-                    ui.interact(divider, egui::Id::new("node-editor-resize"), Sense::drag());
-                self.resize_dragging =
-                    resize.drag_started() || resize.dragged() || resize.drag_stopped();
-                divider_active = resize.hovered()
-                    || resize.clicked()
-                    || resize.dragged()
-                    || resize.drag_stopped();
+                divider_active = self.interact_panel_resize(ui, viewport, panel);
                 if divider_active {
-                    // The divider straddles the panel edge, so the canvas underneath
-                    // can otherwise receive the press and deselect on release.
+                    // The divider straddles the panel edge. Suppress every canvas action
+                    // for the press/drag/release so resizing can never select, deselect or
+                    // start a lasso.
                     chrome_clicked = true;
                 }
-                if resize.hovered() || resize.dragged() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
-                if resize.drag_started() {
-                    // Anchor the drag to the pointer, not to per-frame deltas. If the
-                    // pointer overshoots min/max, moving back must first recover that
-                    // overshoot before the divider moves again.
-                    self.resize_start =
-                        resize.interact_pointer_pos().map(|pointer| (panel.width(), pointer.x));
-                }
-                if resize.dragged() {
-                    if let Some((start_width, start_pointer)) = self.resize_start {
-                        if let Some(pointer) = resize.interact_pointer_pos() {
-                            self.width = (start_width + (pointer.x - start_pointer)).clamp(
-                                PANEL_MIN,
-                                (viewport.width() * PANEL_MAX_FRACTION).max(PANEL_MIN),
-                            );
-                        }
-                    }
-                }
-                if resize.drag_stopped() {
-                    self.resize_start = None;
-                }
-                // The inspector's edge grip, mirrored onto the panel's right side.
-                let grip = if resize.hovered() || resize.dragged() {
-                    self.theme.color(self.theme.highlight)
-                } else {
-                    self.theme.with_alpha(self.theme.muted, 70)
-                };
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(panel.max.x - 1.0, panel.center().y - 26.0),
-                        Pos2::new(panel.max.x + 1.0, panel.center().y + 26.0),
-                    ),
-                    egui::CornerRadius::same(1),
-                    grip,
-                );
 
                 // Swift-editor minimap: bottom-right, square, dark rounded card
                 // showing the currently loaded patch and the viewport rectangle.
@@ -2742,6 +2752,9 @@ fn colorized_icon_svg(source: &[u8], theme_colour: [u8; 4]) -> String {
 }
 
 fn icon_for(node: &nodecraft_session::GraphNode) -> (&'static str, &'static [u8]) {
+    if nodecraft_node_contract::is_script_node(&node.node_type) {
+        return ("scripts", include_bytes!("../../../../vendor/iconify-design/scripts.svg"));
+    }
     let Some(metadata) = nodecraft_node_contract::metadata(&node.node_type) else {
         return ("box", include_bytes!("../../../../vendor/iconify-design/nodes/box.svg"));
     };
@@ -2811,7 +2824,7 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
     if node.node_type == "group" {
         return Cow::Owned(graph_port_names(node, "inputs"));
     }
-    if node.node_type == "graph" {
+    if node.node_type == "graph" || nodecraft_node_contract::is_script_node(&node.node_type) {
         return Cow::Owned(graph_node_ports(node, "inputs"));
     }
     if node.node_type == "groupinput" {
@@ -2884,7 +2897,9 @@ fn graph_port_names<'a>(node: &'a nodecraft_session::GraphNode, field: &str) -> 
 /// Inlet ports that carry geometry rather than scalar data. Only data inlets
 /// use the orange port colour; geometry inlets and every outlet stay blue.
 fn inlet_is_data(node: &nodecraft_session::GraphNode, port: &str) -> bool {
-    if matches!(node.node_type.as_str(), "graph" | "group" | "groupinput" | "groupoutput") {
+    if matches!(node.node_type.as_str(), "graph" | "group" | "groupinput" | "groupoutput")
+        || nodecraft_node_contract::is_script_node(&node.node_type)
+    {
         return false;
     }
     !matches!(
@@ -2926,7 +2941,7 @@ fn node_outputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]
     if node.node_type == "group" {
         return Cow::Owned(graph_port_names(node, "outputs"));
     }
-    if node.node_type == "graph" {
+    if node.node_type == "graph" || nodecraft_node_contract::is_script_node(&node.node_type) {
         return Cow::Owned(graph_node_ports(node, "outputs"));
     }
     if node.node_type == "groupinput" {
@@ -3339,7 +3354,7 @@ fn hash_card_ports(
                 }
             }
         }
-        "graph" => {
+        "graph" | "script" => {
             for field in ["inputs", "outputs"] {
                 let Some(ports) = node.values.get(field).and_then(|value| value.as_array()) else {
                     continue;
@@ -4903,6 +4918,34 @@ mod tests {
     }
 
     #[test]
+    fn script_cards_expose_declared_geometry_ports_and_icon() {
+        let mut node = node_at(0.0, 0.0);
+        node.node_type = "script".into();
+        node.values = serde_json::json!({
+            "inputs": ["target", "item"],
+            "outputs": ["shape"]
+        });
+        assert_eq!(node_inputs(&node).as_ref(), &["target", "item"]);
+        assert_eq!(node_outputs(&node).as_ref(), &["shape"]);
+        assert!(!inlet_is_data(&node, "target"));
+        assert!(!inlet_is_data(&node, "item"));
+        assert_eq!(icon_for(&node).0, "scripts");
+        assert_eq!(
+            icon_for(&node).1,
+            include_bytes!("../../../../vendor/iconify-design/scripts.svg")
+        );
+
+        let mut generator = node_at(0.0, 0.0);
+        generator.node_type = "script".into();
+        generator.values = serde_json::json!({
+            "inputs": [],
+            "outputs": ["shape"]
+        });
+        assert!(node_inputs(&generator).is_empty());
+        assert_eq!(node_outputs(&generator).as_ref(), &["shape"]);
+    }
+
+    #[test]
     fn graph_port_count_invalidates_cached_card_geometry() {
         let mut node = node_at(0.0, 0.0);
         node.node_type = "group".into();
@@ -5599,5 +5642,64 @@ mod tests {
                 assert_eq!(node_title(node_type), "Solid", "{node_type} {kind} label");
             }
         }
+    }
+
+    #[test]
+    fn panel_resize_helper_updates_width_on_drag() {
+        let context = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let mut editor = NodeEditor::default();
+        let initial_panel = editor.panel_rect(viewport);
+        let start_width = initial_panel.width();
+        let edge_pos = Pos2::new(initial_panel.max.x, initial_panel.center().y);
+        let drag_start_pos = Pos2::new(initial_panel.max.x + 10.0, initial_panel.center().y);
+        let drag_pos = Pos2::new(drag_start_pos.x + 80.0, initial_panel.center().y);
+
+        let run_step = |editor: &mut NodeEditor, events: Vec<egui::Event>| -> bool {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(viewport);
+            input.events = events;
+            let mut active = false;
+            let mut out = context.run_ui(input, |ui| {
+                let panel = editor.panel_rect(viewport);
+                active = editor.interact_panel_resize(ui, viewport, panel);
+            });
+            out.textures_delta.clear();
+            active
+        };
+
+        // Prime widget geometry and press on the right-edge resize strip.
+        assert!(!run_step(&mut editor, Vec::new()));
+        assert!(run_step(
+            &mut editor,
+            vec![
+                egui::Event::PointerMoved(edge_pos),
+                egui::Event::PointerButton {
+                    pos: edge_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]
+        ));
+        // Move past egui's click-vs-drag threshold to start the drag, then drag right by 80px.
+        assert!(run_step(&mut editor, vec![egui::Event::PointerMoved(drag_start_pos)]));
+        assert!(run_step(&mut editor, vec![egui::Event::PointerMoved(drag_pos)]));
+        assert!(editor.is_resizing());
+        assert!((editor.width - (start_width + 80.0)).abs() < 1.0e-3);
+        assert!((editor.panel_rect(viewport).width() - (start_width + 80.0)).abs() < 1.0e-3);
+
+        // Release pointer and ensure drag state resets while keeping the resized width.
+        assert!(run_step(
+            &mut editor,
+            vec![egui::Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]
+        ));
+        assert!(editor.resize_start.is_none());
+        assert!((editor.width - (start_width + 80.0)).abs() < 1.0e-3);
     }
 }

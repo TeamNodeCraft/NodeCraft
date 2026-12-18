@@ -2944,7 +2944,7 @@ impl GpuViewport {
     pub(crate) fn pending_display_bounds(&self) -> Option<(f64, solidcore_record::Vec3)> {
         let swap = self.display_swap.lock().ok()?;
         let display = swap.pending.as_ref()?.edges.display.as_ref()?;
-        Some((display.radius, display.center))
+        display.has_geometry().then_some((display.radius, display.center))
     }
 
     pub fn set_ghost_plans(
@@ -3026,11 +3026,12 @@ impl GpuViewport {
         self.display_pick =
             display.map(|display| build_ghost_pick_data(&display.edges)).unwrap_or_default();
         self.pick_key = self.pick_key.wrapping_add(1);
-        let radius = display.map_or(EMPTY_GRID_RADIUS, |display| display.radius);
+        let geometry_display = display.filter(|display| display.has_geometry());
+        let radius = geometry_display.map_or(EMPTY_GRID_RADIUS, |display| display.radius);
         self.display_radius = radius;
         self.grid_extent = crate::viewport_grid::grid_extent(radius);
         self.grid_step = grid_step(radius) as f32;
-        self.display_bounds = display.map_or_else(
+        self.display_bounds = geometry_display.map_or_else(
             || Aabb3 {
                 min: Vec3::new(-radius, -radius, -radius),
                 max: Vec3::new(radius, radius, radius),

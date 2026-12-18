@@ -71,6 +71,9 @@ use nodecraft_node_canvas::canvas::{
 };
 use nodecraft_node_canvas::routing::CableRouting;
 use nodecraft_node_canvas::theme::CanvasTheme;
+use nodecraft_script_editor::{
+    DiagnosticSeverity, EditorCaret, EditorTheme, ScriptDiagnostic, ScriptEditor, ScriptEditorState,
+};
 
 pub(crate) fn tint_svg(source: &[u8], colour: &str) -> String {
     let mut svg = std::str::from_utf8(source)
@@ -563,16 +566,82 @@ enum NodeActivation {
     EnterGroup,
     /// Graph instances open their referenced definition.
     EnterGraph,
+    /// Script nodes swap the node canvas for the self-contained script editor.
+    EditScript,
     /// Everything else becomes the explicit edit target and reveals its inspector.
     EditNode,
 }
 
 fn node_activation(node_type: &str) -> NodeActivation {
+    if nodecraft_node_contract::is_script_node(node_type) {
+        return NodeActivation::EditScript;
+    }
     match node_type {
         "group" => NodeActivation::EnterGroup,
         "graph" => NodeActivation::EnterGraph,
         _ => NodeActivation::EditNode,
     }
+}
+
+/// Resolve a `script` node's declared `inputs` and `outputs` for `code` overlaid
+/// on `current_values`, and store them back onto `values`.
+fn seed_script_ports(values: &mut serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let inputs = nodecraft_engine::script_rhai::resolve_script_inputs(values);
+    let outputs = nodecraft_engine::script_rhai::resolve_script_outputs(values);
+    if let Some(obj) = values.as_object_mut() {
+        obj.insert("inputs".to_owned(), serde_json::json!(inputs));
+        obj.insert("outputs".to_owned(), serde_json::json!(outputs));
+    }
+    (inputs, outputs)
+}
+
+/// Compute commands to sync `values["inputs"]`, `values["outputs"]`, and stale
+/// connections on `node_id` after `code` is committed.
+fn script_port_sync_commands(
+    document: &GraphDocument,
+    node_id: &str,
+    code: &str,
+    current_values: &serde_json::Value,
+) -> Vec<Command> {
+    let mut merged = match current_values {
+        serde_json::Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    merged.insert("code".to_owned(), serde_json::Value::String(code.to_owned()));
+    let temp = serde_json::Value::Object(merged);
+    let inputs = nodecraft_engine::script_rhai::resolve_script_inputs(&temp);
+    let outputs = nodecraft_engine::script_rhai::resolve_script_outputs(&temp);
+
+    let mut commands = Vec::new();
+    let inputs_json = serde_json::json!(inputs);
+    if current_values.get("inputs") != Some(&inputs_json) {
+        commands.push(Command::SetValue {
+            node: node_id.to_owned(),
+            field: "inputs".to_owned(),
+            value: inputs_json,
+        });
+    }
+    let outputs_json = serde_json::json!(outputs);
+    if current_values.get("outputs") != Some(&outputs_json) {
+        commands.push(Command::SetValue {
+            node: node_id.to_owned(),
+            field: "outputs".to_owned(),
+            value: outputs_json,
+        });
+    }
+
+    for link in &document.connections {
+        let stale_input = link.to == node_id && !inputs.iter().any(|port| port == &link.input);
+        let stale_output = link.from == node_id && !outputs.iter().any(|port| port == &link.out);
+        if stale_input || stale_output {
+            commands.push(Command::Disconnect {
+                from: link.from.clone(),
+                to: link.to.clone(),
+                input: link.input.clone(),
+            });
+        }
+    }
+    commands
 }
 
 fn selection_is_edit_target(selected_nodes: &HashSet<String>, edit_target: Option<&str>) -> bool {
@@ -978,6 +1047,13 @@ pub struct NodeCraftApp {
     sketch_gui: SketchGui,
     /// The sketch node whose 2D editor is open; node values stay authoritative.
     editing_sketch: Option<String>,
+    /// The self-contained script editor state when editing a `script` node.
+    script_editor: Option<ScriptEditorState>,
+    /// Tab id and session generation when `script_editor` was opened so tab
+    /// switches and session replacements close stale editors immediately.
+    script_editor_scope: Option<(u64, u64)>,
+    /// Last runtime error synced into `script_editor.diagnostics`.
+    script_editor_runtime_error: Option<String>,
     control_requests: Receiver<control_server::Request>,
     last_pointer: Option<egui::Pos2>,
 }
@@ -1572,6 +1648,9 @@ impl NodeCraftApp {
             tool_dock_measured_height: 0.0,
             sketch_gui: SketchGui::default(),
             editing_sketch: None,
+            script_editor: None,
+            script_editor_scope: None,
+            script_editor_runtime_error: None,
             control_requests: control_server::start(cc.egui_ctx.clone()),
             last_pointer: None,
         };
@@ -1723,6 +1802,15 @@ impl NodeCraftApp {
         }
     }
 
+    fn node_primary_output(previous: &GraphNode) -> Option<String> {
+        if nodecraft_node_contract::is_script_node(&previous.node_type) {
+            return nodecraft_engine::script_rhai::resolve_script_outputs(&previous.values)
+                .into_iter()
+                .next();
+        }
+        Self::primary_output(&previous.node_type).map(str::to_owned)
+    }
+
     fn auto_connect_ports(previous: &str, added: &str) -> Option<(&'static str, &'static str)> {
         Some((Self::primary_geometry_input(added)?, Self::primary_output(previous)?))
     }
@@ -1769,7 +1857,7 @@ impl NodeCraftApp {
         let muted = theme.color(theme.muted);
         let hover_fill = theme.with_alpha(theme.control, 225);
         let mut clicked = None;
-        egui::Area::new(egui::Id::new("node-editor-breadcrumb"))
+        let area = egui::Area::new(egui::Id::new("node-editor-breadcrumb"))
             .order(BREADCRUMB_LAYER_ORDER)
             .fixed_pos(panel.min + egui::vec2(16.0, 7.0))
             .interactable(true)
@@ -1839,6 +1927,10 @@ impl NodeCraftApp {
                     }
                 });
             });
+        // Clicking the node canvas promotes `node-editor` within `Order::Foreground`;
+        // keep the breadcrumb above the canvas while staying below `Order::Tooltip`
+        // menus and popups.
+        ctx.move_to_top(area.response.layer_id);
         if let Some(index) = clicked {
             self.navigate_breadcrumb(index);
         }
@@ -2609,15 +2701,27 @@ impl NodeCraftApp {
         let Some(mut session) = self.documents.session(document_id).cloned() else {
             return;
         };
-        let commands: Vec<Command> = output
-            .changes
-            .iter()
-            .map(|change| Command::SetValue {
+        let target_node = session.document().nodes.iter().find(|n| n.id == node_id).cloned();
+        let mut commands = Vec::new();
+        for change in &output.changes {
+            commands.push(Command::SetValue {
                 node: node_id.to_owned(),
                 field: change.field.clone(),
                 value: change.value.clone(),
-            })
-            .collect();
+            });
+            if let Some(target) = &target_node
+                && nodecraft_node_contract::is_script_node(&target.node_type)
+                && change.field == "code"
+                && let Some(code_str) = change.value.as_str()
+            {
+                commands.extend(script_port_sync_commands(
+                    session.document(),
+                    node_id,
+                    code_str,
+                    &target.values,
+                ));
+            }
+        }
         set_session_source_hashes(&self.source_changes, &mut session);
         if session.apply_commands(&commands).is_ok() {
             let _ = self.documents.set_session(document_id.to_owned(), session);
@@ -3297,6 +3401,14 @@ impl NodeCraftApp {
                     "ingest": false,
                     "watch": false,
                 }),
+                None if tool.node_type == "script" => {
+                    let mut values = serde_json::json!({
+                        "language": nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE,
+                        "code": nodecraft_node_contract::DEFAULT_SCRIPT_CODE,
+                    });
+                    seed_script_ports(&mut values);
+                    values
+                }
                 None if tool.node_type == "group" => serde_json::json!({
                     "collapsed": false,
                     "nodes": [
@@ -3310,10 +3422,53 @@ impl NodeCraftApp {
                 None => serde_json::json!({}),
             }
         };
+        self.insert_dock_node(
+            id,
+            tool.node_type,
+            tool.label,
+            values,
+            graph_definition,
+            workspace,
+            connect_source,
+        );
+    }
+
+    fn add_script_node(
+        &mut self,
+        script: tool_dock::DocumentScript,
+        workspace: egui::Rect,
+        connect_source: Option<String>,
+    ) {
+        let Some(session) = &self.session else {
+            self.status = "No document".to_owned();
+            return;
+        };
+        let mut used: HashSet<String> =
+            session.document().nodes.iter().map(|node| node.id.clone()).collect();
+        let id = unique_node_id("script", &mut used);
+        let mut values = script.to_node_values();
+        seed_script_ports(&mut values);
+        self.insert_dock_node(id, "script", &script.label, values, None, workspace, connect_source);
+    }
+
+    fn insert_dock_node(
+        &mut self,
+        id: String,
+        node_type: &str,
+        status_label: &str,
+        values: serde_json::Value,
+        graph_definition: Option<nodecraft_session::GraphDefinition>,
+        workspace: egui::Rect,
+        connect_source: Option<String>,
+    ) {
+        let Some(session) = &self.session else {
+            self.status = "No document".to_owned();
+            return;
+        };
         let mut node = GraphNode {
             expressions: Default::default(),
             id: id.clone(),
-            node_type: tool.node_type.to_owned(),
+            node_type: node_type.to_owned(),
             values,
             suppressed: false,
             x: 0.0,
@@ -3322,7 +3477,14 @@ impl NodeCraftApp {
         let connect = connect_source.and_then(|selected| {
             let session = self.session.as_ref()?;
             let previous = session.document().nodes.iter().find(|node| node.id == selected)?;
-            let (input, output) = Self::auto_connect_ports(&previous.node_type, &tool.node_type)?;
+            let output = Self::node_primary_output(previous)?;
+            let input = if nodecraft_node_contract::is_script_node(node_type) {
+                nodecraft_engine::script_rhai::resolve_script_inputs(&node.values)
+                    .into_iter()
+                    .next()?
+            } else {
+                Self::primary_geometry_input(node_type)?.to_owned()
+            };
             Some((selected, input, output, previous.x, previous.y, node_width(previous)))
         });
         let mut moved = Vec::new();
@@ -3383,9 +3545,9 @@ impl NodeCraftApp {
                 self.selected_connections = connections_before;
             }
             self.status = if connected {
-                format!("Added {} and connected it downstream", tool.label)
+                format!("Added {status_label} and connected it downstream")
             } else {
-                format!("Added {}", tool.label)
+                format!("Added {status_label}")
             };
             self.evaluate();
         }
@@ -3584,6 +3746,17 @@ impl NodeCraftApp {
         match node_activation(&node_type) {
             NodeActivation::EnterGroup => self.enter_group(id),
             NodeActivation::EnterGraph => self.enter_graph(id),
+            NodeActivation::EditScript => {
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(id.to_owned());
+                self.selected_connections.clear();
+                if self.open_script_editor(id) {
+                    self.open_inspector();
+                    self.sync_selection_preview();
+                    self.status = format!("Editing script {id}");
+                    self.egui_ctx.request_repaint();
+                }
+            }
             NodeActivation::EditNode => {
                 self.selected_nodes.clear();
                 self.selected_nodes.insert(id.to_owned());
@@ -3603,6 +3776,136 @@ impl NodeCraftApp {
                 self.status = format!("Editing {id}");
                 self.evaluate();
             }
+        }
+    }
+
+    fn script_node_fields(node: &GraphNode) -> (String, String, String) {
+        let display_name = inspector::node_title(node);
+        let language = node
+            .values
+            .get("language")
+            .and_then(serde_json::Value::as_str)
+            .filter(|lang| !lang.trim().is_empty())
+            .unwrap_or(nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE)
+            .to_owned();
+        let code = node
+            .values
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(nodecraft_node_contract::DEFAULT_SCRIPT_CODE)
+            .to_owned();
+        (display_name, language, code)
+    }
+
+    fn script_diagnostics_for(&self, node_id: &str, code: &str) -> Vec<ScriptDiagnostic> {
+        let mut diagnostics: Vec<ScriptDiagnostic> =
+            nodecraft_engine::script_rhai::lint_rhai_script(code)
+                .into_iter()
+                .map(|diag| ScriptDiagnostic {
+                    line: diag.line,
+                    column: diag.column,
+                    end_column: diag.end_column,
+                    severity: match diag.severity {
+                        nodecraft_engine::script_rhai::ScriptLintSeverity::Error => {
+                            DiagnosticSeverity::Error
+                        }
+                        nodecraft_engine::script_rhai::ScriptLintSeverity::Warning => {
+                            DiagnosticSeverity::Warning
+                        }
+                    },
+                    message: diag.message,
+                })
+                .collect();
+        if let Some(runtime_error) = self.node_error_messages.get(node_id)
+            && !diagnostics.iter().any(|diag| {
+                diag.severity == DiagnosticSeverity::Error && diag.message == *runtime_error
+            })
+        {
+            diagnostics.push(ScriptDiagnostic {
+                line: 1,
+                column: 1,
+                end_column: None,
+                severity: DiagnosticSeverity::Error,
+                message: runtime_error.clone(),
+            });
+        }
+        diagnostics
+    }
+
+    fn current_script_editor_scope(&self) -> Option<(u64, u64)> {
+        self.tabs.get(self.active_tab).map(|tab| (tab.id, self.session_generation))
+    }
+
+    fn open_script_editor(&mut self, node_id: &str) -> bool {
+        let Some((display_name, language, code)) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| nodecraft_node_contract::is_script_node(&node.node_type))
+            .map(Self::script_node_fields)
+        else {
+            return false;
+        };
+        self.close_tool_dock();
+        self.tool_search_open = false;
+        self.tool_menu_rect = None;
+        self.script_editor =
+            Some(ScriptEditorState::open(node_id.to_owned(), display_name, language, code));
+        self.script_editor_scope = self.current_script_editor_scope();
+        self.refresh_script_editor_diagnostics();
+        true
+    }
+
+    fn close_script_editor(&mut self) {
+        self.script_editor = None;
+        self.script_editor_scope = None;
+        self.script_editor_runtime_error = None;
+    }
+
+    fn refresh_script_editor_diagnostics(&mut self) {
+        let Some((node_id, code)) =
+            self.script_editor.as_ref().map(|editor| (editor.node_id.clone(), editor.code.clone()))
+        else {
+            self.script_editor_runtime_error = None;
+            return;
+        };
+        let diagnostics = self.script_diagnostics_for(&node_id, &code);
+        let runtime_error = self.node_error_messages.get(&node_id).cloned();
+        if let Some(editor) = self.script_editor.as_mut() {
+            editor.diagnostics = diagnostics;
+        }
+        self.script_editor_runtime_error = runtime_error;
+    }
+
+    fn sync_script_editor(&mut self) {
+        let Some(node_id) = self.script_editor.as_ref().map(|editor| editor.node_id.clone()) else {
+            return;
+        };
+        if self.script_editor_scope != self.current_script_editor_scope() {
+            self.close_script_editor();
+            return;
+        }
+        let Some((display_name, _, committed_code)) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| nodecraft_node_contract::is_script_node(&node.node_type))
+            .map(Self::script_node_fields)
+        else {
+            self.close_script_editor();
+            return;
+        };
+        let mut needs_diag_refresh =
+            self.node_error_messages.get(&node_id) != self.script_editor_runtime_error.as_ref();
+        if let Some(editor) = self.script_editor.as_mut() {
+            let previous_code = editor.code.clone();
+            editor.sync_committed(&display_name, &committed_code);
+            if editor.code != previous_code {
+                needs_diag_refresh = true;
+            }
+        }
+        if needs_diag_refresh {
+            self.refresh_script_editor_diagnostics();
         }
     }
 
@@ -4884,262 +5187,721 @@ impl NodeCraftApp {
             // command whose caller has already gone.
             let Some(reply) = request.claim() else { continue };
             let changes_state = request.command.changes_state();
-            let text = match request.command {
-                control_server::Command::ReplaceProject(value) => {
-                    match serde_json::from_value::<GraphDocument>(value) {
-                        Ok(document) => {
-                            self.replace_active_session(
-                                Session::new(document),
-                                "MCP project".to_owned(),
-                            );
-                            self.node_editor.request_fit();
-                            self.node_editor.reset_view();
-                            "{\"ok\":true}".to_owned()
-                        }
-                        Err(error) => format!(
-                            "{{\"ok\":false,\"error\":{}}}",
-                            serde_json::to_string(&error.to_string())
-                                .unwrap_or_else(|_| "\"invalid project\"".to_owned())
-                        ),
-                    }
-                }
-                control_server::Command::Project(value) => {
-                    match serde_json::from_value::<GraphDocument>(value) {
-                        Ok(document) => {
-                            self.open_session(
-                                Session::new(document),
-                                None,
-                                "MCP project".to_owned(),
-                            );
-                            self.node_editor.request_fit();
-                            self.node_editor.reset_view();
-                            "{\"ok\":true}".to_owned()
-                        }
-                        Err(error) => format!(
-                            "{{\"ok\":false,\"error\":{}}}",
-                            serde_json::to_string(&error.to_string())
-                                .unwrap_or_else(|_| "\"invalid project\"".to_owned())
-                        ),
-                    }
-                }
-                control_server::Command::OpenStep(path) => {
-                    let mut document = GraphDocument::new("MCP");
-                    document.nodes.push(GraphNode {
-                        expressions: Default::default(),
-                        id: "step".to_owned(),
-                        node_type: "stepimporter".to_owned(),
-                        values: serde_json::json!({
-                            "path": path,
-                            "heal": true,
-                            "pathMode": "relative",
-                            "ingest": false,
-                            "watch": false,
-                        }),
-                        suppressed: false,
-                        x: 0.0,
-                        y: 0.0,
-                    });
-                    self.open_session(Session::new(document), None, format!("MCP STEP: {path}"));
-                    self.node_editor.request_fit();
-                    self.node_editor.reset_view();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::FitGraph => {
-                    self.node_editor.request_fit();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::ZoomOut => {
-                    self.node_editor.zoom_out();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::EnsureVisible => {
-                    self.node_editor.request_fit();
-                    self.viewport.fit();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::SelectNode(id) => {
-                    self.selected_nodes.clear();
-                    self.selected_nodes.insert(id);
-                    self.selected_connections.clear();
-                    self.sync_selection_preview();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::EditNode(id) => {
-                    self.activate_node(&id);
-                    self.egui_ctx.request_repaint();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::SetValue { node, field, value } => {
-                    let changed = self.apply_commands(
-                        &[nodecraft_session::Command::SetValue {
-                            node: node.clone(),
-                            field: field.clone(),
-                            value,
-                        }],
-                        Some("control:set"),
-                    );
-                    if changed {
-                        self.evaluate();
-                    }
-                    serde_json::json!({ "ok": true, "changed": changed }).to_string()
-                }
-                control_server::Command::BeginSelection { node, field } => {
-                    if self.begin_selection_session(&node, &field) {
-                        self.egui_ctx.request_repaint();
-                        "{\"ok\":true}".to_owned()
-                    } else {
-                        "{\"ok\":false}".to_owned()
-                    }
-                }
-                control_server::Command::ViewNode(id) => {
-                    self.viewer_breakpoint = Some(id.clone());
-                    self.request_view(id);
-                    self.evaluate();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::ToggleSuppressed(id) => {
-                    if self.toggle_node_suppressed(&id) {
-                        serde_json::json!({ "ok": true, "changed": true }).to_string()
-                    } else {
-                        serde_json::json!({ "ok": false, "changed": false }).to_string()
-                    }
-                }
-                control_server::Command::Home => {
-                    self.viewport.home();
-                    self.egui_ctx.request_repaint();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::Orbit { dx, dy } => {
-                    self.viewport.camera.orbit(dx, dy);
-                    self.viewport.mark_dirty();
-                    self.egui_ctx.request_repaint();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::Zoom(factor) => {
-                    self.viewport.camera.zoom_at(factor.max(0.01), None);
-                    self.viewport.mark_dirty();
-                    self.egui_ctx.request_repaint();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::Translucent(enabled) => {
-                    let mut view = self.viewport.view();
-                    view.translucent = enabled;
-                    self.viewport.set_view(view);
-                    self.viewport.mark_dirty();
-                    self.egui_ctx.request_repaint();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::Triangles(enabled) => {
-                    let mut view = self.viewport.view();
-                    view.triangles = enabled;
-                    self.viewport.set_view(view);
-                    self.viewport.mark_dirty();
-                    self.egui_ctx.request_repaint();
-                    "{\"ok\":true}".to_owned()
-                }
-                control_server::Command::ActivateTab(index) => {
-                    if index < self.tabs.len() {
-                        self.activate_tab(index);
-                        "{\"ok\":true}".to_owned()
-                    } else {
-                        "{\"ok\":false,\"error\":\"tab index out of range\"}".to_owned()
-                    }
-                }
-                control_server::Command::Capture(path) => {
-                    // Answer only when the image exists (or capture failed).
-                    // The HTTP handler owns the timeout; this command must not
-                    // pretend a screenshot exists before it has been painted.
-                    let id = self.next_capture_id;
-                    self.next_capture_id = self.next_capture_id.wrapping_add(1);
-                    self.screenshot = Some(CaptureRequest {
-                        path: PathBuf::from(path),
-                        id,
-                        reply: Some(reply),
-                        exit_after: false,
-                        started: Instant::now(),
-                        frames: 0,
-                        requests: 0,
-                    });
-                    self.egui_ctx.request_repaint();
-                    continue 'requests;
-                }
-                control_server::Command::State => {
-                    if let Some(session) = &self.session {
-                        self.viewport.refresh_display_mirror();
-                        let display_plan_count = self.viewport.plans.len();
-                        let unique_plan_count = self
-                            .viewport
-                            .plans
-                            .iter()
-                            .map(|plan| std::sync::Arc::as_ptr(&plan.plan) as usize)
-                            .collect::<std::collections::HashSet<_>>()
-                            .len();
-                        let body_keys = self.last_exact.as_ref().map(|(_, exact)| {
-                            let keys: std::collections::HashSet<_> = exact
-                                .exact_parts
-                                .values()
-                                .flat_map(|part| part.bodies.iter().map(|body| body.key))
-                                .collect();
-                            let first: Vec<_> = exact
-                                .exact_parts
-                                .values()
-                                .flat_map(|part| {
-                                    part.bodies.iter().map(|body| (body.key.source, body.key.body))
-                                })
-                                .take(5)
-                                .collect();
-                            (keys.len(), first)
-                        });
-                        serde_json::json!({
-                        "nodes": session.document().nodes,
-                        "connections": session.document().connections,
-                        "viewed": self.viewer_breakpoint,
-                        "selection": self.selected_nodes,
-                        "evalTarget": self.eval_target,
-                        "pickTarget": self.face_pick_target,
-                        "selectionMode": format!("{:?}", self.viewport.selection_mode()),
-                        "edgePicking": self.viewport.edge_picking_enabled(),
-                        "visibleEdges": self.viewport.edge_ids().len(),
-                        "displayPlans": display_plan_count,
-                        "planDebug": self.viewport.plan_debug(),
-                        "displayTiming": self.last_display_us,
-                        "displayedTarget": self.viewport.displayed_target(),
-                        "displayedSnapshot": self.viewport.displayed_snapshot(),
-                        "viewPlansHash": self.viewport.view_plans_hash(),
-                        "uniquePlans": unique_plan_count,
-                        "bodyKeys": body_keys,
-                        "evalPending": self.eval_pending,
-                        "qualityDisplay": self.quality_display.as_ref().map(|(revision, _, _, _, _)| *revision),
-                        "displaySnapshot": self.display_snapshot.as_ref().map(|snapshot| snapshot.id),
-                        "pendingDisplay": self.pending_display.as_ref().map(|(id, _, _, _)| *id),
-                        "nodeActivity": self.activity_active.len(),
-                        "previewDetail": self.preview_detail,
-                        "editTarget": self.edit_target,
-                        "editPreview": self.edit_preview.is_some(),
-                        "editPreviewTarget": self.edit_preview_target,
-                        "gizmoDragging": self.gizmo_dragging,
-                        "gizmoEdit": self.gizmo_edited,
-                        "gizmoDrag": self.gizmo_drag.as_ref().map(|drag| drag.node_id.clone()),
-                        "beginSelectionActive": self.active_selection_field(),
-                        "errors": self.error,
-                        "nodeErrors": self.node_errors,
-                        "tessellationDiagnostics": self.tessellation_diagnostics.iter().take(64).collect::<Vec<_>>(),
-                        "tessellationDiagnosticCount": self.tessellation_diagnostics.len(),
-                        "status": self.status,
-                        "meshVertices": self.mesh.as_ref().map_or(0, |mesh| mesh.vertices.len()),
-                        "meshFaces": self.mesh.as_ref().map_or(0, |mesh| mesh.faces.len()),
-                        }).to_string()
-                    } else {
-                        "{\"ok\":false,\"error\":\"no document\"}".to_owned()
-                    }
-                }
-            };
+            if let control_server::Command::Capture(path) = request.command {
+                // Answer only when the image exists (or capture failed).
+                // The HTTP handler owns the timeout; this command must not
+                // pretend a screenshot exists before it has been painted.
+                let id = self.next_capture_id;
+                self.next_capture_id = self.next_capture_id.wrapping_add(1);
+                self.screenshot = Some(CaptureRequest {
+                    path: PathBuf::from(path),
+                    id,
+                    reply: Some(reply),
+                    exit_after: false,
+                    started: Instant::now(),
+                    frames: 0,
+                    requests: 0,
+                });
+                self.egui_ctx.request_repaint();
+                continue 'requests;
+            }
+            let text = self.execute_control_command(request.command);
             let _ = reply.send(text);
             // State-changing commands must produce a frame even when the event
             // was drained while the window was hidden.
             if changes_state {
                 self.egui_ctx.request_repaint();
             }
+        }
+    }
+
+    fn execute_control_command(&mut self, command: control_server::Command) -> String {
+        match command {
+            control_server::Command::ReplaceProject(value) => {
+                match serde_json::from_value::<GraphDocument>(value) {
+                    Ok(document) => {
+                        self.replace_active_session(
+                            Session::new(document),
+                            "MCP project".to_owned(),
+                        );
+                        self.close_script_editor();
+                        self.node_editor.request_fit();
+                        self.node_editor.reset_view();
+                        "{\"ok\":true}".to_owned()
+                    }
+                    Err(error) => format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        serde_json::to_string(&error.to_string())
+                            .unwrap_or_else(|_| "\"invalid project\"".to_owned())
+                    ),
+                }
+            }
+            control_server::Command::Project(value) => {
+                match serde_json::from_value::<GraphDocument>(value) {
+                    Ok(document) => {
+                        self.open_session(Session::new(document), None, "MCP project".to_owned());
+                        self.close_script_editor();
+                        self.node_editor.request_fit();
+                        self.node_editor.reset_view();
+                        "{\"ok\":true}".to_owned()
+                    }
+                    Err(error) => format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        serde_json::to_string(&error.to_string())
+                            .unwrap_or_else(|_| "\"invalid project\"".to_owned())
+                    ),
+                }
+            }
+            control_server::Command::OpenStep(path) => {
+                let mut document = GraphDocument::new("MCP");
+                document.nodes.push(GraphNode {
+                    expressions: Default::default(),
+                    id: "step".to_owned(),
+                    node_type: "stepimporter".to_owned(),
+                    values: serde_json::json!({
+                        "path": path,
+                        "heal": true,
+                        "pathMode": "relative",
+                        "ingest": false,
+                        "watch": false,
+                    }),
+                    suppressed: false,
+                    x: 0.0,
+                    y: 0.0,
+                });
+                self.open_session(Session::new(document), None, format!("MCP STEP: {path}"));
+                self.close_script_editor();
+                self.node_editor.request_fit();
+                self.node_editor.reset_view();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::FitGraph => {
+                self.node_editor.request_fit();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::ZoomOut => {
+                self.node_editor.zoom_out();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::EnsureVisible => {
+                self.node_editor.request_fit();
+                self.viewport.fit();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::SelectNode(id) => {
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(id);
+                self.selected_connections.clear();
+                self.sync_selection_preview();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::EditNode(id) => {
+                self.activate_node(&id);
+                self.egui_ctx.request_repaint();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::SetValue { node, field, value } => {
+                let mut commands = vec![nodecraft_session::Command::SetValue {
+                    node: node.clone(),
+                    field: field.clone(),
+                    value: value.clone(),
+                }];
+                if field == "code"
+                    && let Some(code_str) = value.as_str()
+                    && let Some(session) = &self.session
+                    && let Some(target) = session.document().nodes.iter().find(|n| n.id == node)
+                    && nodecraft_node_contract::is_script_node(&target.node_type)
+                {
+                    commands.extend(script_port_sync_commands(
+                        session.document(),
+                        &node,
+                        code_str,
+                        &target.values,
+                    ));
+                }
+                let changed = self.apply_commands(&commands, Some("control:set"));
+                if changed {
+                    self.evaluate();
+                }
+                serde_json::json!({ "ok": true, "changed": changed }).to_string()
+            }
+            control_server::Command::BeginSelection { node, field } => {
+                if self.begin_selection_session(&node, &field) {
+                    self.egui_ctx.request_repaint();
+                    "{\"ok\":true}".to_owned()
+                } else {
+                    "{\"ok\":false}".to_owned()
+                }
+            }
+            control_server::Command::ViewNode(id) => {
+                self.viewer_breakpoint = Some(id.clone());
+                self.request_view(id);
+                self.evaluate();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::ToggleSuppressed(id) => {
+                if self.toggle_node_suppressed(&id) {
+                    serde_json::json!({ "ok": true, "changed": true }).to_string()
+                } else {
+                    serde_json::json!({ "ok": false, "changed": false }).to_string()
+                }
+            }
+            control_server::Command::Home => {
+                self.viewport.home();
+                self.egui_ctx.request_repaint();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::Orbit { dx, dy } => {
+                self.viewport.camera.orbit(dx, dy);
+                self.viewport.mark_dirty();
+                self.egui_ctx.request_repaint();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::Zoom(factor) => {
+                self.viewport.camera.zoom_at(factor.max(0.01), None);
+                self.viewport.mark_dirty();
+                self.egui_ctx.request_repaint();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::Translucent(enabled) => {
+                let mut view = self.viewport.view();
+                view.translucent = enabled;
+                self.viewport.set_view(view);
+                self.viewport.mark_dirty();
+                self.egui_ctx.request_repaint();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::Triangles(enabled) => {
+                let mut view = self.viewport.view();
+                view.triangles = enabled;
+                self.viewport.set_view(view);
+                self.viewport.mark_dirty();
+                self.egui_ctx.request_repaint();
+                "{\"ok\":true}".to_owned()
+            }
+            control_server::Command::ActivateTab(index) => {
+                if index < self.tabs.len() {
+                    self.activate_tab(index);
+                    self.close_script_editor();
+                    "{\"ok\":true}".to_owned()
+                } else {
+                    "{\"ok\":false,\"error\":\"tab index out of range\"}".to_owned()
+                }
+            }
+            control_server::Command::CreateScriptNode {
+                name,
+                code,
+                params,
+                connect_from,
+                open_editor,
+            } => self.control_create_script_node(name, code, params, connect_from, open_editor),
+            control_server::Command::EditScriptNode {
+                node,
+                code,
+                replace_range,
+                name,
+                params,
+                open_editor,
+            } => {
+                self.control_edit_script_node(node, code, replace_range, name, params, open_editor)
+            }
+            control_server::Command::ScriptEditorState => self.control_script_editor_state(),
+            control_server::Command::Capture(_) => {
+                "{\"ok\":false,\"error\":\"capture must be handled asynchronously\"}".to_owned()
+            }
+            control_server::Command::State => {
+                if let Some(session) = &self.session {
+                    self.viewport.refresh_display_mirror();
+                    let display_plan_count = self.viewport.plans.len();
+                    let unique_plan_count = self
+                        .viewport
+                        .plans
+                        .iter()
+                        .map(|plan| std::sync::Arc::as_ptr(&plan.plan) as usize)
+                        .collect::<std::collections::HashSet<_>>()
+                        .len();
+                    let body_keys = self.last_exact.as_ref().map(|(_, exact)| {
+                        let keys: std::collections::HashSet<_> = exact
+                            .exact_parts
+                            .values()
+                            .flat_map(|part| part.bodies.iter().map(|body| body.key))
+                            .collect();
+                        let first: Vec<_> = exact
+                            .exact_parts
+                            .values()
+                            .flat_map(|part| {
+                                part.bodies.iter().map(|body| (body.key.source, body.key.body))
+                            })
+                            .take(5)
+                            .collect();
+                        (keys.len(), first)
+                    });
+                    serde_json::json!({
+                    "nodes": session.document().nodes,
+                    "connections": session.document().connections,
+                    "viewed": self.viewer_breakpoint,
+                    "selection": self.selected_nodes,
+                    "evalTarget": self.eval_target,
+                    "pickTarget": self.face_pick_target,
+                    "selectionMode": format!("{:?}", self.viewport.selection_mode()),
+                    "edgePicking": self.viewport.edge_picking_enabled(),
+                    "visibleEdges": self.viewport.edge_ids().len(),
+                    "displayPlans": display_plan_count,
+                    "planDebug": self.viewport.plan_debug(),
+                    "displayTiming": self.last_display_us,
+                    "displayedTarget": self.viewport.displayed_target(),
+                    "displayedSnapshot": self.viewport.displayed_snapshot(),
+                    "viewPlansHash": self.viewport.view_plans_hash(),
+                    "uniquePlans": unique_plan_count,
+                    "bodyKeys": body_keys,
+                    "evalPending": self.eval_pending,
+                    "qualityDisplay": self.quality_display.as_ref().map(|(revision, _, _, _, _)| *revision),
+                    "displaySnapshot": self.display_snapshot.as_ref().map(|snapshot| snapshot.id),
+                    "pendingDisplay": self.pending_display.as_ref().map(|(id, _, _, _)| *id),
+                    "nodeActivity": self.activity_active.len(),
+                    "previewDetail": self.preview_detail,
+                    "editTarget": self.edit_target,
+                    "editPreview": self.edit_preview.is_some(),
+                    "editPreviewTarget": self.edit_preview_target,
+                    "gizmoDragging": self.gizmo_dragging,
+                    "gizmoEdit": self.gizmo_edited,
+                    "gizmoDrag": self.gizmo_drag.as_ref().map(|drag| drag.node_id.clone()),
+                    "beginSelectionActive": self.active_selection_field(),
+                    "errors": self.error,
+                    "nodeErrors": self.node_errors,
+                    "tessellationDiagnostics": self.tessellation_diagnostics.iter().take(64).collect::<Vec<_>>(),
+                    "tessellationDiagnosticCount": self.tessellation_diagnostics.len(),
+                    "status": self.status,
+                    "meshVertices": self.mesh.as_ref().map_or(0, |mesh| mesh.vertices.len()),
+                    "meshFaces": self.mesh.as_ref().map_or(0, |mesh| mesh.faces.len()),
+                    }).to_string()
+                } else {
+                    "{\"ok\":false,\"error\":\"no document\"}".to_owned()
+                }
+            }
+        }
+    }
+
+    fn control_create_script_node(
+        &mut self,
+        name: Option<String>,
+        code: Option<String>,
+        params: Option<serde_json::Map<String, serde_json::Value>>,
+        connect_from: Option<String>,
+        open_editor: bool,
+    ) -> String {
+        let Some(session) = &self.session else {
+            return "{\"ok\":false,\"error\":\"no document\"}".to_owned();
+        };
+        let document = session.document();
+        let previous_source = if let Some(ref source_id) = connect_from {
+            let Some(previous) = document.nodes.iter().find(|node| node.id == *source_id) else {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": format!("unknown connectFrom node: {source_id}"),
+                })
+                .to_string();
+            };
+            Some((source_id.clone(), previous))
+        } else {
+            None
+        };
+
+        let mut used: HashSet<String> = document.nodes.iter().map(|node| node.id.clone()).collect();
+        let node_id = unique_node_id("script", &mut used);
+        let initial_code =
+            code.unwrap_or_else(|| nodecraft_node_contract::DEFAULT_SCRIPT_CODE.to_owned());
+        let mut values_map = serde_json::Map::new();
+        values_map.insert(
+            "language".to_owned(),
+            serde_json::Value::String(nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE.to_owned()),
+        );
+        values_map.insert("code".to_owned(), serde_json::Value::String(initial_code.clone()));
+        if let Some(name) = name {
+            values_map.insert("name".to_owned(), serde_json::Value::String(name));
+        }
+        if let Some(params) = params {
+            for (key, value) in params {
+                if !nodecraft_node_contract::is_reserved_script_field(&key) {
+                    values_map.insert(key, value);
+                }
+            }
+        }
+        let mut values = serde_json::Value::Object(values_map);
+        let (seeded_inputs, seeded_outputs) = seed_script_ports(&mut values);
+
+        let connect = previous_source.and_then(|(source_id, previous)| {
+            let input_port = seeded_inputs.first()?.clone();
+            let output_port =
+                Self::node_primary_output(previous).unwrap_or_else(|| "shape".to_owned());
+            Some((source_id, input_port, output_port, previous.x, previous.y, node_width(previous)))
+        });
+
+        let mut node = GraphNode {
+            expressions: Default::default(),
+            id: node_id.clone(),
+            node_type: "script".to_owned(),
+            values,
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut moved = Vec::new();
+        if let Some((source_id, _, _, source_x, source_y, source_width)) = connect.clone() {
+            let (x, y) =
+                Self::auto_connect_position(source_x, source_y, source_width, node_width(&node));
+            let (x, y, branch_moves) = Self::auto_connect_placement(
+                document,
+                &node,
+                &source_id,
+                (x, y),
+                self.cable_routing,
+            );
+            node.x = x;
+            node.y = y;
+            moved = branch_moves;
+        } else {
+            let (x, y) = Self::free_node_placement(document, &node);
+            node.x = x;
+            node.y = y;
+        }
+
+        let mut commands = vec![Command::AddNode { node }];
+        if let Some((source_id, input_port, output_port, _, _, _)) = connect {
+            commands.push(Command::Connect {
+                from: source_id,
+                to: node_id.clone(),
+                input: input_port,
+                out: output_port,
+            });
+        }
+        for (moved_id, x, y) in moved {
+            commands.push(Command::SetPosition { node: moved_id, x, y });
+        }
+
+        if !self.apply_commands(&commands, Some("control:script-create")) {
+            return "{\"ok\":false,\"error\":\"failed to create script node\"}".to_owned();
+        }
+        self.selected_nodes.clear();
+        self.selected_nodes.insert(node_id.clone());
+        self.selected_connections.clear();
+        if open_editor {
+            self.open_script_editor(&node_id);
+            self.open_inspector();
+        }
+        self.evaluate();
+
+        let created_node =
+            self.session.as_ref().and_then(|s| s.document().nodes.iter().find(|n| n.id == node_id));
+        let controls = created_node
+            .map(|n| nodecraft_engine::script_rhai::resolve_script_controls(&n.values))
+            .unwrap_or_default();
+        let inputs = created_node
+            .map(|n| nodecraft_engine::script_rhai::resolve_script_inputs(&n.values))
+            .unwrap_or(seeded_inputs);
+        let outputs = created_node
+            .map(|n| nodecraft_engine::script_rhai::resolve_script_outputs(&n.values))
+            .unwrap_or(seeded_outputs);
+        let diagnostics = self.script_diagnostics_for(&node_id, &initial_code);
+
+        serde_json::json!({
+            "ok": true,
+            "node_id": node_id,
+            "controls": controls,
+            "inputs": inputs,
+            "outputs": outputs,
+            "diagnostics": diagnostics,
+        })
+        .to_string()
+    }
+
+    fn control_edit_script_node(
+        &mut self,
+        node: Option<String>,
+        code: Option<String>,
+        replace_range: Option<(usize, usize, String)>,
+        name: Option<String>,
+        params: Option<serde_json::Map<String, serde_json::Value>>,
+        open_editor: Option<bool>,
+    ) -> String {
+        self.sync_script_editor();
+        let Some(session) = &self.session else {
+            return "{\"ok\":false,\"error\":\"no document\"}".to_owned();
+        };
+        let document = session.document();
+        let resolved_id = if let Some(id) = node {
+            id
+        } else if let Some(editor) = &self.script_editor {
+            editor.node_id.clone()
+        } else if self.selected_nodes.len() == 1 {
+            let Some(selected) = self.selected_nodes.iter().next() else {
+                return "{\"ok\":false,\"error\":\"no target script node\"}".to_owned();
+            };
+            let Some(found) = document.nodes.iter().find(|n| n.id == *selected) else {
+                return "{\"ok\":false,\"error\":\"selected node not found\"}".to_owned();
+            };
+            if !nodecraft_node_contract::is_script_node(&found.node_type) {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": format!("selected node {} is not a script node", found.id),
+                })
+                .to_string();
+            }
+            found.id.clone()
+        } else {
+            return "{\"ok\":false,\"error\":\"no target script node\"}".to_owned();
+        };
+
+        let Some(target_node) = document.nodes.iter().find(|n| n.id == resolved_id).cloned() else {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("unknown node: {resolved_id}"),
+            })
+            .to_string();
+        };
+        if !nodecraft_node_contract::is_script_node(&target_node.node_type) {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("node {resolved_id} is not a script node"),
+            })
+            .to_string();
+        }
+
+        let (display_name, language, committed_code) = Self::script_node_fields(&target_node);
+        let editor_is_open_on_node =
+            self.script_editor.as_ref().is_some_and(|editor| editor.node_id == resolved_id);
+
+        let mut updated_code: Option<String> = None;
+        let mut fallback_caret: Option<EditorCaret> = None;
+
+        if let Some((start_char, end_char, replacement)) = replace_range {
+            if editor_is_open_on_node {
+                let editor = self.script_editor.as_mut().expect("checked above");
+                if let Err(error) = editor.apply_range_edit(start_char, end_char, &replacement) {
+                    return serde_json::json!({ "ok": false, "error": error }).to_string();
+                }
+                updated_code = Some(editor.code.clone());
+            } else {
+                let mut temp = ScriptEditorState::open(
+                    &resolved_id,
+                    &display_name,
+                    &language,
+                    &committed_code,
+                );
+                if let Err(error) = temp.apply_range_edit(start_char, end_char, &replacement) {
+                    return serde_json::json!({ "ok": false, "error": error }).to_string();
+                }
+                updated_code = Some(temp.code);
+                fallback_caret = Some(temp.caret);
+            }
+        } else if let Some(new_code) = code {
+            if editor_is_open_on_node {
+                let editor = self.script_editor.as_mut().expect("checked above");
+                editor.code = new_code.clone();
+                editor.caret =
+                    EditorCaret::from_char_offset(&editor.code, editor.caret.char_offset);
+                editor.selection = None;
+            }
+            updated_code = Some(new_code);
+        }
+
+        let mut commands = Vec::new();
+        if let Some(ref code_value) = updated_code {
+            commands.push(Command::SetValue {
+                node: resolved_id.clone(),
+                field: "code".to_owned(),
+                value: serde_json::Value::String(code_value.clone()),
+            });
+            commands.extend(script_port_sync_commands(
+                document,
+                &resolved_id,
+                code_value,
+                &target_node.values,
+            ));
+        }
+        if let Some(ref new_name) = name {
+            commands.push(Command::SetValue {
+                node: resolved_id.clone(),
+                field: "name".to_owned(),
+                value: serde_json::Value::String(new_name.clone()),
+            });
+        }
+        if let Some(params) = params {
+            for (key, value) in params {
+                if !nodecraft_node_contract::is_reserved_script_field(&key) {
+                    commands.push(Command::SetValue {
+                        node: resolved_id.clone(),
+                        field: key,
+                        value,
+                    });
+                }
+            }
+        }
+
+        if !commands.is_empty() {
+            self.apply_commands(&commands, Some("control:script-edit"));
+            if self.script_editor.as_mut().is_some_and(|editor| editor.node_id == resolved_id) {
+                if let Some(updated_node) = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.document().nodes.iter().find(|n| n.id == resolved_id))
+                {
+                    let (new_title, _, _) = Self::script_node_fields(updated_node);
+                    if let Some(editor) = self.script_editor.as_mut() {
+                        editor.name = new_title;
+                        editor.mark_committed();
+                    }
+                }
+            }
+            self.evaluate();
+        }
+
+        match open_editor {
+            Some(true) => {
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(resolved_id.clone());
+                self.selected_connections.clear();
+                if self.script_editor.as_ref().is_none_or(|editor| editor.node_id != resolved_id) {
+                    self.open_script_editor(&resolved_id);
+                }
+                self.open_inspector();
+            }
+            Some(false) => {
+                if self.script_editor.as_ref().is_some_and(|editor| editor.node_id == resolved_id) {
+                    self.close_script_editor();
+                }
+            }
+            None => {}
+        }
+
+        if self.script_editor.as_ref().is_some_and(|editor| editor.node_id == resolved_id) {
+            self.refresh_script_editor_diagnostics();
+        }
+
+        let updated_node = self
+            .session
+            .as_ref()
+            .and_then(|s| s.document().nodes.iter().find(|n| n.id == resolved_id));
+        let controls = updated_node
+            .map(|n| nodecraft_engine::script_rhai::resolve_script_controls(&n.values))
+            .unwrap_or_default();
+        let inputs = updated_node
+            .map(|n| nodecraft_engine::script_rhai::resolve_script_inputs(&n.values))
+            .unwrap_or_default();
+        let outputs = updated_node
+            .map(|n| nodecraft_engine::script_rhai::resolve_script_outputs(&n.values))
+            .unwrap_or_default();
+        let active_code = self
+            .script_editor
+            .as_ref()
+            .filter(|editor| editor.node_id == resolved_id)
+            .map(|editor| editor.code.clone())
+            .or_else(|| updated_node.map(|n| Self::script_node_fields(n).2))
+            .unwrap_or(committed_code);
+        let diagnostics = self
+            .script_editor
+            .as_ref()
+            .filter(|editor| editor.node_id == resolved_id)
+            .map(|editor| editor.diagnostics.clone())
+            .unwrap_or_else(|| self.script_diagnostics_for(&resolved_id, &active_code));
+        let (caret, selection) = if let Some(editor) =
+            self.script_editor.as_ref().filter(|editor| editor.node_id == resolved_id)
+        {
+            (Some(editor.caret), editor.selection.clone())
+        } else {
+            (fallback_caret, None)
+        };
+
+        serde_json::json!({
+            "ok": true,
+            "node_id": resolved_id,
+            "controls": controls,
+            "inputs": inputs,
+            "outputs": outputs,
+            "diagnostics": diagnostics,
+            "caret": caret,
+            "selection": selection,
+        })
+        .to_string()
+    }
+
+    fn control_script_editor_state(&mut self) -> String {
+        self.sync_script_editor();
+        let selected_script_node_id = if self.selected_nodes.len() == 1 {
+            self.selected_nodes.iter().next().and_then(|id| {
+                self.session.as_ref().and_then(|session| {
+                    session
+                        .document()
+                        .nodes
+                        .iter()
+                        .find(|node| {
+                            node.id == *id
+                                && nodecraft_node_contract::is_script_node(&node.node_type)
+                        })
+                        .map(|node| node.id.clone())
+                })
+            })
+        } else {
+            None
+        };
+
+        if self.script_editor.is_some() {
+            self.refresh_script_editor_diagnostics();
+        }
+
+        if let Some(editor) = &self.script_editor {
+            let (controls, inputs, outputs) = self
+                .session
+                .as_ref()
+                .and_then(|s| s.document().nodes.iter().find(|n| n.id == editor.node_id))
+                .map(|node| {
+                    let mut values = node.values.clone();
+                    if let Some(obj) = values.as_object_mut() {
+                        obj.insert(
+                            "code".to_owned(),
+                            serde_json::Value::String(editor.code.clone()),
+                        );
+                    }
+                    (
+                        nodecraft_engine::script_rhai::resolve_script_controls(&values),
+                        nodecraft_engine::script_rhai::resolve_script_inputs(&values),
+                        nodecraft_engine::script_rhai::resolve_script_outputs(&values),
+                    )
+                })
+                .unwrap_or_default();
+            serde_json::json!({
+                "open": true,
+                "node_id": editor.node_id,
+                "name": editor.name,
+                "language": editor.language,
+                "code": editor.code,
+                "dirty": editor.is_dirty(),
+                "caret": editor.caret,
+                "selection": editor.selection,
+                "diagnostics": editor.diagnostics,
+                "controls": controls,
+                "inputs": inputs,
+                "outputs": outputs,
+                "selected_script_node_id": selected_script_node_id,
+            })
+            .to_string()
+        } else {
+            serde_json::json!({
+                "open": false,
+                "node_id": serde_json::Value::Null,
+                "name": serde_json::Value::Null,
+                "language": serde_json::Value::Null,
+                "code": serde_json::Value::Null,
+                "dirty": false,
+                "caret": serde_json::Value::Null,
+                "selection": serde_json::Value::Null,
+                "diagnostics": [],
+                "controls": [],
+                "inputs": [],
+                "outputs": [],
+                "selected_script_node_id": selected_script_node_id,
+            })
+            .to_string()
         }
     }
 }
@@ -5260,6 +6022,7 @@ impl NodeCraftApp {
             }
         }
         self.poll_evaluation();
+        self.sync_script_editor();
         if self.eval_pending.is_none()
             // A drag previews the placement on the GPU; evaluating mid-drag would
             // replace that geometry and double-apply the transform.
@@ -5466,6 +6229,7 @@ impl NodeCraftApp {
             self.clear_edit_target();
         }
         if !typing
+            && self.script_editor.is_none()
             && pointer_over_node_canvas
             && ui.ctx().input(|input| input.modifiers.command && input.key_pressed(egui::Key::A))
             && let Some(session) = &self.session
@@ -5516,6 +6280,7 @@ impl NodeCraftApp {
         }
         if !typing
             && self.editing_sketch.is_none()
+            && self.script_editor.is_none()
             && (!self.selected_nodes.is_empty() || !self.selected_connections.is_empty())
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
@@ -6113,14 +6878,18 @@ impl NodeCraftApp {
             self.tool_add_source = None;
         }
         let tool_connect_source = self.tool_add_source.clone();
+        self.sync_script_editor();
+        let script_editor_open = self.script_editor.is_some();
         let mut editor_actions = Vec::new();
         let mut viewport_rect = workspace_rect;
+        let mut editor_panel_rect = node_panel_rect;
         // No central-panel frame/margin: the wgpu viewport paint callback must start
         // at the available workspace edge.
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let central_rect = ui.available_rect_before_wrap();
             viewport_rect = central_rect;
             let panel_rect = self.node_editor.panel_rect(central_rect);
+            editor_panel_rect = panel_rect;
             let mut blockers = vec![tool_dock_rect(
                 panel_rect,
                 self.tool_dock_offset_y,
@@ -6138,7 +6907,10 @@ impl NodeCraftApp {
                     backdrop_rect,
                 );
             }
-            if !viewport_only && let Some(session) = &self.session {
+            if !viewport_only
+                && !script_editor_open
+                && let Some(session) = &self.session
+            {
                 let animated = self.node_position_animation.as_ref().map(|animation| {
                     let duration = Duration::from_millis(450).as_secs_f32();
                     let progress =
@@ -6157,7 +6929,82 @@ impl NodeCraftApp {
                 );
             }
         });
-        self.show_breadcrumb(ui.ctx(), node_panel_rect);
+        if !viewport_only && script_editor_open {
+            let theme = crate::theme::get();
+            let editor_theme = script_editor_theme(&theme);
+            let panel_rect = editor_panel_rect;
+            let backdrop = if node_only { None } else { node_backdrop };
+            let mut script_output = None;
+            egui::Area::new(egui::Id::new("script-editor-panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(panel_rect.min)
+                .pivot(egui::Align2::LEFT_TOP)
+                .constrain(false)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(panel_rect.width());
+                    ui.set_height(panel_rect.height());
+                    if let Some((texture, uv)) = backdrop {
+                        ui_shape::image(&ui.painter(), texture, panel_rect, uv);
+                    } else {
+                        ui_shape::fill(&ui.painter(), panel_rect, theme.color(theme.blur_tint));
+                    }
+                    ui_shape::outline(
+                        &ui.painter(),
+                        panel_rect,
+                        egui::Stroke::new(1.0, theme.color(theme.border)),
+                    );
+                    let inner_rect = panel_rect.shrink(6.0);
+                    if let Some(editor) = self.script_editor.as_mut() {
+                        script_output =
+                            Some(ScriptEditor::show(ui, inner_rect, &editor_theme, editor));
+                    }
+                    self.node_editor.interact_panel_resize(ui, viewport_rect, editor_panel_rect);
+                });
+            if let Some(output) = script_output {
+                if output.code_changed {
+                    self.refresh_script_editor_diagnostics();
+                }
+                if output.apply_requested
+                    && let Some((node_id, code)) = self
+                        .script_editor
+                        .as_ref()
+                        .map(|editor| (editor.node_id.clone(), editor.code.clone()))
+                {
+                    let mut commands = vec![Command::SetValue {
+                        node: node_id.clone(),
+                        field: "code".to_owned(),
+                        value: serde_json::Value::String(code.clone()),
+                    }];
+                    if let Some(session) = &self.session
+                        && let Some(node) =
+                            session.document().nodes.iter().find(|n| n.id == node_id)
+                    {
+                        commands.extend(script_port_sync_commands(
+                            session.document(),
+                            &node_id,
+                            &code,
+                            &node.values,
+                        ));
+                    }
+                    if self.apply_commands(&commands, Some(&format!("script-code:{node_id}"))) {
+                        if let Some(editor) = self.script_editor.as_mut()
+                            && editor.node_id == node_id
+                        {
+                            editor.mark_committed();
+                        }
+                        self.evaluate();
+                    }
+                    self.refresh_script_editor_diagnostics();
+                }
+                if output.close_requested {
+                    self.close_script_editor();
+                    self.egui_ctx.request_repaint();
+                }
+            }
+        } else if !viewport_only {
+            self.show_breadcrumb(ui.ctx(), editor_panel_rect);
+        }
         self.sync_selection_preview();
         self.handle_gizmo_update(selected_node.as_ref());
 
@@ -6606,15 +7453,35 @@ impl NodeCraftApp {
                     .find(|change| change.field == "ingest")
                     .and_then(|change| change.value.as_bool());
                 let path_changed = output.changes.iter().any(|change| change.field == "path");
+                let is_script = nodecraft_node_contract::is_script_node(&node.node_type);
                 let mut changed = false;
                 for change in output.changes {
                     let coalesce = format!("value:{}:{}", node.id, change.field);
-                    let command = Command::SetValue {
+                    let mut commands = vec![Command::SetValue {
                         node: node.id.clone(),
-                        field: change.field,
-                        value: change.value,
-                    };
-                    changed |= self.apply_commands(&[command], Some(&coalesce));
+                        field: change.field.clone(),
+                        value: change.value.clone(),
+                    }];
+                    if is_script
+                        && change.field == "code"
+                        && let Some(code_str) = change.value.as_str()
+                        && let Some(session) = &self.session
+                    {
+                        let current_values = session
+                            .document()
+                            .nodes
+                            .iter()
+                            .find(|n| n.id == node.id)
+                            .map(|n| &n.values)
+                            .unwrap_or(&node.values);
+                        commands.extend(script_port_sync_commands(
+                            session.document(),
+                            &node.id,
+                            code_str,
+                            current_values,
+                        ));
+                    }
+                    changed |= self.apply_commands(&commands, Some(&coalesce));
                 }
                 if !output.expressions.is_empty() {
                     let mut expressions = node.expressions.clone();
@@ -6989,6 +7856,7 @@ impl NodeCraftApp {
                         }],
                         Some("sketch-edit"),
                     ) {
+                        self.preserve_view_for_next_mesh = true;
                         self.evaluate();
                     }
                 }
@@ -7002,9 +7870,26 @@ impl NodeCraftApp {
                 self.viewport.lens_shift(),
             );
         }
-        self.show_tool_dock(ui.ctx(), workspace_rect, tool_connect_source);
+        if self.script_editor.is_none() {
+            self.show_tool_dock(ui.ctx(), workspace_rect, tool_connect_source);
+        }
         self.show_debug_window(ui.ctx());
     }
+}
+
+fn script_editor_theme(theme: &crate::theme::Theme) -> EditorTheme {
+    let mut editor = EditorTheme::dark();
+    editor.background = theme.color(theme.panel);
+    editor.gutter_bg = theme.color(theme.window);
+    editor.gutter_text = theme.color(theme.muted);
+    editor.active_line_bg = theme.color(theme.control);
+    editor.border = theme.color(theme.border);
+    editor.text = theme.color(theme.text);
+    editor.muted = theme.color(theme.muted);
+    editor.accent = theme.color(theme.accent);
+    editor.error = theme.color(theme.node_error);
+    editor.warning = theme.color(theme.node_warning);
+    editor
 }
 
 fn canvas_theme(theme: &crate::theme::Theme) -> CanvasTheme {
@@ -9107,8 +9992,43 @@ mod tests {
     fn double_click_activation_policy_is_one_place() {
         assert_eq!(node_activation("group"), NodeActivation::EnterGroup);
         assert_eq!(node_activation("graph"), NodeActivation::EnterGraph);
+        assert_eq!(node_activation("script"), NodeActivation::EditScript);
         assert_eq!(node_activation("translate"), NodeActivation::EditNode);
         assert_eq!(node_activation("boolean"), NodeActivation::EditNode);
+    }
+
+    #[test]
+    fn double_click_activation_routes_script_to_edit_script() {
+        assert_eq!(node_activation("script"), NodeActivation::EditScript);
+
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let mut document = GraphDocument::new("script-activation");
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "s1".to_owned(),
+            node_type: "script".to_owned(),
+            values: json!({
+                "name": "Bracket",
+                "language": nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE,
+                "code": nodecraft_node_contract::DEFAULT_SCRIPT_CODE,
+            }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        app.open_session(Session::new(document), None, "script activation".to_owned());
+
+        app.activate_node("s1");
+        assert!(app.selected_nodes.contains("s1"));
+        let editor = app.script_editor.as_ref().expect("script editor opened on double click");
+        assert_eq!(editor.node_id, "s1");
+        assert_eq!(editor.name, "Bracket");
+        assert_eq!(editor.language, "rhai");
+        assert!(!editor.is_dirty());
+        assert!(editor.diagnostics.is_empty(), "default script should lint cleanly");
     }
 
     #[test]
@@ -9632,6 +10552,110 @@ mod tests {
     }
 
     #[test]
+    fn breadcrumb_stays_above_node_canvas_after_canvas_click() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let panel = egui::Rect::from_min_size(egui::pos2(60.0, 48.0), egui::vec2(520.0, 720.0));
+        let canvas_id = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("node-editor"));
+        let breadcrumb_id =
+            egui::LayerId::new(BREADCRUMB_LAYER_ORDER, egui::Id::new("node-editor-breadcrumb"));
+
+        let run_frame = |app: &mut NodeCraftApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::Area::new(egui::Id::new("node-editor"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel.min)
+                    .interactable(true)
+                    .show(ui.ctx(), |ui| {
+                        let _ = ui.allocate_exact_size(panel.size(), egui::Sense::click_and_drag());
+                    });
+                app.show_breadcrumb(ui.ctx(), panel);
+            });
+            out.textures_delta.clear();
+        };
+
+        run_frame(&mut app, Vec::new());
+        // Simulate clicking inside the node canvas, which promotes `node-editor`
+        // within `Order::Foreground`.
+        let click_pos = panel.center();
+        run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_frame(&mut app, Vec::new());
+
+        let top_at_breadcrumb = ctx.layer_id_at(panel.min + egui::vec2(24.0, 16.0));
+        assert_eq!(
+            top_at_breadcrumb,
+            Some(breadcrumb_id),
+            "breadcrumb must remain above the node canvas after clicking the canvas (canvas={canvas_id:?})",
+        );
+    }
+
+    #[test]
+    fn empty_sketch_display_frame_preserves_camera_instead_of_zooming_in() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        app.viewport.camera.distance = 85.0;
+        let initial_distance = app.viewport.camera.distance;
+
+        let mut empty_frame = nodecraft_display::service::DisplayFrame {
+            revision: 1,
+            snapshot_id: 1,
+            ..Default::default()
+        };
+        empty_frame.breakpoint.insert(
+            "sketch".to_owned(),
+            nodecraft_display::PartPlans {
+                plans: Vec::new(),
+                stats: Vec::new(),
+                bounds_mesh: Mesh::default(),
+            },
+        );
+        app.apply_display_frame(&empty_frame, "sketch", false, false);
+        assert!(app.mesh.is_none(), "an empty sketch frame must not install a placeholder mesh");
+        assert_eq!(
+            app.viewport.camera.distance, initial_distance,
+            "creating a sketch must not refit the camera to an empty mesh's 1 mm fallback radius",
+        );
+
+        // Even when a downstream feature produces its first non-empty mesh while
+        // the user is actively editing a sketch, the camera must stay put.
+        app.editing_sketch = Some("sketch".to_owned());
+        app.preserve_view_for_next_mesh = false;
+        let mut first_mesh_frame = nodecraft_display::service::DisplayFrame {
+            revision: 2,
+            snapshot_id: 2,
+            ..Default::default()
+        };
+        first_mesh_frame.breakpoint.insert(
+            "extrude".to_owned(),
+            nodecraft_display::PartPlans {
+                plans: Vec::new(),
+                stats: Vec::new(),
+                bounds_mesh: app_pick_mesh(),
+            },
+        );
+        app.apply_display_frame(&first_mesh_frame, "extrude", false, false);
+        assert_eq!(
+            app.viewport.camera.distance, initial_distance,
+            "an active sketch edit must not auto-fit the camera on the first generated mesh",
+        );
+    }
+
+    #[test]
     fn entering_a_topology_selection_keeps_the_viewport_camera() {
         // Same target: always preserve; different target: only when the selection
         // transition asked for it.
@@ -10000,6 +11024,216 @@ mod tests {
             app.viewport.selection_mode(),
             crate::viewport::SelectionMode::Face,
             "Escape keeps the topology session",
+        );
+    }
+
+    #[test]
+    fn control_script_create_edit_and_state_round_trip() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        app.open_session(
+            Session::new(GraphDocument::new("script-control")),
+            None,
+            "script control test".to_owned(),
+        );
+
+        let initial_state: Value = serde_json::from_str(
+            &app.execute_control_command(control_server::Command::ScriptEditorState),
+        )
+        .expect("initial script state JSON");
+        assert_eq!(initial_state["open"], Value::Bool(false));
+        assert_eq!(initial_state["node_id"], Value::Null);
+
+        let initial_code = "fn controls() {\n    [length(\"width\", \"Width\", 20.0, 2.0, 100.0, 1.0)]\n}\nscx.box(width, 10.0, 10.0)";
+        let created: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::CreateScriptNode {
+                name: Some("Block".to_owned()),
+                code: Some(initial_code.to_owned()),
+                params: Some(serde_json::Map::from_iter([("width".to_owned(), json!(40.0))])),
+                connect_from: None,
+                open_editor: true,
+            },
+        ))
+        .expect("create script JSON");
+        assert_eq!(created["ok"], Value::Bool(true));
+        let node_id = created["node_id"].as_str().expect("created node_id").to_owned();
+        assert_eq!(created["controls"].as_array().map(Vec::len), Some(1));
+        assert_eq!(created["controls"][0]["key"], json!("width"));
+        assert_eq!(created["inputs"], json!(["shape"]));
+        assert_eq!(created["outputs"], json!(["shape"]));
+        assert_eq!(created["diagnostics"].as_array().map(Vec::len), Some(0));
+
+        // Range splice: replace "box" with "sphere" or change 10.0 -> 25.0.
+        let target = "10.0, 10.0)";
+        let start_char = initial_code.chars().count() - target.chars().count();
+        let end_char = start_char + "10.0".chars().count();
+        let edited: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::EditScriptNode {
+                node: None,
+                code: None,
+                replace_range: Some((start_char, end_char, "25.0".to_owned())),
+                name: Some("Wide Block".to_owned()),
+                params: None,
+                open_editor: None,
+            },
+        ))
+        .expect("edit script JSON");
+        assert_eq!(edited["ok"], Value::Bool(true));
+        assert_eq!(edited["node_id"], json!(node_id));
+        assert_eq!(edited["controls"][0]["key"], json!("width"));
+        assert_eq!(edited["caret"]["char_offset"], json!(start_char + 4));
+        assert_eq!(edited["caret"]["line"], json!(4));
+        assert_eq!(edited["selection"], Value::Null);
+        assert_eq!(edited["diagnostics"].as_array().map(Vec::len), Some(0));
+
+        let state: Value = serde_json::from_str(
+            &app.execute_control_command(control_server::Command::ScriptEditorState),
+        )
+        .expect("script editor state JSON");
+        assert_eq!(state["open"], Value::Bool(true));
+        assert_eq!(state["node_id"], json!(node_id));
+        assert_eq!(state["name"], json!("Wide Block"));
+        assert_eq!(state["dirty"], Value::Bool(false));
+        assert_eq!(state["caret"]["char_offset"], json!(start_char + 4));
+        assert_eq!(state["caret"]["line"], json!(4));
+        assert_eq!(state["selection"], Value::Null);
+        assert_eq!(state["controls"][0]["key"], json!("width"));
+        assert_eq!(state["inputs"], json!(["shape"]));
+        assert_eq!(state["outputs"], json!(["shape"]));
+        assert_eq!(state["diagnostics"].as_array().map(Vec::len), Some(0));
+        assert!(state["code"].as_str().is_some_and(|c| c.ends_with("25.0, 10.0)")));
+
+        // Introduce a syntax error and confirm diagnostics report it.
+        let broken: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::EditScriptNode {
+                node: Some(node_id.clone()),
+                code: Some("let broken = ;".to_owned()),
+                replace_range: None,
+                name: None,
+                params: None,
+                open_editor: None,
+            },
+        ))
+        .expect("broken edit JSON");
+        assert_eq!(broken["ok"], Value::Bool(true));
+        assert!(
+            broken["diagnostics"].as_array().is_some_and(|diags| !diags.is_empty()),
+            "syntax error should surface in diagnostics"
+        );
+    }
+
+    #[test]
+    fn script_ports_sync_connect_and_prune_stale_connections() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let mut document = GraphDocument::new("script-ports");
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "box_a".to_owned(),
+            node_type: "primitive".to_owned(),
+            values: json!({ "primitiveType": "box" }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "box_b".to_owned(),
+            node_type: "primitive".to_owned(),
+            values: json!({ "primitiveType": "box" }),
+            suppressed: false,
+            x: 0.0,
+            y: 120.0,
+        });
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "sink".to_owned(),
+            node_type: "look".to_owned(),
+            values: json!({}),
+            suppressed: false,
+            x: 400.0,
+            y: 0.0,
+        });
+        app.open_session(Session::new(document), None, "script ports test".to_owned());
+
+        let code_v1 = "fn inputs() { [\"target\", \"item\"] }\nfn outputs() { [\"shape\"] }\nscx.subtract(target, item)";
+        let created: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::CreateScriptNode {
+                name: Some("Cutter".to_owned()),
+                code: Some(code_v1.to_owned()),
+                params: None,
+                connect_from: Some("box_a".to_owned()),
+                open_editor: true,
+            },
+        ))
+        .expect("create script JSON");
+        assert_eq!(created["ok"], Value::Bool(true));
+        let node_id = created["node_id"].as_str().expect("node_id").to_owned();
+        assert_eq!(created["inputs"], json!(["target", "item"]));
+        assert_eq!(created["outputs"], json!(["shape"]));
+
+        {
+            let doc = app.session.as_ref().expect("session").document();
+            assert!(doc.connections.iter().any(|link| {
+                link.from == "box_a" && link.to == node_id && link.input == "target"
+            }));
+        }
+
+        // Wire second input `item` and outgoing `shape`.
+        assert!(app.apply_commands(
+            &[
+                Command::Connect {
+                    from: "box_b".to_owned(),
+                    to: node_id.clone(),
+                    input: "item".to_owned(),
+                    out: "shape".to_owned(),
+                },
+                Command::Connect {
+                    from: node_id.clone(),
+                    to: "sink".to_owned(),
+                    input: "shape".to_owned(),
+                    out: "shape".to_owned(),
+                },
+            ],
+            Some("wire-test"),
+        ));
+
+        // Edit script to drop `target` and rename output to `result`.
+        let code_v2 = "fn inputs() { [\"item\"] }\nfn outputs() { [\"result\"] }\nitem";
+        let edited: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::EditScriptNode {
+                node: Some(node_id.clone()),
+                code: Some(code_v2.to_owned()),
+                replace_range: None,
+                name: None,
+                params: None,
+                open_editor: None,
+            },
+        ))
+        .expect("edit script JSON");
+        assert_eq!(edited["ok"], Value::Bool(true));
+        assert_eq!(edited["inputs"], json!(["item"]));
+        assert_eq!(edited["outputs"], json!(["result"]));
+
+        let doc = app.session.as_ref().expect("session").document();
+        let script_node = doc.nodes.iter().find(|n| n.id == node_id).expect("script node");
+        assert_eq!(script_node.values["inputs"], json!(["item"]));
+        assert_eq!(script_node.values["outputs"], json!(["result"]));
+        assert!(
+            !doc.connections.iter().any(|link| link.to == node_id && link.input == "target"),
+            "stale incoming `target` connection must be removed"
+        );
+        assert!(
+            doc.connections.iter().any(|link| link.to == node_id && link.input == "item"),
+            "surviving incoming `item` connection must remain"
+        );
+        assert!(
+            !doc.connections.iter().any(|link| link.from == node_id && link.out == "shape"),
+            "stale outgoing `shape` connection must be removed"
         );
     }
 }

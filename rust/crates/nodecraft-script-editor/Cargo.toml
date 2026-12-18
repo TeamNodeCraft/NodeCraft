@@ -1,0 +1,12 @@
+[package]
+name = "nodecraft-script-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Self-contained egui code editor for NodeCraft script nodes"
+publish = false
+
+[dependencies]
+egui = "0.36"
+serde = { workspace = true }
+serde_json = { workspace = true }

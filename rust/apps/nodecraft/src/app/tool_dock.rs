@@ -95,6 +95,101 @@ pub(super) struct ToolGroup {
     tools: &'static [ToolItem],
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DocumentScript {
+    pub(super) label: String,
+    pub(super) name: String,
+    pub(super) language: String,
+    pub(super) code: String,
+    pub(super) controls: Option<serde_json::Value>,
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+}
+
+impl DocumentScript {
+    /// Build the `values` map for a new `script` node seeded from this entry.
+    pub(super) fn to_node_values(&self) -> serde_json::Value {
+        let mut map = self.values.clone();
+        map.insert("language".to_owned(), serde_json::Value::String(self.language.clone()));
+        map.insert("code".to_owned(), serde_json::Value::String(self.code.clone()));
+        if let Some(controls) = &self.controls {
+            map.insert("controls".to_owned(), controls.clone());
+        }
+        if !self.name.is_empty() {
+            map.insert("name".to_owned(), serde_json::Value::String(self.name.clone()));
+        }
+        serde_json::Value::Object(map)
+    }
+}
+
+/// Collect `script` nodes from the root graph and local graph definitions,
+/// deduplicated by `(label, code)` in first-seen order.
+pub(super) fn document_scripts(document: &GraphDocument) -> Vec<DocumentScript> {
+    let mut seen = HashSet::new();
+    let mut scripts = Vec::new();
+    let nodes =
+        document.nodes.iter().chain(document.definitions.iter().flat_map(|def| def.nodes.iter()));
+    for node in nodes {
+        if !nodecraft_node_contract::is_script_node(&node.node_type) {
+            continue;
+        }
+        let name = node
+            .values
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned();
+        let label = if name.is_empty() { node.id.clone() } else { name.clone() };
+        let language = node
+            .values
+            .get("language")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|lang| !lang.is_empty())
+            .unwrap_or(nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE)
+            .to_owned();
+        let code = node
+            .values
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(nodecraft_node_contract::DEFAULT_SCRIPT_CODE)
+            .to_owned();
+        if !seen.insert((label.clone(), code.clone())) {
+            continue;
+        }
+        let controls = node.values.get("controls").filter(|value| !value.is_null()).cloned();
+        let mut values = serde_json::Map::new();
+        if let Some(object) = node.values.as_object() {
+            for (key, value) in object {
+                if !nodecraft_node_contract::is_reserved_script_field(key) {
+                    values.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        scripts.push(DocumentScript { label, name, language, code, controls, values });
+    }
+    scripts
+}
+
+#[derive(Clone)]
+enum MenuAction {
+    Tool(ToolItem),
+    Script(DocumentScript),
+}
+
+#[derive(Clone)]
+struct MenuItem {
+    label: String,
+    hover: String,
+    submenu: Option<&'static [ToolItem]>,
+    action: MenuAction,
+}
+
+struct MenuGroup {
+    heading: Option<&'static str>,
+    items: Vec<MenuItem>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolSection {
     Create,
@@ -104,10 +199,11 @@ pub(super) enum ToolSection {
     Organise,
     Animate,
     Io,
+    Scripts,
 }
 
 impl ToolSection {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Create,
         Self::Modify,
         Self::Boolean,
@@ -115,6 +211,7 @@ impl ToolSection {
         Self::Organise,
         Self::Animate,
         Self::Io,
+        Self::Scripts,
     ];
 
     fn label(self) -> &'static str {
@@ -126,6 +223,7 @@ impl ToolSection {
             Self::Organise => "Organise",
             Self::Animate => "Animate",
             Self::Io => "Input / Output",
+            Self::Scripts => "Scripts",
         }
     }
 
@@ -158,6 +256,10 @@ impl ToolSection {
             Self::Io => {
                 ("iconify-io", include_bytes!("../../../../../vendor/iconify-design/io.svg"))
             }
+            Self::Scripts => (
+                "iconify-scripts",
+                include_bytes!("../../../../../vendor/iconify-design/scripts.svg"),
+            ),
         }
     }
 
@@ -170,6 +272,7 @@ impl ToolSection {
             Self::Organise => DockSection::Organise,
             Self::Animate => DockSection::Animate,
             Self::Io => DockSection::Io,
+            Self::Scripts => DockSection::Scripts,
         };
         section_groups(section)
     }
@@ -191,7 +294,7 @@ fn section_groups(section: DockSection) -> &'static [ToolGroup] {
 }
 
 fn build_sections() -> Vec<BuiltSection> {
-    const SECTIONS: [DockSection; 7] = [
+    const SECTIONS: [DockSection; 8] = [
         DockSection::Create,
         DockSection::Modify,
         DockSection::Boolean,
@@ -199,6 +302,7 @@ fn build_sections() -> Vec<BuiltSection> {
         DockSection::Organise,
         DockSection::Animate,
         DockSection::Io,
+        DockSection::Scripts,
     ];
     SECTIONS
         .into_iter()
@@ -789,8 +893,50 @@ impl NodeCraftApp {
             self.tool_menu_rect = None;
             return;
         }
-        let groups = section.groups();
-        let items: Vec<&ToolItem> = groups.iter().flat_map(|group| group.tools.iter()).collect();
+        let mut menu_groups: Vec<MenuGroup> = section
+            .groups()
+            .iter()
+            .map(|group| MenuGroup {
+                heading: group.heading,
+                items: group
+                    .tools
+                    .iter()
+                    .map(|tool| MenuItem {
+                        label: tool.label.to_owned(),
+                        hover: match tool.primitive {
+                            Some(primitive) => format!("Add {} ({primitive})", tool.label),
+                            None => format!("Add {}", tool.label),
+                        },
+                        submenu: tool.submenu,
+                        action: MenuAction::Tool(*tool),
+                    })
+                    .collect(),
+            })
+            .collect();
+        if section == ToolSection::Scripts
+            && let Some(session) = &self.session
+        {
+            let scripts = document_scripts(session.document());
+            if !scripts.is_empty() {
+                menu_groups.push(MenuGroup {
+                    heading: Some("Saved Scripts"),
+                    items: scripts
+                        .into_iter()
+                        .map(|script| {
+                            let hover = format!("Add script {}", script.label);
+                            MenuItem {
+                                label: script.label.clone(),
+                                hover,
+                                submenu: None,
+                                action: MenuAction::Script(script),
+                            }
+                        })
+                        .collect(),
+                });
+            }
+        }
+        let items: Vec<&MenuItem> =
+            menu_groups.iter().flat_map(|group| group.items.iter()).collect();
         if !items.is_empty() {
             if let Some(index) = self.tool_menu_index.as_mut() {
                 *index = (*index).min(items.len() - 1);
@@ -816,13 +962,13 @@ impl NodeCraftApp {
                 && self
                     .tool_menu_index
                     .and_then(|index| items.get(index))
-                    .is_some_and(|tool| tool.submenu.is_some())
+                    .is_some_and(|item| item.submenu.is_some())
             {
                 self.tool_solid_submenu_open = true;
             }
         }
-        let heading_count = groups.iter().filter(|group| group.heading.is_some()).count();
-        let divider_count = groups.len().saturating_sub(1);
+        let heading_count = menu_groups.iter().filter(|group| group.heading.is_some()).count();
+        let divider_count = menu_groups.len().saturating_sub(1);
         let menu_height = 40.0
             + items.len() as f32 * 30.0
             + heading_count as f32 * 20.0
@@ -837,7 +983,7 @@ impl NodeCraftApp {
                     .x
             })
         };
-        let longest = items.iter().map(|tool| label_width(tool.label)).fold(0.0_f32, f32::max);
+        let longest = items.iter().map(|item| label_width(&item.label)).fold(0.0_f32, f32::max);
         // Leave room for the row's text padding but keep long labels readable
         // without letting the flyout grow across the canvas.
         let row_width = (longest + 20.0).clamp(140.0, 264.0);
@@ -854,7 +1000,7 @@ impl NodeCraftApp {
         let keyboard_choice = if self.tool_dock_keyboard_active
             && ctx.input(|input| input.key_pressed(egui::Key::Enter))
         {
-            self.tool_menu_index.and_then(|index| items.get(index)).map(|tool| **tool)
+            self.tool_menu_index.and_then(|index| items.get(index)).map(|item| item.action.clone())
         } else {
             None
         };
@@ -886,7 +1032,7 @@ impl NodeCraftApp {
                             );
                         }
                         let mut item_index = 0;
-                        for (group_index, group) in groups.iter().enumerate() {
+                        for (group_index, group) in menu_groups.iter().enumerate() {
                             if group_index > 0 {
                                 ui.add_space(4.0);
                                 let (line, _) = ui.allocate_exact_size(
@@ -909,13 +1055,13 @@ impl NodeCraftApp {
                                 );
                                 ui.add_space(2.0);
                             }
-                            for tool in group.tools {
+                            for item in &group.items {
                                 let selected = self.tool_menu_index == Some(item_index);
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::Vec2::new(row_width, 28.0),
                                     egui::Sense::click(),
                                 );
-                                let split = tool.submenu.is_some();
+                                let split = item.submenu.is_some();
                                 let chevron_width = 22.0;
                                 let chevron_rect = egui::Rect::from_min_max(
                                     egui::Pos2::new(rect.right() - chevron_width, rect.top()),
@@ -945,17 +1091,21 @@ impl NodeCraftApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                 }
-                                let text_width = label_width(tool.label);
+                                let text_width = label_width(&item.label);
                                 let label = if text_width <= row_width - 20.0 {
-                                    tool.label.to_owned()
+                                    item.label.clone()
                                 } else {
                                     let ellipsis = "…";
-                                    let mut cut = tool.label;
+                                    let mut cut = item.label.as_str();
                                     while !cut.is_empty()
                                         && label_width(&format!("{cut}{ellipsis}"))
                                             > row_width - 20.0
                                     {
-                                        cut = &cut[..cut.len().saturating_sub(1)];
+                                        let next = cut
+                                            .char_indices()
+                                            .next_back()
+                                            .map_or(0, |(idx, _)| idx);
+                                        cut = &cut[..next];
                                     }
                                     format!("{cut}{ellipsis}")
                                 };
@@ -986,18 +1136,15 @@ impl NodeCraftApp {
                                         theme.color(theme.text),
                                     );
                                     solid_split_rect = Some(rect);
-                                    solid_submenu = tool.submenu;
+                                    solid_submenu = item.submenu;
                                 }
-                                let response = response.on_hover_text(match tool.primitive {
-                                    Some(primitive) => format!("Add {} ({primitive})", tool.label),
-                                    None => format!("Add {}", tool.label),
-                                });
+                                let response = response.on_hover_text(&item.hover);
                                 if chevron.as_ref().is_some_and(|response| response.clicked()) {
                                     self.tool_solid_submenu_open = !self.tool_solid_submenu_open;
-                                    solid_submenu = tool.submenu;
+                                    solid_submenu = item.submenu;
                                     solid_split_rect = Some(rect);
                                 } else if response.clicked() {
-                                    chosen = Some(*tool);
+                                    chosen = Some(item.action.clone());
                                 }
                                 item_index += 1;
                             }
@@ -1062,7 +1209,7 @@ impl NodeCraftApp {
                                     None => format!("Add {}", tool.label),
                                 });
                                 if response.clicked() {
-                                    chosen = Some(*tool);
+                                    chosen = Some(MenuAction::Tool(*tool));
                                 }
                             }
                         });
@@ -1081,8 +1228,13 @@ impl NodeCraftApp {
             self.tool_add_source = None;
             self.tool_menu_rect = None;
         }
-        if let Some(tool) = chosen {
-            self.add_tool_node(tool, workspace, connect_source);
+        if let Some(action) = chosen {
+            match action {
+                MenuAction::Tool(tool) => self.add_tool_node(tool, workspace, connect_source),
+                MenuAction::Script(script) => {
+                    self.add_script_node(script, workspace, connect_source)
+                }
+            }
             self.close_tool_dock();
         }
     }
@@ -1123,6 +1275,22 @@ mod tests {
                 .collect()
         }
 
+        let section_labels: Vec<&str> =
+            ToolSection::ALL.iter().map(|section| section.label()).collect();
+        assert_eq!(
+            section_labels,
+            vec![
+                "Create",
+                "Modify",
+                "Boolean",
+                "Pattern",
+                "Organise",
+                "Animate",
+                "Input / Output",
+                "Scripts",
+            ],
+        );
+
         assert_eq!(
             shape(ToolSection::Create),
             vec![
@@ -1149,6 +1317,7 @@ mod tests {
             shape(ToolSection::Io),
             vec![(None, vec!["Import CAD", "Linked Part", "Export STEP"])],
         );
+        assert_eq!(shape(ToolSection::Scripts), vec![(None, vec!["New Script"])]);
 
         let solid = ToolSection::Create
             .groups()
@@ -1172,5 +1341,115 @@ mod tests {
                 "Partial Torus",
             ],
         );
+    }
+
+    #[test]
+    fn document_scripts_extracts_and_deduplicates_named_and_unnamed_scripts() {
+        let mut document = GraphDocument::new("doc-scripts");
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "box_1".into(),
+            node_type: "solid".into(),
+            values: serde_json::json!({"primitiveType": "box"}),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "script_1".into(),
+            node_type: "script".into(),
+            values: serde_json::json!({
+                "name": "Bracket",
+                "language": "rhai",
+                "code": "scx.box(width, 10.0, 5.0)",
+                "controls": [{"key": "width", "label": "Width", "kind": "length", "default": 40.0}],
+                "width": 55.0,
+            }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        // Duplicate (label, code) in root must be skipped, keeping the first values.
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "script_2".into(),
+            node_type: "script".into(),
+            values: serde_json::json!({
+                "name": "  Bracket  ",
+                "language": "rhai",
+                "code": "scx.box(width, 10.0, 5.0)",
+                "width": 99.0,
+            }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        // Unnamed script falls back to node.id for label and keeps name empty.
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "script_unnamed".into(),
+            node_type: "script".into(),
+            values: serde_json::json!({
+                "name": "   ",
+                "code": "scx.sphere(12.0)",
+                "radius": 12.0,
+            }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        // Script inside a local graph definition with the same name but different code.
+        document.definitions.push(nodecraft_session::GraphDefinition {
+            id: "def_1".into(),
+            name: "Sub".into(),
+            kind: "graph".into(),
+            interface: nodecraft_session::GraphInterface::default(),
+            nodes: vec![GraphNode {
+                expressions: Default::default(),
+                id: "def_script".into(),
+                node_type: "script".into(),
+                values: serde_json::json!({
+                    "name": "Bracket",
+                    "code": "scx.box(10.0, 20.0, 30.0)",
+                }),
+                suppressed: false,
+                x: 0.0,
+                y: 0.0,
+            }],
+            connections: Vec::new(),
+        });
+
+        let scripts = document_scripts(&document);
+        assert_eq!(scripts.len(), 3);
+
+        assert_eq!(scripts[0].label, "Bracket");
+        assert_eq!(scripts[0].name, "Bracket");
+        assert_eq!(scripts[0].language, "rhai");
+        assert_eq!(scripts[0].code, "scx.box(width, 10.0, 5.0)");
+        assert!(scripts[0].controls.is_some());
+        assert_eq!(scripts[0].values.get("width"), Some(&serde_json::json!(55.0)));
+        assert!(!scripts[0].values.contains_key("name"));
+        assert!(!scripts[0].values.contains_key("code"));
+        assert!(!scripts[0].values.contains_key("language"));
+        assert!(!scripts[0].values.contains_key("controls"));
+
+        let seeded = scripts[0].to_node_values();
+        assert_eq!(seeded.get("name"), Some(&serde_json::json!("Bracket")));
+        assert_eq!(seeded.get("language"), Some(&serde_json::json!("rhai")));
+        assert_eq!(seeded.get("code"), Some(&serde_json::json!("scx.box(width, 10.0, 5.0)")));
+        assert_eq!(seeded.get("width"), Some(&serde_json::json!(55.0)));
+        assert!(seeded.get("controls").is_some());
+
+        assert_eq!(scripts[1].label, "script_unnamed");
+        assert_eq!(scripts[1].name, "");
+        assert_eq!(scripts[1].language, nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE);
+        assert_eq!(scripts[1].code, "scx.sphere(12.0)");
+        assert_eq!(scripts[1].values.get("radius"), Some(&serde_json::json!(12.0)));
+        let unnamed_seeded = scripts[1].to_node_values();
+        assert!(unnamed_seeded.get("name").is_none());
+
+        assert_eq!(scripts[2].label, "Bracket");
+        assert_eq!(scripts[2].code, "scx.box(10.0, 20.0, 30.0)");
     }
 }

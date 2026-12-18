@@ -1567,7 +1567,7 @@ impl Viewport {
             self.dirty = true;
             return;
         }
-        let Some(display) = &self.display else {
+        let Some(display) = self.display.as_ref().filter(|display| display.has_geometry()) else {
             self.camera = Camera::default();
             self.dirty = true;
             return;
@@ -1607,7 +1607,7 @@ impl Viewport {
     }
 
     pub fn fit_origin(&mut self, full: egui::Rect, visible: egui::Rect) {
-        let Some(display) = &self.display else {
+        let Some(display) = self.display.as_ref().filter(|display| display.has_geometry()) else {
             self.camera = Camera::default();
             self.dirty = true;
             return;
@@ -4728,6 +4728,17 @@ mod tests {
             solidcore_record::Vec3::new(0.0, 0.0, -1.0),
         );
         assert_eq!(picked.as_deref(), Some("body:0:face:9"));
+    }
+
+    #[test]
+    fn fitting_an_empty_display_mesh_does_not_zoom_to_unit_radius() {
+        let mut viewport = Viewport::default();
+        viewport.set_mesh(Some(&NodeMesh::default()));
+        assert_eq!(
+            viewport.camera.distance,
+            Camera::default().distance,
+            "an empty mesh has no 3D bounds and must not fit to radius 1.0 (distance 3.0)",
+        );
     }
 
     #[test]
