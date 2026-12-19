@@ -78,7 +78,7 @@ pub fn workload_profiler_enabled() -> bool {
 pub mod nodes;
 
 pub mod sketch {
-    pub use solidcraft_sketch::*;
+    pub use nodecraft_sketch::*;
 }
 
 /// Test fixture: the axis-aligned block whose minimum corner is `origin` and whose
@@ -229,6 +229,10 @@ struct SketchOutput {
     profiles: Vec<crate::sketch::Profile>,
     offset: [f64; 3],
     rotation: [[f64; 3]; 3],
+    /// Optional 3D curve samples in local sketch space. Consumers transform them
+    /// through `self.matrix().apply_point(p)` so 3D curves (such as `helix`)
+    /// share the exact same transform path as 2D sketch geometry.
+    path_3d: Option<Vec<[f64; 3]>>,
 }
 
 impl SketchOutput {
@@ -239,6 +243,17 @@ impl SketchOutput {
             profiles,
             offset: [0.0; 3],
             rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            path_3d: None,
+        }
+    }
+
+    fn from_path_3d(points: Vec<[f64; 3]>) -> Self {
+        Self {
+            sketch: crate::sketch::Sketch::new(),
+            profiles: Vec::new(),
+            offset: [0.0; 3],
+            rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            path_3d: Some(points),
         }
     }
 
@@ -254,6 +269,7 @@ impl SketchOutput {
             profiles: self.profiles.clone(),
             offset: matrix.translation(),
             rotation: matrix.linear(),
+            path_3d: self.path_3d.clone(),
         }
     }
 
@@ -264,8 +280,16 @@ impl SketchOutput {
         self.with_affine(transform.matrix().compose(self.matrix()))
     }
 
+    fn point_3d(&self, p: [f64; 3]) -> [f64; 3] {
+        self.matrix().apply_point(p)
+    }
+
     fn point(&self, x: f64, y: f64) -> [f64; 3] {
-        self.matrix().apply_point([x, y, 0.0])
+        self.point_3d([x, y, 0.0])
+    }
+
+    fn path_3d_world(&self) -> Option<Vec<[f64; 3]>> {
+        self.path_3d.as_ref().map(|pts| pts.iter().map(|&p| self.point_3d(p)).collect())
     }
 
     /// The sketch's exact 2D profile and its right-handed plane.
@@ -309,10 +333,10 @@ impl SketchOutput {
         } else {
             (unit3(x, scale), unit3(y, scale))
         };
-        let plane = solidcore_record::Plane {
-            origin: solidcore_record::Vec3::new(self.offset[0], self.offset[1], self.offset[2]),
-            x: solidcore_record::Vec3::new(plane_x[0], plane_x[1], plane_x[2]),
-            y: solidcore_record::Vec3::new(plane_y[0], plane_y[1], plane_y[2]),
+        let plane = scx_profile::SketchPlane {
+            origin: scx_num::vector3d::Point3::new(self.offset[0], self.offset[1], self.offset[2]),
+            x: scx_num::vector3d::Vec3::new(plane_x[0], plane_x[1], plane_x[2]),
+            y: scx_num::vector3d::Vec3::new(plane_y[0], plane_y[1], plane_y[2]),
         };
         Ok(SketchRecordGeometry {
             region: map_sketch_region(&profile.region, scale, reflected),
@@ -324,8 +348,8 @@ impl SketchOutput {
 
 /// A placed sketch's exact 2D profile and its right-handed plane.
 struct SketchRecordGeometry {
-    region: solidcore_record::Region2,
-    plane: solidcore_record::Plane,
+    region: scx_profile::Region2,
+    plane: scx_profile::SketchPlane,
     /// The uniform scale the transform carries, already baked into `region`.
     scale: f64,
 }
@@ -349,21 +373,19 @@ fn neg3(axis: [f64; 3]) -> [f64; 3] {
 /// Map one exact profile segment through a uniform scale and an optional
 /// reflection in the plane's y axis.
 fn map_sketch_segment(
-    segment: solidcore_record::Seg2,
+    segment: scx_profile::Seg2,
     scale: f64,
     reflected: bool,
-) -> solidcore_record::Seg2 {
-    use solidcore_record::Seg2;
-    let map = |point: solidcore_record::Vec2| {
-        solidcore_record::Vec2::new(
-            point.x * scale,
-            if reflected { -point.y * scale } else { point.y * scale },
-        )
+) -> scx_profile::Seg2 {
+    use scx_num::vector2d::Point2;
+    use scx_profile::{Bezier, Seg2};
+    let map = |point: Point2| {
+        Point2::new(point.x * scale, if reflected { -point.y * scale } else { point.y * scale })
     };
     match segment {
         Seg2::Line { a, b } => Seg2::Line { a: map(a), b: map(b) },
-        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc {
-            center: map(center),
+        Seg2::Arc { centre, radius, start, sweep } => Seg2::Arc {
+            centre: map(centre),
             radius: radius * scale,
             start: if reflected { -start } else { start },
             sweep: if reflected { -sweep } else { sweep },
@@ -372,34 +394,30 @@ fn map_sketch_segment(
             Seg2::Cubic { p0: map(p0), p1: map(p1), p2: map(p2), p3: map(p3) }
         }
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: map(a), apex: map(apex), b: map(b), w },
-        Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(map) },
+        Seg2::Bezier(bez) => {
+            let pts: Vec<Point2> = bez.controls().iter().copied().map(map).collect();
+            Bezier::new(&pts).map_or(Seg2::Bezier(bez), Seg2::Bezier)
+        }
     }
 }
 
 /// Reverse one exact profile segment.
-fn reverse_sketch_segment(segment: solidcore_record::Seg2) -> solidcore_record::Seg2 {
-    use solidcore_record::Seg2;
+fn reverse_sketch_segment(segment: scx_profile::Seg2) -> scx_profile::Seg2 {
+    use scx_profile::Seg2;
     match segment {
         Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
-        Seg2::Arc { center, radius, start, sweep } => {
-            Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep }
+        Seg2::Arc { centre, radius, start, sweep } => {
+            Seg2::Arc { centre, radius, start: start + sweep, sweep: -sweep }
         }
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: p3, p1: p2, p2: p1, p3: p0 },
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: b, apex, b: a, w },
-        Seg2::Bezier { n, mut p } => {
-            p[..=n as usize].reverse();
-            Seg2::Bezier { n, p }
-        }
+        Seg2::Bezier(bez) => Seg2::Bezier(bez.reversed()),
     }
 }
 
 /// A reflected loop's segments are traversed the other way so the region keeps
 /// the canonical orientation (outer counter-clockwise, holes clockwise).
-fn map_sketch_loop(
-    loop2: &solidcore_record::Loop2,
-    scale: f64,
-    reflected: bool,
-) -> solidcore_record::Loop2 {
+fn map_sketch_loop(loop2: &scx_profile::Loop2, scale: f64, reflected: bool) -> scx_profile::Loop2 {
     let mut segs: Vec<_> = loop2
         .segs
         .iter()
@@ -410,15 +428,15 @@ fn map_sketch_loop(
         segs.reverse();
         segs = segs.into_iter().map(reverse_sketch_segment).collect();
     }
-    solidcore_record::Loop2 { segs }
+    scx_profile::Loop2 { segs }
 }
 
 fn map_sketch_region(
-    region: &solidcore_record::Region2,
+    region: &scx_profile::Region2,
     scale: f64,
     reflected: bool,
-) -> solidcore_record::Region2 {
-    solidcore_record::Region2 {
+) -> scx_profile::Region2 {
+    scx_profile::Region2 {
         outer: map_sketch_loop(&region.outer, scale, reflected),
         holes: region.holes.iter().map(|hole| map_sketch_loop(hole, scale, reflected)).collect(),
     }
@@ -458,7 +476,6 @@ fn resample_closed(points: &[(f64, f64)], count: usize) -> Vec<(f64, f64)> {
 }
 
 fn sketch_profile_points(output: &SketchOutput) -> Result<Vec<(f64, f64, f64)>, String> {
-    use solidcraft_geom::prelude::*;
     let mut profiles = output.profiles.clone();
     profiles.sort_by(|a, b| b.area.total_cmp(&a.area));
     let profile = profiles.into_iter().next().ok_or("Loft sketch has no closed profile")?;
@@ -466,10 +483,7 @@ fn sketch_profile_points(output: &SketchOutput) -> Result<Vec<(f64, f64, f64)>, 
         return Err("Loft sketch profiles with holes are not supported yet".into());
     }
     let points = resample_closed(
-        &profile
-            .region
-            .outer
-            .polyline(0.001)
+        &crate::sketch::loop_polyline(&profile.region.outer, 0.001)
             .iter()
             .map(|point| (point.x, point.y))
             .collect::<Vec<_>>(),
@@ -488,77 +502,24 @@ fn sketch_profile_points(output: &SketchOutput) -> Result<Vec<(f64, f64, f64)>, 
 }
 
 fn record_plane_to_frame(
-    plane: &solidcore_record::Plane,
+    plane: &scx_profile::SketchPlane,
 ) -> Result<nodecraft_solidcore::scx_num::frame::Frame, String> {
     use nodecraft_solidcore::scx_num::frame::Frame;
-    use nodecraft_solidcore::scx_num::vector3d::{Point3, Vec3};
-    let origin = Point3::new(plane.origin.x, plane.origin.y, plane.origin.z);
-    let x = Vec3::new(plane.x.x, plane.x.y, plane.x.z);
-    let y = Vec3::new(plane.y.x, plane.y.y, plane.y.z);
-    let z = x.cross(y);
-    Frame::new(origin, z, x).ok_or_else(|| "sketch plane frame is degenerate".to_owned())
+    let z = plane.x.cross(plane.y);
+    Frame::new(plane.origin, z, plane.x)
+        .ok_or_else(|| "sketch plane frame is degenerate".to_owned())
 }
 
 fn record_seg2_to_scx(
-    segment: solidcore_record::Seg2,
+    segment: scx_profile::Seg2,
 ) -> Result<nodecraft_solidcore::scx_planar::Segment, String> {
-    use nodecraft_solidcore::scx_num::frame::Sense;
-    use nodecraft_solidcore::scx_num::vector2d::{Point2, Vec2};
-    use nodecraft_solidcore::scx_planar::Segment;
-    use solidcore_record::Seg2;
-    let p = |v: solidcore_record::Vec2| Point2::new(v.x, v.y);
-    match segment {
-        Seg2::Line { a, b } => Ok(Segment::Line { start: p(a), end: p(b) }),
-        Seg2::Arc { center, radius, start, sweep } => {
-            let centre = p(center);
-            let sense = if sweep >= 0.0 { Sense::Forward } else { Sense::Reversed };
-            if sweep.abs() >= std::f64::consts::TAU - 1.0e-7 {
-                let seam = Vec2::new(start.cos(), start.sin())
-                    .normalized()
-                    .ok_or_else(|| "degenerate circle seam".to_owned())?;
-                Ok(Segment::Circle { centre, radius, seam, sense })
-            } else {
-                let end_angle = start + sweep;
-                let start_pt =
-                    Point2::new(center.x + radius * start.cos(), center.y + radius * start.sin());
-                let end_pt = Point2::new(
-                    center.x + radius * end_angle.cos(),
-                    center.y + radius * end_angle.sin(),
-                );
-                Ok(Segment::Arc { centre, start: start_pt, end: end_pt, sense })
-            }
-        }
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            Ok(Segment::Cubic { start: p(p0), c1: p(p1), c2: p(p2), end: p(p3) })
-        }
-        Seg2::Conic { a, apex, b, w } => {
-            if (w - 1.0).abs() <= 1.0e-9 {
-                let p0 = p(a);
-                let p2 = p(b);
-                let q = p(apex);
-                let c1 = Point2::new(
-                    p0.x + (2.0 / 3.0) * (q.x - p0.x),
-                    p0.y + (2.0 / 3.0) * (q.y - p0.y),
-                );
-                let c2 = Point2::new(
-                    p2.x + (2.0 / 3.0) * (q.x - p2.x),
-                    p2.y + (2.0 / 3.0) * (q.y - p2.y),
-                );
-                Ok(Segment::Cubic { start: p0, c1, c2, end: p2 })
-            } else {
-                Ok(Segment::Conic { start: p(a), apex: p(apex), end: p(b), weight: w })
-            }
-        }
-        Seg2::Bezier { n, p: pts } => {
-            let count = (n as usize + 1).min(pts.len());
-            let controls: Vec<Point2> = pts[..count].iter().copied().map(p).collect();
-            Segment::bezier(&controls).ok_or_else(|| "invalid bezier segment".to_owned())
-        }
-    }
+    let doc = nodecraft_kernel_profile::document();
+    nodecraft_solidcore::scx_planar::Segment::from_loose(&segment, doc.resolution())
+        .map_err(|error| format!("sketch segment: {error:?}"))
 }
 
 fn record_region_to_scx(
-    region: &solidcore_record::Region2,
+    region: &scx_profile::Region2,
 ) -> Result<nodecraft_solidcore::scx_planar::Region, String> {
     let outer =
         region.outer.segs.iter().copied().map(record_seg2_to_scx).collect::<Result<Vec<_>, _>>()?;
@@ -1093,7 +1054,6 @@ pub struct EngineOutput {
 
 #[cfg(test)]
 fn spline_display_mesh(sketch: &crate::sketch::Sketch) -> Mesh {
-    use solidcraft_geom::Vec2Geom;
     let points = sketch.polyline(0);
     if points.len() < 2 {
         return Mesh::default();
@@ -1106,11 +1066,11 @@ fn spline_display_mesh(sketch: &crate::sketch::Sketch) -> Mesh {
         let previous = points[index.saturating_sub(1)];
         let next = points[(index + 1).min(points.len() - 1)];
         let mut tangent = next - previous;
-        if tangent.len2() <= 1.0e-18 {
-            tangent = solidcore_record::Vec2::new(1.0, 0.0);
+        if tangent.length_sq() <= 1.0e-18 {
+            tangent = crate::sketch::Vec2::new(1.0, 0.0);
         }
         let normal =
-            solidcore_record::Vec2::new(-tangent.y, tangent.x) * (half_width / tangent.len());
+            crate::sketch::Vec2::new(-tangent.y, tangent.x) * (half_width / tangent.length());
         let left = *point + normal;
         let right = *point - normal;
         mesh.vertices.push([left.x as f32, left.y as f32, 0.0]);
@@ -1127,7 +1087,7 @@ fn spline_display_mesh(sketch: &crate::sketch::Sketch) -> Mesh {
 }
 
 fn spline_sketch_from_values(values: &serde_json::Value) -> Result<crate::sketch::Sketch, String> {
-    use crate::sketch::{CurveKind, MAX_SPLINE_POINTS, Sketch};
+    use crate::sketch::{CurveKind, MAX_BEZIER_DEGREE, MAX_SPLINE_POINTS, Sketch, Vec2};
     let items = values
         .get("points")
         .and_then(serde_json::Value::as_array)
@@ -1149,28 +1109,16 @@ fn spline_sketch_from_values(values: &serde_json::Value) -> Result<crate::sketch
         if !x.is_finite() || !y.is_finite() {
             return Err("Spline points need finite x and y values".into());
         }
-        let id = sketch
-            .add_point(solidcore_record::Vec2::new(x, y), None)
-            .map_err(|error| error.to_string())?;
+        let id = sketch.add_point(Vec2::new(x, y), None).map_err(|error| error.to_string())?;
         point_ids.push(id);
     }
     let control = contract_bool("spline", values, "control");
     let periodic = contract_bool("spline", values, "periodic");
     let degree = contract_number("spline", values, "degree")
         .round()
-        .clamp(1.0, solidcore_record::MAX_BEZIER_DEGREE as f64) as u8;
+        .clamp(1.0, MAX_BEZIER_DEGREE as f64) as u8;
     sketch
-        .add_curve(
-            CurveKind::Spline {
-                pts: point_ids,
-                control,
-                degree,
-                periodic,
-                nurbs: None,
-                handles: Vec::new(),
-            },
-            None,
-        )
+        .add_curve(CurveKind::Spline { pts: point_ids, control, degree, periodic }, None)
         .map_err(|error| error.to_string())?;
     Ok(sketch)
 }
@@ -1197,6 +1145,8 @@ struct BodyInstance {
     /// The colour is also written as a face attribute, the same place a Look node
     /// stores colour, so display and export read one value.
     color: Option<[f64; 3]>,
+    /// Optional per-body PBR material override (`[roughness, metallic]`).
+    material: Option<[f32; 2]>,
 }
 
 /// One placement operation. The engine has no second placement type: a body's
@@ -1249,8 +1199,10 @@ fn exact_part_from(part: &Part, source: u64) -> nodecraft_exact::ExactPart {
                 ),
                 brep: body.body.shared(),
                 placement: body.placement.clone(),
+                material: body.material,
             })
             .collect(),
+        datums: part.datums.clone(),
     }
 }
 
@@ -1269,11 +1221,12 @@ impl SketchInstance {
     }
 }
 
-/// Immutable graph value: placed solids plus placed sketch profiles/curves.
+/// Immutable graph value: placed solids, placed sketch profiles/curves, and construction datums.
 #[derive(Clone, Debug)]
 struct Part {
     bodies: Vec<BodyInstance>,
     sketches: Vec<SketchInstance>,
+    datums: Vec<nodecraft_exact::Datum>,
 }
 
 impl BodyInstance {
@@ -1303,8 +1256,10 @@ impl Part {
                 source_body: 0,
                 name: None,
                 color: None,
+                material: None,
             }],
             sketches: Vec::new(),
+            datums: Vec::new(),
         }
     }
 
@@ -1326,9 +1281,11 @@ impl Part {
                     source_body: index as u32,
                     name: None,
                     color: None,
+                    material: None,
                 })
                 .collect(),
             sketches: Vec::new(),
+            datums: Vec::new(),
         }
     }
 
@@ -1356,10 +1313,11 @@ impl Part {
                     source_body: index as u32,
                     name: Some(imported.name),
                     color: imported.color,
+                    material: None,
                 }
             })
             .collect();
-        (Part { bodies, sketches: Vec::new() }, warnings)
+        (Part { bodies, sketches: Vec::new(), datums: Vec::new() }, warnings)
     }
 
     fn from_sketch(output: Arc<SketchOutput>) -> Self {
@@ -1374,11 +1332,30 @@ impl Part {
                 ),
                 output,
             }],
+            datums: Vec::new(),
         }
     }
 
+    fn from_datum(datum: nodecraft_exact::Datum) -> Self {
+        Self { bodies: Vec::new(), sketches: Vec::new(), datums: vec![datum] }
+    }
+
+    fn datum_axis(&self) -> Option<nodecraft_exact::DatumAxis> {
+        self.datums.iter().find_map(|datum| match datum {
+            nodecraft_exact::Datum::Axis(axis) => Some(*axis),
+            nodecraft_exact::Datum::Plane(_) => None,
+        })
+    }
+
+    fn datum_plane(&self) -> Option<nodecraft_exact::DatumPlane> {
+        self.datums.iter().find_map(|datum| match datum {
+            nodecraft_exact::Datum::Plane(plane) => Some(*plane),
+            nodecraft_exact::Datum::Axis(_) => None,
+        })
+    }
+
     fn empty() -> Self {
-        Self { bodies: Vec::new(), sketches: Vec::new() }
+        Self { bodies: Vec::new(), sketches: Vec::new(), datums: Vec::new() }
     }
 
     /// Give untagged bodies this node's provenance. Bodies that already carry
@@ -1406,28 +1383,84 @@ impl Part {
         for sketch in &mut sketches {
             sketch.placement = sketch.placement.then(BodyTransform::Mirror { plane, offset });
         }
+        let mirror_matrix = nodecraft_exact::Placement::identity()
+            .then(BodyTransform::Mirror { plane, offset })
+            .matrix()
+            .clone();
+        let mirrored_datums: Vec<_> =
+            self.datums.iter().filter_map(|d| d.transformed(&mirror_matrix)).collect();
         if !mirror_combine(values) {
-            return Part { bodies: mirrored, sketches };
+            return Part { bodies: mirrored, sketches, datums: mirrored_datums };
         }
         let mut bodies = self.bodies.clone();
         bodies.extend(mirrored);
         let mut all_sketches = self.sketches.clone();
         all_sketches.extend(sketches);
-        Part { bodies, sketches: all_sketches }
+        let mut all_datums = self.datums.clone();
+        all_datums.extend(mirrored_datums);
+        Part { bodies, sketches: all_sketches, datums: all_datums }
     }
 
     /// Translate/rotate this Part without copying its bodies. The placement is
     /// recorded on each instance and baked only when geometry is realized.
     fn translated(&self, offset: [f64; 3], rotation: [f64; 3]) -> Part {
+        self.translated_around_pivot(offset, rotation, [0.0; 3])
+    }
+
+    /// Translate/rotate this Part around an explicit world-space `pivot` point:
+    /// shift by `-pivot`, apply Euler XYZ `rotation`, then shift by `pivot + offset`.
+    fn translated_around_pivot(
+        &self,
+        offset: [f64; 3],
+        rotation: [f64; 3],
+        pivot: [f64; 3],
+    ) -> Part {
+        let zero_pivot = pivot[0].abs() < 1e-12 && pivot[1].abs() < 1e-12 && pivot[2].abs() < 1e-12;
+        let zero_rot =
+            rotation[0].abs() < 1e-12 && rotation[1].abs() < 1e-12 && rotation[2].abs() < 1e-12;
         let mut bodies = self.bodies.clone();
-        for body in &mut bodies {
-            body.push_transform(BodyTransform::Place { offset, rotation });
-        }
         let mut sketches = self.sketches.clone();
-        for sketch in &mut sketches {
-            sketch.placement = sketch.placement.then(BodyTransform::Place { offset, rotation });
-        }
-        Part { bodies, sketches }
+        let place_matrix = if zero_pivot || zero_rot {
+            let t = BodyTransform::Place { offset, rotation };
+            for body in &mut bodies {
+                body.push_transform(t.clone());
+            }
+            for sketch in &mut sketches {
+                sketch.placement = sketch.placement.then(t.clone());
+            }
+            nodecraft_exact::Placement::identity().then(t).matrix().clone()
+        } else {
+            let to_origin = BodyTransform::Place {
+                offset: [-pivot[0], -pivot[1], -pivot[2]],
+                rotation: [0.0; 3],
+            };
+            let rotate = BodyTransform::Place { offset: [0.0; 3], rotation };
+            let back = BodyTransform::Place {
+                offset: [pivot[0] + offset[0], pivot[1] + offset[1], pivot[2] + offset[2]],
+                rotation: [0.0; 3],
+            };
+            for body in &mut bodies {
+                body.push_transform(to_origin.clone());
+                body.push_transform(rotate.clone());
+                body.push_transform(back.clone());
+            }
+            for sketch in &mut sketches {
+                sketch.placement = sketch
+                    .placement
+                    .then(to_origin.clone())
+                    .then(rotate.clone())
+                    .then(back.clone());
+            }
+            nodecraft_exact::Placement::identity()
+                .then(to_origin)
+                .then(rotate)
+                .then(back)
+                .matrix()
+                .clone()
+        };
+        let datums: Vec<_> =
+            self.datums.iter().filter_map(|d| d.transformed(&place_matrix)).collect();
+        Part { bodies, sketches, datums }
     }
 
     /// The Part's bodies with their placements baked in, made once per instance and shared by
@@ -1842,8 +1875,77 @@ fn prove_part_for_export(
     Ok(())
 }
 
+fn resolve_script_expressions(request: &mut Request) -> BTreeMap<String, String> {
+    let mut param_scope = BTreeMap::new();
+    let mut errors = BTreeMap::new();
+
+    for node in &request.nodes {
+        if node.suppressed || node.node_type != "script" {
+            continue;
+        }
+        let language = node
+            .values
+            .get("language")
+            .and_then(serde_json::Value::as_str)
+            .filter(|lang| !lang.is_empty())
+            .unwrap_or("rhai");
+        if language != "rhai" {
+            continue;
+        }
+        let Some(code) = node.values.get("code").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        match script_rhai::evaluate_script_params(code, &node.values) {
+            Ok(Some(params)) => {
+                for (key, value) in params {
+                    param_scope.insert(format!("{}_{}", node.id, key), value.clone());
+                    param_scope.insert(key, value);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                errors.insert(node.id.clone(), error);
+            }
+        }
+    }
+
+    for node in &mut request.nodes {
+        if node.expressions.is_empty() {
+            continue;
+        }
+        let mut values = match &node.values {
+            serde_json::Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let mut resolved_overlay = BTreeMap::new();
+        for (field, expr) in &node.expressions {
+            match script_rhai::eval_param_expression(expr, &param_scope) {
+                Ok(value) => {
+                    resolved_overlay.insert(field.clone(), value.clone());
+                    values.insert(field.clone(), value);
+                }
+                Err(error) => {
+                    errors
+                        .entry(node.id.clone())
+                        .or_insert_with(|| format!("expression for {field:?}: {error}"));
+                }
+            }
+        }
+        node.values = serde_json::Value::Object(values);
+        if !resolved_overlay.is_empty()
+            && let Some(cache) = node.cache.as_mut()
+            && let Some(key) = cache.key.as_mut()
+        {
+            let digest = serde_json::to_string(&resolved_overlay).unwrap_or_default();
+            *key = format!("{key}#expr:{:016x}", fnv_seed(&digest));
+        }
+    }
+
+    errors
+}
+
 fn evaluate_mode(
-    request: Request,
+    mut request: Request,
     cache: EngineCache,
     progress: Option<&mut dyn FnMut(ProgressEvent)>,
     exact_only: bool,
@@ -1861,10 +1963,14 @@ fn evaluate_mode(
     nodecraft_mesh::set_display_tolerance(request.mesh_tolerance);
     let (request_id, tab_id, graph_revision) =
         (request.request_id, request.tab_id.clone(), request.graph_revision.clone());
+    let expr_errors = resolve_script_expressions(&mut request);
     // Proofs are queued during this pass and start only when the guard drops at return, so
     // the critical path below never waits for one.
     let proof_guard = proof_queue::begin(&request);
     let mut eval = Eval::new(&request, progress);
+    for (node_id, error) in expr_errors {
+        eval.errors.entry(node_id).or_insert(error);
+    }
     eval.imports = imports;
     eval.cache = cache;
     eval.cache.ensure_part_capacity(request.nodes.len());
@@ -2265,6 +2371,7 @@ mod tests {
             id: "fixture".into(),
             node_type: "primitive".into(),
             values,
+            expressions: Default::default(),
             suppressed: false,
             cache: None,
         };
@@ -2300,6 +2407,7 @@ mod tests {
                 values: serde_json::json!({
                     "primitiveType": "box", "length": 10.0, "width": 10.0, "height": 10.0
                 }),
+                expressions: Default::default(),
                 suppressed: false,
                 cache: None,
             };
@@ -2520,12 +2628,12 @@ mod tests {
     /// user's sketch shape, including the arc edge a fillet can target.
     fn rounded_profile_sketch() -> crate::sketch::Sketch {
         let mut sketch = crate::sketch::Sketch::new();
-        let p1 = sketch.add_point(solidcore_record::Vec2::new(-20.0, -15.0), None).unwrap();
-        let p2 = sketch.add_point(solidcore_record::Vec2::new(20.0, -15.0), None).unwrap();
-        let p3 = sketch.add_point(solidcore_record::Vec2::new(20.0, 9.0), None).unwrap();
-        let p4 = sketch.add_point(solidcore_record::Vec2::new(14.0, 15.0), None).unwrap();
-        let p5 = sketch.add_point(solidcore_record::Vec2::new(-20.0, 15.0), None).unwrap();
-        let centre = sketch.add_point(solidcore_record::Vec2::new(14.0, 9.0), None).unwrap();
+        let p1 = sketch.add_point(crate::sketch::Vec2::new(-20.0, -15.0), None).unwrap();
+        let p2 = sketch.add_point(crate::sketch::Vec2::new(20.0, -15.0), None).unwrap();
+        let p3 = sketch.add_point(crate::sketch::Vec2::new(20.0, 9.0), None).unwrap();
+        let p4 = sketch.add_point(crate::sketch::Vec2::new(14.0, 15.0), None).unwrap();
+        let p5 = sketch.add_point(crate::sketch::Vec2::new(-20.0, 15.0), None).unwrap();
+        let centre = sketch.add_point(crate::sketch::Vec2::new(14.0, 9.0), None).unwrap();
         sketch.add_line_pts(p1, p2, None).unwrap();
         sketch.add_line_pts(p2, p3, None).unwrap();
         sketch.add_curve(crate::sketch::CurveKind::Arc { c: centre, a: p3, b: p4 }, None).unwrap();
@@ -2562,12 +2670,12 @@ mod tests {
     /// Four lines with the right side replaced by one spline segment.
     fn mixed_line_spline_sketch() -> crate::sketch::Sketch {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-20.0, -15.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(20.0, -15.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(20.0, 15.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-20.0, 15.0), None).unwrap();
-        let s1 = sketch.add_point(solidcore_record::Vec2::new(27.0, -7.0), None).unwrap();
-        let s2 = sketch.add_point(solidcore_record::Vec2::new(27.0, 7.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-20.0, -15.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(20.0, -15.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(20.0, 15.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-20.0, 15.0), None).unwrap();
+        let s1 = sketch.add_point(crate::sketch::Vec2::new(27.0, -7.0), None).unwrap();
+        let s2 = sketch.add_point(crate::sketch::Vec2::new(27.0, 7.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch
             .add_curve(
@@ -2576,8 +2684,6 @@ mod tests {
                     control: false,
                     degree: 3,
                     periodic: false,
-                    nurbs: None,
-                    handles: Vec::new(),
                 },
                 None,
             )
@@ -4103,6 +4209,7 @@ mod tests {
             id: "b".into(),
             node_type: "primitive".into(),
             values: serde_json::json!({"primitiveType": "box", "length": 40.0, "width": 40.0, "height": 40.0}),
+            expressions: Default::default(),
             suppressed: false,
             cache: None,
         }).expect("box");
@@ -4117,6 +4224,7 @@ mod tests {
                     id: "b".into(),
                     node_type: "primitive".into(),
                     values: serde_json::json!({"primitiveType": "box", "length": 40.0, "width": 40.0, "height": 40.0}),
+                    expressions: Default::default(),
                     suppressed: false,
                     cache: None,
                 }).expect("box"),
@@ -5501,10 +5609,10 @@ mod tests {
     #[test]
     fn part_sketch_target_uses_geometry_container() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -5983,10 +6091,10 @@ mod tests {
     #[test]
     fn loft_between_sketch_profiles_uses_solidcore() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -6054,10 +6162,10 @@ mod tests {
     #[ignore = "fails after scx port: scx loft rejects sections whose curve ends do not meet exactly ('does not end where the next one starts')"]
     fn surface_loft_has_no_end_caps() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -6112,7 +6220,7 @@ mod tests {
     fn surface_loft_accepts_open_spline_sections() {
         let mut sketch = crate::sketch::Sketch::new();
         for (x, y) in [(-10.0, 0.0), (-2.0, 6.0), (4.0, -3.0), (12.0, 2.0)] {
-            sketch.add_point(solidcore_record::Vec2::new(x, y), None).unwrap();
+            sketch.add_point(crate::sketch::Vec2::new(x, y), None).unwrap();
         }
         sketch
             .add_curve(
@@ -6121,8 +6229,6 @@ mod tests {
                     control: false,
                     degree: 3,
                     periodic: false,
-                    nurbs: None,
-                    handles: Vec::new(),
                 },
                 None,
             )
@@ -6155,10 +6261,10 @@ mod tests {
     #[test]
     fn sketch_output_carries_translate_rotation() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -6187,10 +6293,10 @@ mod tests {
     #[test]
     fn loft_after_translate_edit_keeps_typed_sketch_output() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -6227,7 +6333,7 @@ mod tests {
     fn zero_extrude_amount_is_rejected() {
         let mut sketch = crate::sketch::Sketch::new();
         sketch
-            .add_circle(solidcore_record::Vec2::new(-1.0, 0.0), 51.960239979110156, None, None)
+            .add_circle(crate::sketch::Vec2::new(-1.0, 0.0), 51.960239979110156, None, None)
             .unwrap();
         let error = sketch_extrude_brep(&SketchOutput::new(sketch), 0.0).expect_err("zero amount");
         assert!(error.contains("greater than zero"), "{error}");
@@ -6237,7 +6343,7 @@ mod tests {
     fn extrude_consumes_a_circle_sketch_profile() {
         let mut sketch = crate::sketch::Sketch::new();
         sketch
-            .add_circle(solidcore_record::Vec2::new(1.0, 1.0), 33.18108250839226, None, None)
+            .add_circle(crate::sketch::Vec2::new(1.0, 1.0), 33.18108250839226, None, None)
             .unwrap();
         let brep =
             sketch_extrude_brep(&SketchOutput::new(sketch), 20.0).expect("circle extrude brep");
@@ -6248,7 +6354,7 @@ mod tests {
     fn circle_extrude_geometry_is_a_cylinder() {
         let mut sketch = crate::sketch::Sketch::new();
         sketch
-            .add_circle(solidcore_record::Vec2::new(-1.0, 0.0), 51.960239979110156, None, None)
+            .add_circle(crate::sketch::Vec2::new(-1.0, 0.0), 51.960239979110156, None, None)
             .unwrap();
         let request: Request = serde_json::from_value(serde_json::json!({
             "requestId": 1,
@@ -6285,10 +6391,10 @@ mod tests {
     #[test]
     fn extrude_consumes_a_closed_sketch_profile() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -6567,7 +6673,7 @@ mod tests {
             .segs
             .iter()
             .find_map(|segment| match *segment {
-                solidcore_record::Seg2::Arc { radius, .. } => Some(radius),
+                scx_profile::Seg2::Arc { radius, .. } => Some(radius),
                 _ => None,
             })
             .expect("plain exact arc");
@@ -6578,7 +6684,7 @@ mod tests {
             .segs
             .iter()
             .filter_map(|segment| match *segment {
-                solidcore_record::Seg2::Arc { radius, .. } => Some(radius),
+                scx_profile::Seg2::Arc { radius, .. } => Some(radius),
                 _ => None,
             })
             .collect();
@@ -6591,7 +6697,7 @@ mod tests {
     fn rotated_holed_sketch_extrude_keeps_the_hole_exact() {
         let mut sketch = rounded_profile_sketch();
         sketch
-            .add_circle(solidcore_record::Vec2::new(0.0, 0.0), 5.0, None, None)
+            .add_circle(crate::sketch::Vec2::new(0.0, 0.0), 5.0, None, None)
             .expect("hole circle");
         let plain = evaluate_exact(extrude_request(&sketch, None), EngineCache::new(), None);
         assert!(plain.response.node_errors.is_empty(), "{:?}", plain.response.node_errors);
@@ -7090,10 +7196,10 @@ mod tests {
     #[test]
     fn sketch_target_does_not_emit_a_3d_display_mesh() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -7118,10 +7224,10 @@ mod tests {
     #[test]
     fn sketch_output_is_typed_cached_and_transformed() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -7149,7 +7255,7 @@ mod tests {
     #[test]
     fn loft_profile_sampling_keeps_arc_curvature() {
         let mut sketch = crate::sketch::Sketch::new();
-        sketch.add_circle(solidcore_record::Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
+        sketch.add_circle(crate::sketch::Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
         let points = sketch_profile_points(&SketchOutput::new(sketch)).expect("profile");
         assert!(points.len() > 64);
         for (x, y, _) in points {
@@ -7161,10 +7267,10 @@ mod tests {
     #[test]
     fn exports_boolean_of_sketch_loft_exact() {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).unwrap();
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).unwrap();
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).unwrap();
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).unwrap();
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).unwrap();
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).unwrap();
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).unwrap();
         sketch.add_line_pts(a, b, None).unwrap();
         sketch.add_line_pts(b, c, None).unwrap();
         sketch.add_line_pts(c, d, None).unwrap();
@@ -7338,8 +7444,10 @@ mod tests {
             source_body: 3,
             name: None,
             color: None,
+            material: None,
         };
-        let part = Part { bodies: vec![body.clone(), body], sketches: Vec::new() };
+        let part =
+            Part { bodies: vec![body.clone(), body], sketches: Vec::new(), datums: Vec::new() };
         let exact = exact_part_from(&part, 999);
         assert_eq!(exact.bodies[0].key, exact.bodies[1].key);
         assert_eq!(exact.bodies[0].key, nodecraft_exact::BodyKey::new(41, 3));
@@ -7694,6 +7802,68 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn script_param_map_drives_solid_cylinder_via_expressions() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["params", "cyl"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "params",
+                    "type": "script",
+                    "values": {
+                        "code": "#{ radius: 15.0, height: 40.0 }"
+                    }
+                },
+                {
+                    "id": "cyl",
+                    "type": "solid",
+                    "values": {
+                        "primitiveType": "cylinder",
+                        "radius": 5.0,
+                        "height": 5.0
+                    },
+                    "expressions": {
+                        "radius": "radius",
+                        "height": "height * 0.5"
+                    }
+                }
+            ],
+            "connections": []
+        }))
+        .expect("script-driven cylinder request");
+
+        let output = evaluate_exact(request, EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+
+        let params_part = output.exact_parts.get("params").expect("params script part");
+        assert!(params_part.bodies.is_empty(), "pure parameter script should produce empty Part");
+
+        let cyl_part = output.exact_parts.get("cyl").expect("cylinder part");
+        assert_eq!(cyl_part.bodies.len(), 1);
+        let record =
+            nodecraft_step::record_of_brep(cyl_part.bodies[0].brep.as_ref()).expect("brep record");
+        let (min, max) = nodecraft_step::record_bounds(&record).expect("cylinder bounds");
+        let expected_min = [-15.0, -15.0, -10.0];
+        let expected_max = [15.0, 15.0, 10.0];
+        for axis in 0..3 {
+            assert!(
+                (min[axis] - expected_min[axis]).abs() <= 1.0e-3,
+                "min[{axis}]: got {}, expected {}",
+                min[axis],
+                expected_min[axis]
+            );
+            assert!(
+                (max[axis] - expected_max[axis]).abs() <= 1.0e-3,
+                "max[{axis}]: got {}, expected {}",
+                max[axis],
+                expected_max[axis]
+            );
         }
     }
 }

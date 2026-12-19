@@ -313,6 +313,7 @@ mod tests {
                 "width": 10,
                 "height": 10
             }),
+            expressions: Default::default(),
             suppressed: false,
             cache: None,
         };

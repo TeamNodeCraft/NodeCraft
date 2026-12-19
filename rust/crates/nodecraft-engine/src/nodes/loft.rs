@@ -92,10 +92,10 @@ mod tests {
 
     fn square_sketch() -> crate::sketch::Sketch {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).expect("a");
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).expect("b");
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).expect("c");
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).expect("d");
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).expect("a");
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).expect("b");
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).expect("c");
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).expect("d");
         sketch.add_line_pts(a, b, None).expect("ab");
         sketch.add_line_pts(b, c, None).expect("bc");
         sketch.add_line_pts(c, d, None).expect("cd");

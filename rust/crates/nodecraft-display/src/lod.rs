@@ -150,17 +150,34 @@ pub struct LodParams {
 }
 
 impl LodParams {
-    pub const DEFAULT_ERROR_PX: f64 = 0.75;
+    /// Default logical-pixel chord-error budget.
+    ///
+    /// At 0.75 logical px (1.5 physical px on 2× displays) an 86 mm hub at
+    /// normal fit distance selected the 0.1–0.2 mm rungs, leaving a Ø2.6 mm
+    /// counterbore (R = 1.3 mm) with only 6–8 flat segments. 0.20 logical px
+    /// keeps those small bores at >= 16 segments (~0.025 mm or finer) at fit
+    /// distance while remaining sub-pixel on 2× displays and still coarsening
+    /// when zoomed far out.
+    pub const DEFAULT_ERROR_PX: f64 = 0.20;
+
+    /// Ratio of the hysteresis refine edge to `error_px` (matches the original
+    /// `1.0 / 0.75` band).
+    const REFINE_ERROR_RATIO: f64 = 4.0 / 3.0;
+    /// Ratio of the hysteresis coarsen edge to `error_px` (matches the original
+    /// `0.35 / 0.75` band; `REFINE_ERROR_RATIO / COARSEN_ERROR_RATIO ≈ 2.86`,
+    /// wider than one power-of-two ladder step so hysteresis never oscillates).
+    const COARSEN_ERROR_RATIO: f64 = 0.35 / 0.75;
 
     #[must_use]
     pub fn new(error_px: f64) -> Self {
+        let effective = sanitize_tolerance(error_px, Self::DEFAULT_ERROR_PX);
         Self {
             error_px,
             min_tolerance: LOD_LADDER[0],
             max_tolerance: LOD_LADDER[LOD_LADDER.len() - 1],
             tiny_body_px: 4.0,
-            refine_error_px: 1.0,
-            coarsen_error_px: 0.35,
+            refine_error_px: effective * Self::REFINE_ERROR_RATIO,
+            coarsen_error_px: effective * Self::COARSEN_ERROR_RATIO,
             current_tolerance: None,
         }
     }
@@ -390,10 +407,16 @@ pub fn quality_for(
     // The one conversion from logical to physical pixels. Every threshold
     // below, including the tiny-body test and both hysteresis edges, uses the
     // converted value.
-    let error_px =
-        sanitize_tolerance(params.error_px, LodParams::DEFAULT_ERROR_PX) * pixels_per_point;
-    let refine_px = sanitize_tolerance(params.refine_error_px, 1.0) * pixels_per_point;
-    let coarsen_px = sanitize_tolerance(params.coarsen_error_px, 0.35) * pixels_per_point;
+    let effective_error_px = sanitize_tolerance(params.error_px, LodParams::DEFAULT_ERROR_PX);
+    let error_px = effective_error_px * pixels_per_point;
+    let refine_px = sanitize_tolerance(
+        params.refine_error_px,
+        effective_error_px * LodParams::REFINE_ERROR_RATIO,
+    ) * pixels_per_point;
+    let coarsen_px = sanitize_tolerance(
+        params.coarsen_error_px,
+        effective_error_px * LodParams::COARSEN_ERROR_RATIO,
+    ) * pixels_per_point;
     if tiny_px < tiny_limit * pixels_per_point {
         return DisplayQuality::Full(LOD_LADDER[allowed.1]);
     }
@@ -433,7 +456,7 @@ mod tests {
     }
 
     /// Pick a camera distance whose ideal tolerance is `ideal` for a 90° fov,
-    /// a 1000-point viewport at 1 px/point and the default 0.75 px error.
+    /// a 1000-point viewport at 1 px/point and the default error budget.
     /// The tiny factor keeps the floating-point result just above the rung.
     fn distance_for_ideal(ideal: f64, radius: f64) -> f64 {
         ideal * 1000.0 / (2.0 * LodParams::DEFAULT_ERROR_PX) * (1.0 + 1.0e-12) + radius
@@ -539,7 +562,8 @@ mod tests {
         ));
         assert_eq!(fast, slow, "one fast zoom-out must match the slow sequence");
         // The fixed point is the hysteresis band's choice, not first_choice:
-        // 0.05 projects to 0.375 px here, still above the 0.35 coarsen edge.
+        // 0.05 projects to `0.5 * DEFAULT_ERROR_PX`, still above the coarsen
+        // edge (`DEFAULT_ERROR_PX * COARSEN_ERROR_RATIO`).
         assert_eq!(fast, LOD_LADDER[3]);
     }
 
@@ -554,10 +578,15 @@ mod tests {
             ortho_height: pixel * 1000.0,
         };
 
-        // 0.05 stays inside its deadband from the refine edge (pixel 0.05)
-        // through the coarsen edge (pixel 0.05 / 0.35).
+        // 0.05 stays inside its deadband from just above the refine edge
+        // (`0.05 / refine_error_px`) through just below the coarsen edge
+        // (`0.05 / coarsen_error_px`).
         let mut current = LOD_LADDER[3];
-        for pixel in [0.050001, 0.0500005, 0.06, 0.1, 0.14] {
+        let refine_edge_px = current / params.refine_error_px;
+        let coarsen_edge_px = current / params.coarsen_error_px;
+        for fraction in [1.0001, 1.00001, 1.2, 2.0, 2.8] {
+            let pixel = refine_edge_px * fraction;
+            assert!(pixel < coarsen_edge_px, "test sample {pixel} must sit inside the deadband");
             let quality = quality_for(
                 body,
                 camera_at_pixel(pixel),
@@ -577,13 +606,18 @@ mod tests {
         // oscillation back across the edge must not flip it again.
         let refined = tolerance(quality_for(
             body,
-            camera_at_pixel(0.049),
+            camera_at_pixel(refine_edge_px * 0.98),
             view,
             1.0,
             LodParams { current_tolerance: Some(LOD_LADDER[3]), ..params },
         ));
         assert_eq!(refined, LOD_LADDER[2]);
-        for pixel in [0.049, 0.051, 0.049, 0.051] {
+        for pixel in [
+            refine_edge_px * 0.98,
+            refine_edge_px * 1.02,
+            refine_edge_px * 0.98,
+            refine_edge_px * 1.02,
+        ] {
             let quality = quality_for(
                 body,
                 camera_at_pixel(pixel),
@@ -612,17 +646,18 @@ mod tests {
     }
 
     #[test]
-    fn recorded_mid_zoom_sphere_picks_the_005_rung() {
+    fn recorded_mid_zoom_sphere_picks_the_00125_rung() {
         // The report's mid-zoom frame: a radius-20 sphere across 440 logical
-        // px in a 1100x559 logical viewport at ppp 2, ortho height 50.82. The
-        // 0.75-logical-pixel budget is 1.5 physical px, so the ideal world
-        // tolerance is 0.0682 and the largest rung inside it is 0.05 (3,968
-        // triangles in the report), not 0.025 (10,784).
+        // px in a 1100x559 logical viewport at ppp 2, ortho height 50.82
+        // (0.0909 mm/logical px). Previously at 0.75 logical px this chose the
+        // 0.05 rung (ideal 0.0682); with the tightened 0.20-logical-px budget
+        // (0.4 physical px at ppp 2) the ideal tolerance is 0.0182, so the
+        // largest rung inside it is 0.0125.
         let body = BodyBounds { center: [0.0; 3], radius: 20.0 };
         let camera = LodCamera { eye: [0.0, 0.0, 100.0], fov_y: 0.0, ortho_height: 50.82 };
         let view = ViewportSize { width: 1100.0, height: 559.0 };
         let chosen = tolerance(quality_for(body, camera, view, 2.0, LodParams::default()));
-        assert_eq!(chosen, 0.05, "0.75 logical px at ppp 2 must choose the 0.05 rung");
+        assert_eq!(chosen, 0.0125, "0.20 logical px at ppp 2 must choose the 0.0125 rung");
     }
 
     #[test]
@@ -635,13 +670,14 @@ mod tests {
             tolerance(quality_for(body, camera, view, 1.0, params))
         };
 
-        assert_eq!(at(100.0, 1000.0), LOD_LADDER[3]);
+        // At 0.1 mm/px and 0.20 logical px budget, ideal is 0.020 -> 0.0125.
+        assert_eq!(at(100.0, 1000.0), LOD_LADDER[1]);
         // Doubling the visible world height doubles the pixel size, so the
         // tolerance moves exactly one rung coarser.
-        assert_eq!(at(200.0, 1000.0), LOD_LADDER[4]);
+        assert_eq!(at(200.0, 1000.0), LOD_LADDER[2]);
         assert_eq!(at(200.0, 1000.0), at(100.0, 1000.0) * 2.0);
         // Doubling the physical viewport height halves the pixel size.
-        assert_eq!(at(100.0, 2000.0), LOD_LADDER[2]);
+        assert_eq!(at(100.0, 2000.0), LOD_LADDER[0]);
         assert_eq!(at(100.0, 2000.0), at(100.0, 1000.0) / 2.0);
 
         let pixel = world_per_pixel(
@@ -680,7 +716,9 @@ mod tests {
             assert!((pair[1] / pair[0] - 2.0).abs() < 1.0e-12, "{pair:?} is not a doubling");
         }
 
-        let radius = 10.0;
+        // Use a larger body so the coarsest rungs stay above `tiny_body_px`
+        // under the tighter 0.20 logical-px budget.
+        let radius = 100.0;
         let body = bounds(radius);
         let view = viewport_height(1000.0);
         let params = LodParams::default();
@@ -713,7 +751,9 @@ mod tests {
 
     #[test]
     fn first_choice_projected_error_is_within_budget() {
-        let radius = 10.0;
+        // Use a larger body so the coarsest ideals stay above `tiny_body_px`
+        // under the tighter 0.20 logical-px budget.
+        let radius = 100.0;
         let body = bounds(radius);
         let view = viewport_height(1000.0);
         let params = LodParams::default();
@@ -852,6 +892,78 @@ mod tests {
                 bounds.radius
             );
         }
+    }
+
+    #[test]
+    fn hub_fit_view_keeps_small_counterbore_smooth() {
+        // An Ø86 mm hub (bounding sphere radius 43–55 mm depending on height
+        // and flanges) framed with viewport.rs's fit geometry: distance = 3*R,
+        // perspective FOV 32°, ortho height = 2.4*R. A Ø2.6 mm counterbore has
+        // radius 1.3 mm:
+        //   - 6 segments (hexagon): chord error 1.3 * (1 - cos(pi/6)) = 0.174 mm
+        //   - 16 segments:          chord error 1.3 * (1 - cos(pi/16)) = 0.02498 mm
+        let bore_radius: f64 = 1.3;
+        let fov_32 = std::f64::consts::PI * 32.0 / 180.0;
+        let params = LodParams::default();
+
+        for radius in [43.0_f64, 47.4, 55.0] {
+            let body = bounds(radius);
+            let cameras = [
+                (
+                    "persp_32",
+                    LodCamera { eye: [0.0, 0.0, radius * 3.0], fov_y: fov_32, ortho_height: 0.0 },
+                ),
+                (
+                    "ortho_fit",
+                    LodCamera {
+                        eye: [0.0, 0.0, radius * 3.0],
+                        fov_y: 0.0,
+                        ortho_height: radius * 2.4,
+                    },
+                ),
+            ];
+            for (kind, camera) in cameras {
+                for view in [
+                    ViewportSize { width: 1100.0, height: 559.0 },
+                    ViewportSize { width: 1280.0, height: 800.0 },
+                ] {
+                    for ppp in [1.0, 2.0] {
+                        let tol = tolerance(quality_for(body, camera, view, ppp, params));
+                        let segments =
+                            (std::f64::consts::PI / (1.0 - tol / bore_radius).acos()).ceil();
+                        assert!(
+                            segments >= 16.0,
+                            "Ø86 hub (r={radius}, {kind}, {}x{}, ppp={ppp}) picked tol={tol} ({segments} segs on Ø2.6)",
+                            view.width,
+                            view.height
+                        );
+                    }
+                }
+            }
+        }
+
+        // Zooming far out still coarsens to keep distant bodies cheap.
+        let hub = bounds(47.4);
+        let view = ViewportSize { width: 1100.0, height: 559.0 };
+        let far = LodCamera { eye: [0.0, 0.0, 500.0], fov_y: 0.0, ortho_height: 474.0 };
+        assert!(tolerance(quality_for(hub, far, view, 1.0, params)) > 0.05);
+    }
+
+    #[test]
+    fn lod_params_new_scales_hysteresis_band_with_error_px() {
+        for err in [0.15, 0.20, 0.75, 1.5] {
+            let p = LodParams::new(err);
+            assert!(p.coarsen_error_px < p.error_px);
+            assert!(p.error_px < p.refine_error_px);
+            assert!(
+                p.refine_error_px / p.coarsen_error_px > 2.0,
+                "error_px={err}: band must be wider than one ladder doubling"
+            );
+        }
+        // Check legacy 0.75 preserves the exact original 0.35..=1.0 band.
+        let legacy = LodParams::new(0.75);
+        assert!((legacy.refine_error_px - 1.0).abs() < 1.0e-12);
+        assert!((legacy.coarsen_error_px - 0.35).abs() < 1.0e-12);
     }
 
     #[test]

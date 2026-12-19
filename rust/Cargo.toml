@@ -18,6 +18,7 @@ members = [
   "crates/nodecraft-color-picker",
   "crates/nodecraft-script-editor",
   "crates/nodecraft-session",
+  "crates/nodecraft-sketch",
   "crates/nodecraft-solidcore",
   "crates/nodecraft-kernel-profile",
   "crates/nodecraft-wedge",
@@ -50,7 +51,6 @@ rayon = "1"
 serde_json = "1"
 rhai = { version = "1", features = ["sync", "serde"] }
 solidcore-record = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
-solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 
 # scx kernel (layered refactor of solidcore)
 scx-num = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
@@ -60,6 +60,8 @@ scx-nurbs-surface = { git = "https://github.com/tangency-labs/scx", rev = "06922
 scx-curve = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
 scx-surface = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
 scx-planar = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-profile = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
+scx-sketch = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
 scx-brep = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
 scx-record = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }
 scx-make = { git = "https://github.com/tangency-labs/scx", rev = "06922db76216371b0529b7de4c3219adffb5e6c6" }

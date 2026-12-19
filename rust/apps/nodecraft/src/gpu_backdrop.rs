@@ -1,8 +1,15 @@
-//! GPU-rendered frosted backdrop for the node-panel glass.
+//! GPU-rendered linear-light frosted backdrop blur (lifted from VOS's `ui-kit`
+//! `vos-render/src/blur.rs` + `shaders.rs`).
 //!
-//! Large radii use the standard dual-Kawase down/up pyramid: a 4-sample
-//! downsample chain followed by an 8-sample upsample chain. This is the
-//! production-compositor approach used by browser/macOS-style blur.
+//! Single unified blur used across all panel/backdrop blur use cases:
+//! 1. **13-tap Jimenez anti-aliased downsample** (`fs_downsample_srgb` on the
+//!    first halving from the sRGB scene into `Rgba16Float` linear light, decoding
+//!    sRGB per tap before weighting, then `fs_downsample` in linear light).
+//! 2. **Hardware-bilinear separable Gaussian** (`fs_gauss`) at the smallest
+//!    pyramid level, pairing adjacent taps so any radius is smooth and exact.
+//! 3. **3×3 tent upsample** (`fs_upsample`) back up to level 1 in linear light,
+//!    followed by a single linear-light saturation + theme glass tint + sRGB
+//!    encode pass (`fs_composite`, or `fs_sharp` when radius == 0).
 
 use std::sync::{Arc, Mutex};
 
@@ -11,44 +18,62 @@ use solidcraft_viewport_gpu::view::{
     Frame, GpuScene, GpuTarget, Renderer, SceneSlot, clip_hatches, clip_planes,
 };
 
-// The framebuffer is rendered wider/taller than the displayed panel so the
-// blur can sample content just outside the crop instead of clamping at its edge.
+// Default fallback scene dimensions (used only when external_source is None).
 const WIDTH: u32 = 2048;
-const HEIGHT: u32 = 4096;
-pub const BLUR_WIDTH: u32 = WIDTH / 4;
-pub const BLUR_HEIGHT: u32 = HEIGHT / 4;
+const HEIGHT: u32 = 2048;
+/// Maximum pyramid dimension along either axis to bound VRAM on ultra-wide displays.
+const MAX_PYRAMID_DIM: u32 = 4096;
 pub const INNER_UV_MIN: [f32; 2] = [0.0, 0.0];
 pub const INNER_UV_MAX: [f32; 2] = [1.0, 1.0];
 
+/// Maximum number of pyramid halvings (1/32 of the working backdrop size).
+pub const BLUR_MAX_LEVELS: usize = 5;
+/// Dynamic-offset stride per blur pass (meets wgpu's 256-byte uniform alignment).
+const BLUR_SLOT: usize = 256;
+/// Maximum passes in one blur chain: 5 downs + 2 gauss + 4 ups + 1 composite = 12 <= 16.
+const BLUR_MAX_STEPS: usize = 16;
+
+/// Subtle linear-light saturation boost for frosted glass, matching VOS / macOS.
+const GLASS_SATURATION: f32 = 1.10;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BlurUniform {
+    /// `[crop_x, crop_y, crop_w, crop_h]` in source UV space.
+    crop: [f32; 4],
+    /// `[dir_x, dir_y, sigma_texels, saturation]` for Gaussian / composite passes.
+    gauss: [f32; 4],
+    /// `[linear_r, linear_g, linear_b, alpha]` theme glass tint in linear light.
+    tint: [f32; 4],
+}
+
 const SHADER: &str = r#"
-struct O {
+struct BlurUniform {
+  // (crop_x, crop_y, crop_w, crop_h) in source UV space
+  crop: vec4<f32>,
+  // (dir_x, dir_y, sigma_texels, saturation)
+  gauss: vec4<f32>,
+  // (linear_r, linear_g, linear_b, alpha)
+  tint: vec4<f32>,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_sampler: sampler;
+@group(0) @binding(2) var<uniform> u: BlurUniform;
+
+struct VsOut {
   @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
 };
-@group(0) @binding(0) var src: texture_2d<f32>;
-@group(0) @binding(1) var smp: sampler;
-struct Params {
-  scale: vec4<f32>,
-  tint: vec4<f32>,
-  crop: vec4<f32>,
-};
-@group(0) @binding(2) var<uniform> params: Params;
 
 @vertex
-fn vs(@builtin(vertex_index) i: u32) -> O {
-  var p = array<vec2<f32>, 3>(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
-  var out: O;
-  out.pos = vec4(p[i], 0., 1.);
-  out.uv = vec2((p[i].x + 1.) * 0.5, 1. - (p[i].y + 1.) * 0.5);
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+  let x = f32((vid & 1u) << 2u) - 1.0;
+  let y = f32((vid & 2u) << 1u) - 1.0;
+  var out: VsOut;
+  out.pos = vec4<f32>(x, y, 0.0, 1.0);
+  out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
   return out;
-}
-
-fn fetch(uv: vec2<f32>) -> vec3<f32> {
-  return textureSampleLevel(src, smp, uv, 0.0).rgb;
-}
-
-fn fetch_source(uv: vec2<f32>) -> vec3<f32> {
-  return textureSampleLevel(src, smp, params.crop.xy + uv * params.crop.zw, 0.0).rgb;
 }
 
 fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -56,174 +81,156 @@ fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
-  return select(c * 12.92, 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c > vec3<f32>(0.0031308));
+  let clamped = max(c, vec3<f32>(0.0));
+  return select(clamped * 12.92, 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - 0.055, clamped > vec3<f32>(0.0031308));
 }
 
-fn downsample(uv: vec2<f32>) -> vec3<f32> {
-  let h = 0.5 / vec2<f32>(textureDimensions(src)) * params.scale.xy;
-  return 0.25 * (
-    fetch(uv + vec2(-h.x, -h.y)) +
-    fetch(uv + vec2( h.x, -h.y)) +
-    fetch(uv + vec2(-h.x,  h.y)) +
-    fetch(uv + vec2( h.x,  h.y))
-  );
+// Sample `o` input texels from `c`, strictly clamped inside the valid crop rect.
+fn tap(c: vec2<f32>, o: vec2<f32>) -> vec4<f32> {
+  let texel = 1.0 / vec2<f32>(textureDimensions(src_tex));
+  let half_t = texel * 0.5;
+  let lo = u.crop.xy + half_t;
+  let hi = u.crop.xy + u.crop.zw - half_t;
+  let p = clamp(c + o * texel, lo, hi);
+  return textureSampleLevel(src_tex, src_sampler, p, 0.0);
 }
 
-fn upsample(uv: vec2<f32>) -> vec3<f32> {
-  let h = 1.0 / vec2<f32>(textureDimensions(src)) * params.scale.xy;
-  return (
-    fetch(uv + vec2(-2.0 * h.x, 0.0)) * 2.0 +
-    fetch(uv + vec2( 2.0 * h.x, 0.0)) * 2.0 +
-    fetch(uv + vec2(0.0, -2.0 * h.y)) * 2.0 +
-    fetch(uv + vec2(0.0,  2.0 * h.y)) * 2.0 +
-    fetch(uv + vec2(-h.x, -h.y)) +
-    fetch(uv + vec2( h.x, -h.y)) +
-    fetch(uv + vec2(-h.x,  h.y)) +
-    fetch(uv + vec2( h.x,  h.y))
-  ) / 12.0;
+fn tap_srgb_linear(c: vec2<f32>, o: vec2<f32>) -> vec3<f32> {
+  return decode_srgb(tap(c, o).rgb);
 }
 
-fn fetch_box(uv: vec2<f32>, span: f32) -> vec3<f32> {
-  // Average eight source positions across one quarter-resolution texel.
-  var sum = vec3<f32>(0.0);
-  for (var i = 0; i < 8; i++) {
-    let x = (f32(i) + 0.5) / 8.0 - 0.5;
-    sum += fetch(uv + vec2(span * x, 0.0));
+// First halving from the sRGB-encoded scene into linear light: 13-tap Jimenez
+// anti-aliased downsample (five overlapping 4x4 boxes), decoding sRGB per tap
+// before weighting so highlights preserve linear-light energy and 1 px edges do
+// not shimmer.
+@fragment
+fn fs_downsample_srgb(in: VsOut) -> @location(0) vec4<f32> {
+  let c = u.crop.xy + in.uv * u.crop.zw;
+  let inner = tap_srgb_linear(c, vec2<f32>(-1.0, -1.0)) + tap_srgb_linear(c, vec2<f32>(1.0, -1.0))
+            + tap_srgb_linear(c, vec2<f32>(-1.0,  1.0)) + tap_srgb_linear(c, vec2<f32>(1.0,  1.0));
+  let corners = tap_srgb_linear(c, vec2<f32>(-2.0, -2.0)) + tap_srgb_linear(c, vec2<f32>(2.0, -2.0))
+              + tap_srgb_linear(c, vec2<f32>(-2.0,  2.0)) + tap_srgb_linear(c, vec2<f32>(2.0,  2.0));
+  let edges = tap_srgb_linear(c, vec2<f32>(0.0, -2.0)) + tap_srgb_linear(c, vec2<f32>(-2.0, 0.0))
+            + tap_srgb_linear(c, vec2<f32>(2.0,  0.0)) + tap_srgb_linear(c, vec2<f32>( 0.0, 2.0));
+  let rgb = inner * 0.125 + corners * 0.03125 + edges * 0.0625 + tap_srgb_linear(c, vec2<f32>(0.0)) * 0.125;
+  return vec4<f32>(rgb, 1.0);
+}
+
+// Subsequent halvings in linear Rgba16Float: exact 13-tap Jimenez downsample.
+@fragment
+fn fs_downsample(in: VsOut) -> @location(0) vec4<f32> {
+  let c = u.crop.xy + in.uv * u.crop.zw;
+  let inner = tap(c, vec2<f32>(-1.0, -1.0)) + tap(c, vec2<f32>(1.0, -1.0))
+            + tap(c, vec2<f32>(-1.0,  1.0)) + tap(c, vec2<f32>(1.0,  1.0));
+  let corners = tap(c, vec2<f32>(-2.0, -2.0)) + tap(c, vec2<f32>(2.0, -2.0))
+              + tap(c, vec2<f32>(-2.0,  2.0)) + tap(c, vec2<f32>(2.0,  2.0));
+  let edges = tap(c, vec2<f32>(0.0, -2.0)) + tap(c, vec2<f32>(-2.0, 0.0))
+            + tap(c, vec2<f32>(2.0,  0.0)) + tap(c, vec2<f32>( 0.0, 2.0));
+  return inner * 0.125 + corners * 0.03125 + edges * 0.0625 + tap(c, vec2<f32>(0.0)) * 0.125;
+}
+
+// Separable Gaussian in linear light, pairing two texels per hardware bilinear tap.
+@fragment
+fn fs_gauss(in: VsOut) -> @location(0) vec4<f32> {
+  let c = u.crop.xy + in.uv * u.crop.zw;
+  let sigma = u.gauss.z;
+  if (sigma < 0.05) {
+    return tap(c, vec2<f32>(0.0));
   }
-  return sum / 8.0;
-}
-
-fn gaussian_h(in: O) -> vec3<f32> {
-  let uv = params.crop.xy + in.uv * params.crop.zw;
-  // One quarter-resolution texel is the minimum horizontal kernel: below
-  // that the pass point-samples the full-res scene and aliases into stripes.
-  let radius = max(params.scale.x, 1.0);
-  let sigma = max(radius * 0.5, 0.001);
-  let step = params.crop.z / params.scale.z;
-  let quarter = step;
-  let limit = min(ceil(radius * 3.0), 64.0);
-  var sum = vec3<f32>(0.0);
-  var weight = 0.0;
-  for (var i = 0; i <= 64; i++) {
-    if f32(i) > limit { break; }
-    let x = f32(i);
-    let w = exp(-0.5 * (x / sigma) * (x / sigma));
-    let o = vec2<f32>(step * x, 0.0);
-    var pair = fetch(uv + o) + fetch(uv - o);
-    if (radius < 4.0) {
-      pair = fetch_box(uv + o, quarter) + fetch_box(uv - o, quarter);
-    }
-    sum += pair * w;
-    weight += 2.0 * w;
+  let dir = u.gauss.xy;
+  let reach = i32(ceil(sigma * 3.0));
+  let k = -0.5 / (sigma * sigma);
+  var sum = tap(c, vec2<f32>(0.0));
+  var total = 1.0;
+  for (var i = 1; i <= reach; i += 2) {
+    let w1 = exp(f32(i * i) * k);
+    let w2 = exp(f32((i + 1) * (i + 1)) * k);
+    let w = w1 + w2;
+    let off = (f32(i) * w1 + f32(i + 1) * w2) / w;
+    sum += (tap(c, dir * off) + tap(c, -dir * off)) * w;
+    total += 2.0 * w;
   }
-  return sum / max(weight, 0.0001);
+  return sum / total;
 }
 
+// Doubling in linear light: smooth 3x3 tent filter (no blocks, no diamond pattern).
 @fragment
-fn gaussian_h_frag(in: O) -> @location(0) vec4<f32> {
-  let c = gaussian_h(in);
-  return vec4<f32>(decode_srgb(c), 1.0);
+fn fs_upsample(in: VsOut) -> @location(0) vec4<f32> {
+  let c = u.crop.xy + in.uv * u.crop.zw;
+  var sum = tap(c, vec2<f32>(0.0)) * 4.0;
+  sum += (tap(c, vec2<f32>(-1.0, 0.0)) + tap(c, vec2<f32>(1.0, 0.0))
+        + tap(c, vec2<f32>(0.0, -1.0)) + tap(c, vec2<f32>(0.0, 1.0))) * 2.0;
+  sum += tap(c, vec2<f32>(-1.0, -1.0)) + tap(c, vec2<f32>(1.0, -1.0))
+       + tap(c, vec2<f32>(-1.0,  1.0)) + tap(c, vec2<f32>(1.0,  1.0));
+  return sum * (1.0 / 16.0);
 }
 
+fn finish_glass(linear_rgb: vec3<f32>) -> vec4<f32> {
+  // Subtle linear-light saturation preservation (BT.709 linear luma weights).
+  let luma = dot(linear_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let sat = max(u.gauss.w, 0.0);
+  let boosted = max(mix(vec3<f32>(luma), linear_rgb, sat), vec3<f32>(0.0));
+  // Composite the theme's glass tint in linear light.
+  let ta = u.tint.a;
+  let composited = u.tint.rgb * ta + boosted * (1.0 - ta);
+  return vec4<f32>(encode_srgb(composited), 1.0);
+}
+
+// Final composite from the linear-light level-1 pyramid result into the display target.
 @fragment
-fn gaussian_v_frag(in: O) -> @location(0) vec4<f32> {
-  let radius = max(params.scale.x, 1.0);
-  let sigma = max(radius * 0.5, 0.001);
-  let step = 1.0 / params.scale.w;
-  let limit = min(ceil(radius * 3.0), 64.0);
-  var sum = vec3<f32>(0.0);
-  var weight = 0.0;
-  for (var i = 0; i <= 64; i++) {
-    if f32(i) > limit { break; }
-    let y = f32(i);
-    let w = exp(-0.5 * (y / sigma) * (y / sigma));
-    let o = vec2<f32>(0.0, step * y);
-    sum += (fetch(in.uv + o) + fetch(in.uv - o)) * w;
-    weight += 2.0 * w;
-  }
-  return vec4<f32>(sum / max(weight, 0.0001), 1.0);
+fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
+  let c = u.crop.xy + in.uv * u.crop.zw;
+  return finish_glass(tap(c, vec2<f32>(0.0)).rgb);
 }
 
+// Zero-blur sharp copy through the exact same linear-light glass tint.
 @fragment
-fn gaussian_final(in: O) -> @location(0) vec4<f32> {
-  let c = mix(fetch(in.uv), params.tint.rgb, params.tint.a);
-  return vec4<f32>(encode_srgb(c * 0.985), 1.0);
+fn fs_sharp(in: VsOut) -> @location(0) vec4<f32> {
+  let c = u.crop.xy + in.uv * u.crop.zw;
+  return finish_glass(tap_srgb_linear(c, vec2<f32>(0.0)));
 }
-
-@fragment
-fn down_gamma(in: O) -> @location(0) vec4<f32> {
-  let h = 0.5 / vec2<f32>(textureDimensions(src)) * params.scale.xy;
-  let uv = params.crop.xy + in.uv * params.crop.zw;
-  let c = 0.25 * (
-    fetch_source(uv + vec2(-h.x, -h.y)) +
-    fetch_source(uv + vec2( h.x, -h.y)) +
-    fetch_source(uv + vec2(-h.x,  h.y)) +
-    fetch_source(uv + vec2( h.x,  h.y))
-  );
-  return vec4<f32>(decode_srgb(c), 1.0);
-}
-
-@fragment
-fn down(in: O) -> @location(0) vec4<f32> {
-  return vec4<f32>(downsample(in.uv), 1.0);
-}
-
-@fragment
-fn up(in: O) -> @location(0) vec4<f32> {
-  return vec4<f32>(upsample(in.uv), 1.0);
-}
-
-@fragment
-fn up_gamma(in: O) -> @location(0) vec4<f32> {
-  // Tint with the theme's dark glass colour, composited in linear light.
-  let c = mix(upsample(in.uv), params.tint.rgb, params.tint.a);
-  // A barely-there darkening of the finished panel film.
-  return vec4<f32>(encode_srgb(c * 0.985), 1.0);
-}
-
-@fragment
-fn scene_gamma(in: O) -> @location(0) vec4<f32> {
-  // Zero blur: copy the sharp scene through the same glass tint without
-  // running any down/up passes.
-  let c = mix(decode_srgb(fetch_source(in.uv)), params.tint.rgb, params.tint.a);
-  return vec4<f32>(encode_srgb(c * 0.985), 1.0);
-}
-
-@fragment
-fn mix_gamma(in: O) -> @location(0) vec4<f32> {
-  // Blend the pyramid result over the direct low-pass base.
-  let c = mix(upsample(in.uv), params.tint.rgb, params.tint.a);
-  return vec4<f32>(encode_srgb(c * 0.985), params.scale.z);
-}
-
-@fragment
-fn low_gamma(in: O) -> @location(0) vec4<f32> {
-  // Sub-pyramid radii: blur directly from the full-res crop so the
-  // half-resolution pyramid cannot shift the backdrop phase.
-  let uv = params.crop.xy + in.uv * params.crop.zw;
-  let h = params.scale.xy / vec2<f32>(textureDimensions(src));
-  var c = fetch(uv) * 4.0;
-  c += fetch(uv + vec2(h.x, 0.0)) * 2.0;
-  c += fetch(uv - vec2(h.x, 0.0)) * 2.0;
-  c += fetch(uv + vec2(0.0, h.y)) * 2.0;
-  c += fetch(uv - vec2(0.0, h.y)) * 2.0;
-  c += fetch(uv + vec2(h.x, h.y));
-  c += fetch(uv + vec2(h.x, -h.y));
-  c += fetch(uv + vec2(-h.x, h.y));
-  c += fetch(uv + vec2(-h.x, -h.y));
-  let tinted = mix(decode_srgb(c / 16.0), params.tint.rgb, params.tint.a);
-  return vec4<f32>(encode_srgb(tinted * 0.985), 1.0);
-}
-
-
 "#;
+
+/// Plan the pyramid depth and residual Gaussian sigma (in texels of the smallest
+/// level) for a blur of `radius_pt` points at `backing_scale`, matching VOS's
+/// `blur_plan`.
+pub(crate) fn blur_plan(radius_pt: f32, backing_scale: f32) -> (usize, f32) {
+    let sigma_px = (radius_pt * backing_scale.max(1.0)).max(0.0);
+    // Halve until the Gaussian needs at most ~6 texels of sigma.
+    let levels =
+        (sigma_px / 6.0).max(1.0).log2().ceil().clamp(1.0, BLUR_MAX_LEVELS as f32) as usize;
+    let at_level = sigma_px / (1u32 << levels) as f32;
+    // The 13-tap downsample and 3x3 tent upsample contribute ~0.8 texels of sigma.
+    let residual = (at_level * at_level - 0.64).max(0.0).sqrt();
+    (levels, residual)
+}
+
+/// Compute isotropic pyramid level sizes `(w, h)` for `k = 1..=BLUR_MAX_LEVELS`
+/// from the actual cropped backdrop size in physical pixels. Matching the
+/// backdrop's screen aspect ratio guarantees 1:1 square texels so horizontal
+/// and vertical blur radii are identical.
+pub(crate) fn pyramid_level_sizes(width_px: u32, height_px: u32) -> [(u32, u32); BLUR_MAX_LEVELS] {
+    let w0 = width_px.clamp(2, MAX_PYRAMID_DIM);
+    let h0 = height_px.clamp(2, MAX_PYRAMID_DIM);
+    std::array::from_fn(|i| {
+        let shift = (i + 1) as u32;
+        (w0.div_ceil(1 << shift).max(1), h0.div_ceil(1 << shift).max(1))
+    })
+}
 
 fn srgb_to_linear(v: u8) -> f32 {
     let c = f32::from(v) / 255.0;
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
-type Pair = (wgpu::Texture, wgpu::TextureView);
+struct PyramidLevel {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    _tmp_tex: wgpu::Texture,
+    tmp_view: wgpu::TextureView,
+    view_bg: wgpu::BindGroup,
+    tmp_bg: wgpu::BindGroup,
+}
 
 #[allow(dead_code)] // GPU resources are retained for their lifetime.
 pub struct BackdropRenderer {
@@ -232,26 +239,18 @@ pub struct BackdropRenderer {
     _scene: wgpu::Texture,
     scene_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
-    levels: [Pair; 5],
+    linear_format: wgpu::TextureFormat,
+    pyramid_size: (u32, u32),
+    levels: Vec<PyramidLevel>,
     _final_texture: wgpu::Texture,
     final_view: wgpu::TextureView,
-    down_gamma: wgpu::RenderPipeline,
+    down_srgb: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
+    gauss: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
-    up_gamma: wgpu::RenderPipeline,
-    scene_gamma: wgpu::RenderPipeline,
-    low_gamma: wgpu::RenderPipeline,
-    mix_gamma: wgpu::RenderPipeline,
-    gaussian_h: wgpu::RenderPipeline,
-    gaussian_v: wgpu::RenderPipeline,
-    gaussian_final: wgpu::RenderPipeline,
-    blur_a_view: wgpu::TextureView,
-    blur_b_view: wgpu::TextureView,
-    bind_blur_a: wgpu::BindGroup,
-    bind_blur_b: wgpu::BindGroup,
+    composite: wgpu::RenderPipeline,
+    sharp: wgpu::RenderPipeline,
     bind_scene: wgpu::BindGroup,
-    bind_down: [wgpu::BindGroup; 5],
-    bind_levels: [wgpu::BindGroup; 5],
     params: wgpu::Buffer,
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -264,7 +263,7 @@ fn make_texture(
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
-) -> Pair {
+) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -285,10 +284,8 @@ fn make_texture(
 
 impl BackdropRenderer {
     pub fn install(rs: &egui_wgpu::RenderState) -> Arc<Mutex<Self>> {
-        // Linear-light scratch for the whole pyramid. The final pass writes an
-        // sRGB texture so egui displays it correctly.
-        // Prefer the linear HDR path, but fall back to 8-bit textures when the
-        // adapter cannot both render and filter Rgba16Float.
+        // Linear-light Rgba16Float working format for every pyramid level and
+        // Gaussian pass, falling back to Rgba8Unorm only if unsupported.
         let force_rgba8 = std::env::var_os("NODECRAFT_FORCE_RGBA8").is_some();
         let float_features =
             rs.adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
@@ -302,13 +299,10 @@ impl BackdropRenderer {
             eprintln!("node backdrop: Rgba16Float unsupported, falling back to Rgba8Unorm");
             wgpu::TextureFormat::Rgba8Unorm
         };
-        // Keep the finished buffer at the same precision as the scratch.
         let display = linear;
         let scene_format = wgpu::TextureFormat::Rgba8Unorm;
         let depth = solidcraft_viewport_gpu::depth_format(&rs.device, true);
-        // egui's window target is Bgra8Unorm: values are gamma-encoded and written
-        // raw. Render the scene into the same raw format, decode once into the
-        // linear float scratch, and encode only on the final display pass.
+
         let (scene, scene_view) =
             make_texture(&rs.device, "node-backdrop-scene", scene_format, WIDTH, HEIGHT);
         let depth_texture = rs.device.create_texture(&wgpu::TextureDescriptor {
@@ -322,17 +316,6 @@ impl BackdropRenderer {
             view_formats: &[],
         });
         let depth_view = depth_texture.create_view(&Default::default());
-        let levels = [
-            make_texture(&rs.device, "node-backdrop-down-1", linear, WIDTH / 2, HEIGHT / 2),
-            make_texture(&rs.device, "node-backdrop-down-2", linear, WIDTH / 4, HEIGHT / 4),
-            make_texture(&rs.device, "node-backdrop-down-3", linear, WIDTH / 8, HEIGHT / 8),
-            make_texture(&rs.device, "node-backdrop-down-4", linear, WIDTH / 16, HEIGHT / 16),
-            make_texture(&rs.device, "node-backdrop-down-5", linear, WIDTH / 32, HEIGHT / 32),
-        ];
-        let (_blur_a, blur_a_view) =
-            make_texture(&rs.device, "node-backdrop-blur-a", linear, BLUR_WIDTH, BLUR_HEIGHT);
-        let (_blur_b, blur_b_view) =
-            make_texture(&rs.device, "node-backdrop-blur-b", linear, BLUR_WIDTH, BLUR_HEIGHT);
         let (_final_texture, final_view) =
             make_texture(&rs.device, "node-backdrop-final", display, WIDTH, HEIGHT);
 
@@ -347,8 +330,8 @@ impl BackdropRenderer {
         let renderer = Renderer::with_window_target(&rs.device, target, target, None);
 
         let params = rs.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("node-backdrop-params"),
-            size: 48,
+            label: Some("node-backdrop-blur-uniforms"),
+            size: (BLUR_MAX_STEPS * BLUR_SLOT) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -384,16 +367,18 @@ impl BackdropRenderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            std::mem::size_of::<BlurUniform>() as u64
+                        ),
                     },
                     count: None,
                 },
             ],
         });
-        let bind = |view: &wgpu::TextureView| {
+        let make_bg = |view: &wgpu::TextureView| {
             rs.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("node-backdrop-bg"),
+                label: Some("node-backdrop-step-bg"),
                 layout: &bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -404,24 +389,38 @@ impl BackdropRenderer {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&sampler),
                     },
-                    wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(std::mem::size_of::<BlurUniform>() as u64),
+                        }),
+                    },
                 ],
             })
         };
-        let bind_scene = bind(&scene_view);
-        let bind_down = [
-            bind(&levels[0].1),
-            bind(&levels[1].1),
-            bind(&levels[2].1),
-            bind(&levels[3].1),
-            bind(&levels[4].1),
-        ];
-        let bind_levels = bind_down.clone();
-        let bind_blur_a = bind(&blur_a_view);
-        let bind_blur_b = bind(&blur_b_view);
+
+        let mut levels = Vec::with_capacity(BLUR_MAX_LEVELS);
+        for (w, h) in pyramid_level_sizes(WIDTH, HEIGHT) {
+            let (tex, view) = make_texture(&rs.device, "node-backdrop-level", linear, w, h);
+            let (tmp_tex, tmp_view) =
+                make_texture(&rs.device, "node-backdrop-level-tmp", linear, w, h);
+            let view_bg = make_bg(&view);
+            let tmp_bg = make_bg(&tmp_view);
+            levels.push(PyramidLevel {
+                _tex: tex,
+                view,
+                _tmp_tex: tmp_tex,
+                tmp_view,
+                view_bg,
+                tmp_bg,
+            });
+        }
+        let bind_scene = make_bg(&scene_view);
 
         let module = rs.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("node-backdrop-dual-kawase"),
+            label: Some("node-backdrop-vos-linear-blur"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
         let layout = rs.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -429,13 +428,13 @@ impl BackdropRenderer {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = |entry: &str, label: &str, format: wgpu::TextureFormat, blend: bool| {
+        let pipeline = |entry: &str, label: &str, format: wgpu::TextureFormat| {
             rs.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs"),
+                    entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
@@ -445,7 +444,7 @@ impl BackdropRenderer {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: if blend { Some(wgpu::BlendState::ALPHA_BLENDING) } else { None },
+                        blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -456,17 +455,14 @@ impl BackdropRenderer {
                 cache: None,
             })
         };
-        let down_gamma = pipeline("down_gamma", "node-backdrop-down-gamma", linear, false);
-        let down = pipeline("down", "node-backdrop-down", linear, false);
-        let up = pipeline("up", "node-backdrop-up", linear, false);
-        let up_gamma = pipeline("up_gamma", "node-backdrop-up-gamma", display, false);
-        let scene_gamma = pipeline("scene_gamma", "node-backdrop-scene-gamma", display, false);
-        let low_gamma = pipeline("low_gamma", "node-backdrop-low-gamma", display, false);
-        let mix_gamma = pipeline("mix_gamma", "node-backdrop-mix-gamma", display, true);
-        let gaussian_h = pipeline("gaussian_h_frag", "node-backdrop-gaussian-h", linear, false);
-        let gaussian_v = pipeline("gaussian_v_frag", "node-backdrop-gaussian-v", linear, false);
-        let gaussian_final =
-            pipeline("gaussian_final", "node-backdrop-gaussian-final", display, false);
+
+        let down_srgb = pipeline("fs_downsample_srgb", "node-backdrop-down-srgb", linear);
+        let down = pipeline("fs_downsample", "node-backdrop-down", linear);
+        let gauss = pipeline("fs_gauss", "node-backdrop-gauss", linear);
+        let up = pipeline("fs_upsample", "node-backdrop-up", linear);
+        let composite = pipeline("fs_composite", "node-backdrop-composite", display);
+        let sharp = pipeline("fs_sharp", "node-backdrop-sharp", display);
+
         let texture_id = {
             let mut egui = rs.renderer.write();
             egui.register_native_texture(&rs.device, &final_view, wgpu::FilterMode::Linear)
@@ -478,26 +474,18 @@ impl BackdropRenderer {
             _scene: scene,
             scene_view,
             depth_view,
+            linear_format: linear,
+            pyramid_size: (WIDTH, HEIGHT),
             levels,
             _final_texture,
             final_view,
-            down_gamma,
+            down_srgb,
             down,
+            gauss,
             up,
-            up_gamma,
-            scene_gamma,
-            low_gamma,
-            mix_gamma,
-            gaussian_h,
-            gaussian_v,
-            gaussian_final,
-            blur_a_view,
-            blur_b_view,
-            bind_blur_a,
-            bind_blur_b,
+            composite,
+            sharp,
             bind_scene,
-            bind_down,
-            bind_levels,
             params,
             bgl,
             sampler,
@@ -528,9 +516,41 @@ impl BackdropRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
-                wgpu::BindGroupEntry { binding: 2, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.params,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<BlurUniform>() as u64),
+                    }),
+                },
             ],
         })
+    }
+
+    fn ensure_pyramid(&mut self, device: &wgpu::Device, width_px: u32, height_px: u32) {
+        let target = (width_px.clamp(2, MAX_PYRAMID_DIM), height_px.clamp(2, MAX_PYRAMID_DIM));
+        if self.pyramid_size == target && self.levels.len() == BLUR_MAX_LEVELS {
+            return;
+        }
+        let mut levels = Vec::with_capacity(BLUR_MAX_LEVELS);
+        for (w, h) in pyramid_level_sizes(target.0, target.1) {
+            let (tex, view) = make_texture(device, "node-backdrop-level", self.linear_format, w, h);
+            let (tmp_tex, tmp_view) =
+                make_texture(device, "node-backdrop-level-tmp", self.linear_format, w, h);
+            let view_bg = self.bind_source(device, &view);
+            let tmp_bg = self.bind_source(device, &tmp_view);
+            levels.push(PyramidLevel {
+                _tex: tex,
+                view,
+                _tmp_tex: tmp_tex,
+                tmp_view,
+                view_bg,
+                tmp_bg,
+            });
+        }
+        self.levels = levels;
+        self.pyramid_size = target;
     }
 
     pub fn prepare(
@@ -545,8 +565,6 @@ impl BackdropRenderer {
         mut profiler: Option<&mut crate::gpu_profiler::GpuProfilerSlot>,
     ) {
         let theme = crate::theme::get();
-        // A neutral theme surface used as the frosted film; high coverage keeps
-        // the blurred scene subtle rather than reading as a dark see-through panel.
         let glass = theme.blur_tint;
         let tint = [
             srgb_to_linear(glass[0]),
@@ -554,24 +572,14 @@ impl BackdropRenderer {
             srgb_to_linear(glass[2]),
             f32::from(glass[3]) / 255.0,
         ];
-        queue.write_buffer(
-            &self.params,
-            0,
-            bytemuck::cast_slice(&[
-                blur_scale[0],
-                blur_scale[1],
-                blur_scale[2],
-                blur_scale[3],
-                tint[0],
-                tint[1],
-                tint[2],
-                tint[3],
-                external_source.map_or(0.0, |(_, crop)| crop[0]),
-                external_source.map_or(0.0, |(_, crop)| crop[1]),
-                external_source.map_or(1.0, |(_, crop)| crop[2]),
-                external_source.map_or(1.0, |(_, crop)| crop[3]),
-            ]),
-        );
+        let source_crop = external_source.map_or([0.0, 0.0, 1.0, 1.0], |(_, crop)| crop);
+        let full_crop = [0.0, 0.0, 1.0, 1.0];
+        let radius_pt = blur_scale[0].max(0.0);
+        let backing_scale = blur_scale[1].max(1.0);
+        let target_w = if blur_scale[2] >= 2.0 { blur_scale[2].round() as u32 } else { WIDTH };
+        let target_h = if blur_scale[3] >= 2.0 { blur_scale[3].round() as u32 } else { HEIGHT };
+        self.ensure_pyramid(device, target_w, target_h);
+
         let backdrop = Frame {
             product: false,
             preview_bounds: None,
@@ -618,8 +626,6 @@ impl BackdropRenderer {
         let external_bind = external_source.map(|(view, _)| self.bind_source(device, view));
         if external_source.is_none() {
             self.renderer.prepare(device, queue, encoder, &backdrop);
-        }
-        if external_source.is_none() {
             crate::gpu_profiler::render_pass(
                 profiler.as_deref_mut(),
                 crate::gpu_profiler::pass::BACKDROP_SCENE,
@@ -658,88 +664,236 @@ impl BackdropRenderer {
             );
         }
 
-        let blur_pass =
+        let run_step =
             |encoder: &mut wgpu::CommandEncoder,
              view: &wgpu::TextureView,
              pipeline: &wgpu::RenderPipeline,
              bind: &wgpu::BindGroup,
+             slot: usize,
              label: &'static str,
              profiler: Option<&mut crate::gpu_profiler::GpuProfilerSlot>| {
-                crate::gpu_profiler::render_pass(
-                    profiler,
-                    label,
-                    encoder,
-                    wgpu::RenderPassDescriptor {
-                        label: Some(label),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    },
-                    |pass| {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, bind, &[]);
-                        pass.draw(0..3, 0..1);
-                    },
-                );
+                let offset = (slot * BLUR_SLOT) as u32;
+                let desc = wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                };
+                if let Some(slot_prof) = profiler {
+                    crate::gpu_profiler::render_pass(
+                        Some(slot_prof),
+                        label,
+                        encoder,
+                        desc,
+                        |pass| {
+                            pass.set_pipeline(pipeline);
+                            pass.set_bind_group(0, bind, &[offset]);
+                            pass.draw(0..3, 0..1);
+                        },
+                    );
+                } else {
+                    let mut pass = encoder.begin_render_pass(&desc);
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, bind, &[offset]);
+                    pass.draw(0..3, 0..1);
+                }
             };
 
         let bind_scene = external_bind.as_ref().unwrap_or(&self.bind_scene);
-        if blur_scale[1] <= f32::EPSILON {
-            blur_pass(
+        if radius_pt <= f32::EPSILON {
+            let u =
+                BlurUniform { crop: source_crop, gauss: [0.0, 0.0, 0.0, GLASS_SATURATION], tint };
+            queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&u));
+            run_step(
                 encoder,
                 &self.final_view,
-                &self.scene_gamma,
+                &self.sharp,
                 bind_scene,
+                0,
                 crate::gpu_profiler::pass::BACKDROP_SHARP,
                 profiler.as_deref_mut(),
             );
             return;
         }
 
-        // Apple-style backdrop: quarter-resolution separable Gaussian,
-        // normalized edges, then a tinted upscale. No multi-level
-        // reconstruction, so blur cannot accumulate apparent scale.
-        blur_pass(
+        // Plan the linear-light pyramid depth and residual Gaussian sigma (VOS blur).
+        let (levels, sigma) = blur_plan(radius_pt, backing_scale);
+        let mut uniform_bytes = vec![0u8; BLUR_MAX_STEPS * BLUR_SLOT];
+        let mut next_slot = 0usize;
+        let mut push_uniform = |u: BlurUniform| -> usize {
+            let slot = next_slot;
+            next_slot += 1;
+            let at = slot * BLUR_SLOT;
+            uniform_bytes[at..at + std::mem::size_of::<BlurUniform>()]
+                .copy_from_slice(bytemuck::bytes_of(&u));
+            slot
+        };
+
+        // 1. Downsample chain: sRGB scene -> level 1 (linear), then k = 2..=levels.
+        let down_srgb_slot = push_uniform(BlurUniform { crop: source_crop, gauss: [0.0; 4], tint });
+        let mut down_slots = Vec::with_capacity(levels.saturating_sub(1));
+        for _ in 1..levels {
+            down_slots.push(push_uniform(BlurUniform { crop: full_crop, gauss: [0.0; 4], tint }));
+        }
+        // 2. Separable hardware-bilinear Gaussian at the smallest level.
+        let gauss_h_slot =
+            push_uniform(BlurUniform { crop: full_crop, gauss: [1.0, 0.0, sigma, 0.0], tint });
+        let gauss_v_slot =
+            push_uniform(BlurUniform { crop: full_crop, gauss: [0.0, 1.0, sigma, 0.0], tint });
+        // 3. 3x3 tent upsample back to level 1.
+        let mut up_slots = Vec::with_capacity(levels.saturating_sub(1));
+        for _ in 1..levels {
+            up_slots.push(push_uniform(BlurUniform { crop: full_crop, gauss: [0.0; 4], tint }));
+        }
+        // 4. Final linear-light glass composite into the display texture.
+        let composite_slot = push_uniform(BlurUniform {
+            crop: full_crop,
+            gauss: [0.0, 0.0, 0.0, GLASS_SATURATION],
+            tint,
+        });
+        debug_assert!(next_slot <= BLUR_MAX_STEPS);
+        queue.write_buffer(&self.params, 0, &uniform_bytes[..next_slot * BLUR_SLOT]);
+
+        // Execute Stage 1: 13-tap Jimenez downsamples.
+        run_step(
             encoder,
-            &self.blur_a_view,
-            &self.gaussian_h,
+            &self.levels[0].view,
+            &self.down_srgb,
             bind_scene,
+            down_srgb_slot,
+            "node-backdrop-down-srgb",
+            None,
+        );
+        for (idx, &slot) in down_slots.iter().enumerate() {
+            let src_idx = idx;
+            let dst_idx = idx + 1;
+            run_step(
+                encoder,
+                &self.levels[dst_idx].view,
+                &self.down,
+                &self.levels[src_idx].view_bg,
+                slot,
+                "node-backdrop-down",
+                None,
+            );
+        }
+
+        // Execute Stage 2: separable linear-light Gaussian at the smallest level.
+        let low = levels - 1;
+        run_step(
+            encoder,
+            &self.levels[low].tmp_view,
+            &self.gauss,
+            &self.levels[low].view_bg,
+            gauss_h_slot,
             crate::gpu_profiler::pass::BACKDROP_BLUR_H,
             profiler.as_deref_mut(),
         );
-        blur_pass(
+        run_step(
             encoder,
-            &self.blur_b_view,
-            &self.gaussian_v,
-            &self.bind_blur_a,
+            &self.levels[low].view,
+            &self.gauss,
+            &self.levels[low].tmp_bg,
+            gauss_v_slot,
             crate::gpu_profiler::pass::BACKDROP_BLUR_V,
             profiler.as_deref_mut(),
         );
-        blur_pass(
+
+        // Execute Stage 3: 3x3 tent upsamples back up to level 1.
+        for (idx, &slot) in up_slots.iter().enumerate() {
+            let src_idx = low - idx;
+            let dst_idx = src_idx - 1;
+            run_step(
+                encoder,
+                &self.levels[dst_idx].view,
+                &self.up,
+                &self.levels[src_idx].view_bg,
+                slot,
+                "node-backdrop-up",
+                None,
+            );
+        }
+
+        // Execute Stage 4: linear-light saturation + theme glass tint + sRGB encode.
+        run_step(
             encoder,
             &self.final_view,
-            &self.gaussian_final,
-            &self.bind_blur_b,
+            &self.composite,
+            &self.levels[0].view_bg,
+            composite_slot,
             crate::gpu_profiler::pass::BACKDROP_BLUR_FINAL,
             profiler.as_deref_mut(),
         );
-        let _ = (
-            &self._scene,
-            &self._final_texture,
-            &self.levels,
-            &self.blur_a_view,
-            &self.blur_b_view,
-        );
-        let _ = (&self._scene, &self._final_texture);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_plan_matches_vos_pyramid_and_sigma_math() {
+        // Small radius: 1 level, residual sigma smoothly clamped >= 0.
+        let (l1, s1) = blur_plan(1.0, 1.0);
+        assert_eq!(l1, 1);
+        assert!(s1 >= 0.0);
+
+        // Default 18 pt @ 2x Retina: sigma_px = 36 -> 3 halvings (1/8 res),
+        // at_level = 4.5 -> residual = sqrt(4.5^2 - 0.64) ~= 4.428.
+        let (l18, s18) = blur_plan(18.0, 2.0);
+        assert_eq!(l18, 3);
+        assert!((s18 - (4.5_f32 * 4.5 - 0.64).sqrt()).abs() < 1.0e-4);
+
+        // Very large radius clamps at BLUR_MAX_LEVELS and carries the rest in sigma.
+        let (l_max, s_max) = blur_plan(128.0, 2.0);
+        assert_eq!(l_max, BLUR_MAX_LEVELS);
+        assert!(s_max > 6.0);
+    }
+
+    #[test]
+    fn shader_uses_only_vos_linear_light_blur_entry_points() {
+        for entry in [
+            "fn vs_main",
+            "fn fs_downsample_srgb",
+            "fn fs_downsample",
+            "fn fs_gauss",
+            "fn fs_upsample",
+            "fn fs_composite",
+            "fn fs_sharp",
+        ] {
+            assert!(SHADER.contains(entry), "missing entry point {entry}");
+        }
+        // Ensure no legacy Kawase or quarter-res Gaussian entry points remain.
+        for legacy in ["fn up_gamma", "fn low_gamma", "fn mix_gamma", "fn gaussian_h_frag"] {
+            assert!(!SHADER.contains(legacy), "legacy blur {legacy} must not remain");
+        }
+    }
+
+    #[test]
+    fn pyramid_level_sizes_preserve_screen_aspect_ratio() {
+        // Landscape backdrop covering left + right glass panels (e.g. 2850x1700).
+        let (w_px, h_px) = (2850_u32, 1700_u32);
+        let expected_aspect = w_px as f32 / h_px as f32;
+        let sizes = pyramid_level_sizes(w_px, h_px);
+        assert_eq!(sizes[0], (1425, 850));
+        for (idx, (w, h)) in sizes.into_iter().enumerate() {
+            let aspect = w as f32 / h as f32;
+            let rel_err = (aspect - expected_aspect).abs() / expected_aspect;
+            assert!(
+                rel_err < 0.03,
+                "level {} size ({w}x{h}) aspect {aspect:.3} drifted from screen aspect {expected_aspect:.3}",
+                idx + 1
+            );
+        }
     }
 }

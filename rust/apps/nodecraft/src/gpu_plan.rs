@@ -199,13 +199,27 @@ pub(crate) fn plan_body_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanPaintPass {
+    Opaque,
+    TransparentBack,
+    TransparentFront,
+}
+
 struct PlanRenderer {
     pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
+    transparent_back_pipeline: wgpu::RenderPipeline,
+    transparent_front_pipeline: wgpu::RenderPipeline,
     triangle_pipeline: wgpu::RenderPipeline,
     ghost_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    shadow_bind_group: wgpu::BindGroup,
+    camera_depth_uniforms: wgpu::Buffer,
+    camera_depth_bind_group: wgpu::BindGroup,
+    _shadow_texture: wgpu::Texture,
+    shadow_view: wgpu::TextureView,
     ghost_uniforms: wgpu::Buffer,
     ghost_bind_group: wgpu::BindGroup,
     /// Layout for the shared colour table: one storage array of colours and one
@@ -220,6 +234,7 @@ impl PlanRenderer {
         samples: u32,
         depth: wgpu::TextureFormat,
         reversed: bool,
+        ibl: &crate::gpu_ibl::StudioIbl,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport-plan"),
@@ -233,29 +248,193 @@ impl PlanRenderer {
             label: Some("viewport-plan-triangles"),
             source: wgpu::ShaderSource::Wgsl(TRIANGLE_SHADER.into()),
         });
+        let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewport-plan-shadow"),
+            source: wgpu::ShaderSource::Wgsl(crate::gpu_viewport::PLAN_SHADOW_SHADER.into()),
+        });
+        let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewport-plan-shadow-map"),
+            size: wgpu::Extent3d {
+                width: crate::gpu_viewport::SHADOW_MAP_SIZE,
+                height: crate::gpu_viewport::SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewport-plan-shadow-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport-plan-uniforms"),
             size: std::mem::size_of::<ObjectUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let shadow_bind_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("viewport-plan-shadow-bind-layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewport-plan-shadow-bind-group"),
+            layout: &shadow_bind_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+        });
+        let camera_depth_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-plan-camera-depth-uniforms"),
+            size: std::mem::size_of::<ObjectUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let camera_depth_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewport-plan-camera-depth-bind-group"),
+            layout: &shadow_bind_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_depth_uniforms.as_entire_binding(),
+            }],
+        });
+        let shadow_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("viewport-plan-shadow-pipeline-layout"),
+                bind_group_layouts: &[Some(&shadow_bind_layout)],
+                immediate_size: 0,
+            });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewport-plan-shadow-pipeline"),
+            layout: Some(&shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(plan_vertex_layout()), Some(object_instance_layout())],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shadow_module,
+                entry_point: Some("fs_shadow"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport-plan-bind-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewport-plan-bind-group"),
             layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ibl.env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+                },
+            ],
         });
         let colour_bind_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -326,44 +505,51 @@ impl PlanRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewport-plan-transparent-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(plan_vertex_layout()),
-                    Some(plan_face_layout()),
-                    Some(object_instance_layout()),
-                    Some(plan_body_layout()),
-                ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(translucent_face_depth(reversed).state(depth)),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_transparent_pipeline = |label: &'static str, cull_face: wgpu::Face| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(plan_vertex_layout()),
+                        Some(plan_face_layout()),
+                        Some(object_instance_layout()),
+                        Some(plan_body_layout()),
+                    ],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(cull_face),
+                    ..Default::default()
+                },
+                depth_stencil: Some(translucent_face_depth(reversed).state(depth)),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let [back_cull, front_cull] = crate::gpu_viewport::TRANSPARENT_CULL_PASSES;
+        let transparent_back_pipeline =
+            make_transparent_pipeline("viewport-plan-transparent-back-pipeline", back_cull);
+        let transparent_front_pipeline =
+            make_transparent_pipeline("viewport-plan-transparent-front-pipeline", front_cull);
         let triangle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("viewport-plan-triangle-pipeline"),
             layout: Some(&layout),
@@ -444,18 +630,44 @@ impl PlanRenderer {
         let ghost_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewport-plan-ghost-bind-group"),
             layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ghost_uniforms.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ghost_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ibl.env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+                },
+            ],
         });
         Self {
             pipeline,
-            transparent_pipeline,
+            transparent_back_pipeline,
+            transparent_front_pipeline,
             triangle_pipeline,
             ghost_pipeline,
+            shadow_pipeline,
             uniforms,
             bind_group,
+            shadow_bind_group,
+            camera_depth_uniforms,
+            camera_depth_bind_group,
+            _shadow_texture: shadow_texture,
+            shadow_view,
             ghost_uniforms,
             ghost_bind_group,
             colour_bind_layout,
@@ -532,10 +744,15 @@ impl PlanRenderer {
         instances: &wgpu::Buffer,
         bodies: &wgpu::Buffer,
         table: &PlanColourTable,
-        translucent: bool,
+        mode: PlanPaintPass,
         instance_count: u32,
     ) {
-        pass.set_pipeline(if translucent { &self.transparent_pipeline } else { &self.pipeline });
+        let pipeline = match mode {
+            PlanPaintPass::Opaque => &self.pipeline,
+            PlanPaintPass::TransparentBack => &self.transparent_back_pipeline,
+            PlanPaintPass::TransparentFront => &self.transparent_front_pipeline,
+        };
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_bind_group(1, &table.bind_group, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
@@ -825,6 +1042,7 @@ struct DrawGroup {
     /// loses a body: `matrices.len() == bodies.len()` is the invariant that
     /// keeps a shared plan from collapsing a mirror back onto its input.
     matrices: Vec<[[f32; 4]; 4]>,
+    materials: Vec<Option<[f32; 2]>>,
 }
 
 /// Split a plan set into draw groups keyed only by the resident
@@ -847,6 +1065,7 @@ fn plan_draw_groups(plans: &[PlanInstance], extra: Option<[[f32; 4]; 4]>) -> Vec
             Some(index) => {
                 groups[index].bodies.push(body as u32);
                 groups[index].matrices.push(matrix);
+                groups[index].materials.push(instance.material);
             }
             None => {
                 by_plan.insert(plan_key, groups.len());
@@ -855,6 +1074,7 @@ fn plan_draw_groups(plans: &[PlanInstance], extra: Option<[[f32; 4]; 4]>) -> Vec
                     plan: std::sync::Arc::clone(&instance.plan),
                     edge_classes: std::sync::Arc::clone(&instance.edge_classes),
                     matrices: vec![matrix],
+                    materials: vec![instance.material],
                 });
             }
         }
@@ -1030,8 +1250,14 @@ fn prepare_plan_chunks(
         let face_ids =
             prepare_face_ids(device, queue, cache, &group.plan, &mesh, multiple_faces, residency);
         let plan_key = std::sync::Arc::as_ptr(&group.plan) as usize;
-        let instances: Vec<GpuInstance> =
-            group.matrices.iter().map(|matrix| GpuInstance::from_model(*matrix, alpha)).collect();
+        let instances: Vec<GpuInstance> = group
+            .matrices
+            .iter()
+            .zip(&group.materials)
+            .map(|(matrix, material)| {
+                GpuInstance::from_model_with_material(*matrix, alpha, *material)
+            })
+            .collect();
         let needed = instances.len() as u32;
         let instance_hash = if std::env::var_os("NODECRAFT_TIMELINE").is_some() {
             use std::hash::{Hash, Hasher};
@@ -1208,6 +1434,7 @@ fn same_plan_geometry(a: &[PlanInstance], b: &[PlanInstance]) -> bool {
                 && std::sync::Arc::ptr_eq(&old.plan, &new.plan)
                 && old.edge_classes == new.edge_classes
                 && old.placement == new.placement
+                && old.material == new.material
         })
 }
 
@@ -1367,6 +1594,7 @@ pub(crate) struct PlanState {
     /// Standard edge width in screen pixels. It reaches the ribbon shader through
     /// a uniform only: changing it never touches a plan, chunk or edge buffer.
     edge_width_px: f32,
+    edge_style: crate::viewport::EdgeStyle,
     /// `ViewSettings.edges && !zebra`, the same gate the old scene path used.
     edges_enabled: bool,
     /// `ViewSettings.show_seam_edges`, reaching the ribbon shader as a uniform
@@ -1427,8 +1655,20 @@ impl PlanState {
         depth: wgpu::TextureFormat,
         reversed: bool,
     ) -> Self {
+        let dummy = crate::gpu_ibl::StudioIbl::dummy(device);
+        Self::new_with_ibl(device, format, samples, depth, reversed, &dummy)
+    }
+
+    pub(crate) fn new_with_ibl(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+        reversed: bool,
+        ibl: &crate::gpu_ibl::StudioIbl,
+    ) -> Self {
         Self {
-            renderer: Some(PlanRenderer::install(device, format, samples, depth, reversed)),
+            renderer: Some(PlanRenderer::install(device, format, samples, depth, reversed, ibl)),
             plans: Vec::new(),
             chunks: Vec::new(),
             pending: None,
@@ -1459,6 +1699,7 @@ impl PlanState {
             ghost_enabled: false,
             ghost_matrix: None,
             edge_width_px: crate::viewport::default_edge_width_px(),
+            edge_style: crate::viewport::EdgeStyle::Auto,
             edges_enabled: true,
             show_seam_edges: false,
             edges: EdgeRenderer::install(device, format, samples, depth, reversed),
@@ -1616,6 +1857,10 @@ impl PlanState {
     /// plan, chunk, edge buffer or pick table changes.
     pub(crate) fn set_show_seam_edges(&mut self, show: bool) {
         self.show_seam_edges = show;
+    }
+
+    pub(crate) fn set_edge_style(&mut self, style: crate::viewport::EdgeStyle) {
+        self.edge_style = style;
     }
 
     /// Install world-space fallback edges (the CPU renderer or a comparison
@@ -1865,6 +2110,13 @@ impl PlanState {
         let highlight_transform =
             if self.world_ghost_edges.is_some() { ghost_transform } else { main_transform };
         let (standard, ghost, selected, hover) = edge_widths(self.edge_width_px);
+        let standard_colour = match self.edge_style {
+            crate::viewport::EdgeStyle::Auto => [0.06, 0.07, 0.09, 0.82],
+            crate::viewport::EdgeStyle::Dark => [0.0, 0.0, 0.0, 1.0],
+            crate::viewport::EdgeStyle::Light => [0.88, 0.91, 0.96, 0.78],
+            crate::viewport::EdgeStyle::Subtle => [0.12, 0.14, 0.17, 0.36],
+        };
+        let clip_plane = uniforms.clip_plane();
         self.edges.write_uniforms(
             queue,
             EdgeUniforms::new(
@@ -1872,10 +2124,11 @@ impl PlanState {
                 main_transform,
                 size_px,
                 standard,
-                [0.0, 0.0, 0.0, 1.0],
+                standard_colour,
                 true,
             )
-            .show_seams(self.show_seam_edges),
+            .show_seams(self.show_seam_edges)
+            .with_clip_plane(clip_plane),
             EdgeUniforms::new(
                 uniforms.view_proj(),
                 ghost_transform,
@@ -1884,7 +2137,8 @@ impl PlanState {
                 theme_colour(theme.ghost_edge),
                 false,
             )
-            .show_seams(self.show_seam_edges),
+            .show_seams(self.show_seam_edges)
+            .with_clip_plane(clip_plane),
             EdgeUniforms::new(
                 uniforms.view_proj(),
                 highlight_transform,
@@ -1893,7 +2147,8 @@ impl PlanState {
                 theme_colour(theme.accent),
                 true,
             )
-            .show_seams(self.show_seam_edges),
+            .show_seams(self.show_seam_edges)
+            .with_clip_plane(clip_plane),
             EdgeUniforms::new(
                 uniforms.view_proj(),
                 highlight_transform,
@@ -1902,7 +2157,8 @@ impl PlanState {
                 theme_colour(theme.highlight),
                 true,
             )
-            .show_seams(self.show_seam_edges),
+            .show_seams(self.show_seam_edges)
+            .with_clip_plane(clip_plane),
         );
     }
 
@@ -2215,26 +2471,103 @@ impl PlanState {
         }
     }
 
+    pub(crate) fn shadow_view(&self) -> Option<&wgpu::TextureView> {
+        self.renderer.as_ref().map(|renderer| &renderer.shadow_view)
+    }
+
+    pub(crate) fn paint_shadow_depth(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(renderer) = self.renderer.as_ref() else { return };
+        pass.set_pipeline(&renderer.shadow_pipeline);
+        pass.set_bind_group(0, &renderer.shadow_bind_group, &[]);
+        for chunk in &self.chunks {
+            pass.set_vertex_buffer(0, chunk.mesh.vertices.slice(..));
+            pass.set_vertex_buffer(1, chunk.instances.slice(..));
+            pass.set_index_buffer(chunk.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if let Some(part) = chunk.mesh.parts.first() {
+                pass.draw_indexed(part.indices.clone(), 0, 0..chunk.instance_count);
+            }
+        }
+    }
+
+    pub(crate) fn prepare_camera_depth(
+        &self,
+        queue: &wgpu::Queue,
+        uniforms: &ObjectUniforms,
+        camera_view_proj: [[f32; 4]; 4],
+    ) {
+        let Some(renderer) = self.renderer.as_ref() else { return };
+        let depth_u = uniforms.with_shadow_view_proj(camera_view_proj);
+        queue.write_buffer(&renderer.camera_depth_uniforms, 0, bytemuck::bytes_of(&depth_u));
+    }
+
+    pub(crate) fn paint_camera_depth(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(renderer) = self.renderer.as_ref() else { return };
+        pass.set_pipeline(&renderer.shadow_pipeline);
+        pass.set_bind_group(0, &renderer.camera_depth_bind_group, &[]);
+        self.paint_stencil_geometry(pass);
+    }
+
+    /// Draw all solid plan chunks using the caller's currently bound vertex/instance
+    /// pipeline (used by both the camera depth pass and the stencil section-cap mask).
+    pub(crate) fn paint_stencil_geometry(&self, pass: &mut wgpu::RenderPass<'_>) {
+        for chunk in &self.chunks {
+            pass.set_vertex_buffer(0, chunk.mesh.vertices.slice(..));
+            pass.set_vertex_buffer(1, chunk.instances.slice(..));
+            pass.set_index_buffer(chunk.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if let Some(part) = chunk.mesh.parts.first() {
+                pass.draw_indexed(part.indices.clone(), 0, 0..chunk.instance_count);
+            }
+        }
+    }
+
     pub(crate) fn paint(&self, pass: &mut wgpu::RenderPass<'static>) {
+        self.paint_with_style(pass, self.translucent, self.triangles);
+    }
+
+    /// Paint plan geometry using explicit translucency/wireframe flags so
+    /// offscreen scratch captures can render independently of live view toggles.
+    pub(crate) fn paint_with_style(
+        &self,
+        pass: &mut wgpu::RenderPass<'static>,
+        translucent: bool,
+        triangles: bool,
+    ) {
         let Some(renderer) = self.renderer.as_ref() else { return };
         self.painted_chunks.store(self.chunks.len() as u32, std::sync::atomic::Ordering::Relaxed);
         self.painted_instances.store(
             self.chunks.iter().map(|chunk| chunk.instance_count).sum(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        for chunk in &self.chunks {
-            renderer.paint(
-                pass,
-                &chunk.mesh,
-                &chunk.face_ids,
-                &chunk.instances,
-                &chunk.bodies,
-                &chunk.table,
-                self.translucent,
-                chunk.instance_count,
-            );
+        if translucent {
+            for mode in [PlanPaintPass::TransparentBack, PlanPaintPass::TransparentFront] {
+                for chunk in &self.chunks {
+                    renderer.paint(
+                        pass,
+                        &chunk.mesh,
+                        &chunk.face_ids,
+                        &chunk.instances,
+                        &chunk.bodies,
+                        &chunk.table,
+                        mode,
+                        chunk.instance_count,
+                    );
+                }
+            }
+        } else {
+            for chunk in &self.chunks {
+                renderer.paint(
+                    pass,
+                    &chunk.mesh,
+                    &chunk.face_ids,
+                    &chunk.instances,
+                    &chunk.bodies,
+                    &chunk.table,
+                    PlanPaintPass::Opaque,
+                    chunk.instance_count,
+                );
+            }
         }
-        if self.triangles {
+        if triangles {
             for chunk in &self.chunks {
                 if let Some(lines) = &chunk.lines {
                     renderer.paint_triangle_edges(
@@ -2266,7 +2599,21 @@ impl PlanState {
     /// fallback edges use the identity instance. Selection and hover ranges are
     /// extra draws over the same buffers, never a second expansion.
     pub(crate) fn paint_edges(&mut self, pass: &mut wgpu::RenderPass<'static>, plan_active: bool) {
-        if self.edges_enabled {
+        self.paint_edges_with_override(pass, plan_active, None, true);
+    }
+
+    /// Draw B-rep edges with an optional override for `edges_enabled` and
+    /// selection/hover highlights so offscreen captures stay independent of the
+    /// live viewport state.
+    pub(crate) fn paint_edges_with_override(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'static>,
+        plan_active: bool,
+        edges_override: Option<bool>,
+        draw_highlights: bool,
+    ) {
+        let edges_enabled = edges_override.unwrap_or(self.edges_enabled);
+        if edges_enabled {
             if plan_active {
                 for chunk in &self.chunks {
                     if let Some(edges) = &chunk.edges {
@@ -2299,7 +2646,9 @@ impl PlanState {
                 }
             }
         }
-        self.paint_edge_highlights(pass, plan_active);
+        if draw_highlights {
+            self.paint_edge_highlights(pass, plan_active);
+        }
     }
 
     fn paint_edge_highlights(&mut self, pass: &mut wgpu::RenderPass<'static>, plan_active: bool) {
@@ -2459,6 +2808,7 @@ mod tests {
             target: String::new(),
             plan: std::sync::Arc::new(TessPlan::default()),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -2473,6 +2823,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&plan),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -2581,6 +2932,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&plan),
             face_colors,
+            material: None,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
@@ -2601,6 +2953,7 @@ mod tests {
             target: "t".into(),
             plan: std::sync::Arc::clone(&plan),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -2639,6 +2992,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&plan),
             face_colors,
+            material: None,
             body,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -2660,9 +3014,9 @@ mod tests {
                 [1.0, 0.0, 0.0, 0.0],
                 [0.0, 1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
-                [0.17, 0.18, 0.195, 0.0],
-                [0.17, 0.18, 0.195, 0.0],
-                [0.17, 0.18, 0.195, 0.0],
+                [0.45, 0.465, 0.485, 0.0],
+                [0.45, 0.465, 0.485, 0.0],
+                [0.45, 0.465, 0.485, 0.0],
             ],
             "authored faces keep their colour and missing faces use the default",
         );
@@ -2710,6 +3064,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&shared),
             face_colors: Vec::new(),
+            material: None,
             body,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -2823,6 +3178,7 @@ mod tests {
             target: "test".into(),
             plan,
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -2877,6 +3233,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&shared),
             face_colors,
+            material: None,
             placement: nodecraft_display::Placement::from_ops([
                 nodecraft_display::DisplayTransform::Place {
                     offset: [x, 0.0, 0.0],
@@ -2985,6 +3342,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&shared),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -3054,6 +3412,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&shared),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -3119,6 +3478,7 @@ mod tests {
                 target: "scatter".into(),
                 plan: std::sync::Arc::clone(&shared),
                 face_colors: Vec::new(),
+                material: None,
                 body: 0,
                 placement: if body == 0 {
                     nodecraft_display::Placement::identity()
@@ -3166,6 +3526,7 @@ mod tests {
             target: format!("snapshot-{snapshot}"),
             plan,
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -3370,6 +3731,7 @@ mod tests {
                 target: "test".into(),
                 plan,
                 face_colors: Vec::new(),
+                material: None,
                 body: 0,
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
@@ -3444,6 +3806,7 @@ mod tests {
                 target: "seams".into(),
                 plan,
                 face_colors: Vec::new(),
+                material: None,
                 body: 0,
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
@@ -3487,6 +3850,7 @@ mod tests {
             target: "move".into(),
             plan: std::sync::Arc::clone(&plan),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::from_ops([
                 nodecraft_display::DisplayTransform::Place {
@@ -3533,6 +3897,7 @@ mod tests {
                 target: "edges".into(),
                 plan,
                 face_colors: Vec::new(),
+                material: None,
                 body: 0,
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),

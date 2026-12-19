@@ -5,7 +5,7 @@
 //! Compiled ASTs are cached by SHA-256 of the script source so slider drags do
 //! not re-parse the script.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nodecraft_node_contract::{
@@ -1127,8 +1127,164 @@ impl Drop for KernelRestoreGuard<'_> {
     }
 }
 
-fn extract_output_handles(value: rhai::Dynamic) -> Result<Vec<BodyHandle>, String> {
+fn dynamic_to_scalar_json(value: &rhai::Dynamic) -> Result<serde_json::Value, String> {
+    if value.is_float() {
+        let number = value.as_float().map_err(|_| "expected float".to_owned())?;
+        return serde_json::Number::from_f64(number)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| format!("parameter must be finite, got {number}"));
+    }
     if value.is_int() {
+        let number = value.as_int().map_err(|_| "expected integer".to_owned())?;
+        return Ok(serde_json::Value::Number(number.into()));
+    }
+    if value.is_bool() {
+        let flag = value.as_bool().map_err(|_| "expected bool".to_owned())?;
+        return Ok(serde_json::Value::Bool(flag));
+    }
+    if value.is_string() {
+        let text = value.clone().into_string().map_err(|_| "expected string".to_owned())?;
+        return Ok(serde_json::Value::String(text));
+    }
+    Err(format!("expected scalar parameter (number, bool, or string), got {}", value.type_name()))
+}
+
+fn json_to_rhai_dynamic(value: &serde_json::Value) -> Result<rhai::Dynamic, String> {
+    match value {
+        serde_json::Value::Number(number) => {
+            if let Some(i) = number.as_i64() {
+                Ok(rhai::Dynamic::from(i))
+            } else if let Some(f) = number.as_f64() {
+                if !f.is_finite() {
+                    return Err(format!("parameter must be finite, got {f}"));
+                }
+                Ok(rhai::Dynamic::from(f))
+            } else {
+                Err(format!("unsupported numeric parameter {number}"))
+            }
+        }
+        serde_json::Value::Bool(flag) => Ok(rhai::Dynamic::from(*flag)),
+        serde_json::Value::String(text) => Ok(rhai::Dynamic::from(text.clone())),
+        other => rhai::serde::to_dynamic(other).map_err(|error| error.to_string()),
+    }
+}
+
+fn extract_param_map(
+    value: &rhai::Dynamic,
+) -> Result<Option<BTreeMap<String, serde_json::Value>>, String> {
+    if value.is_map() {
+        let map = value.clone().cast::<rhai::Map>();
+        let mut params = BTreeMap::new();
+        for (key, item) in map {
+            let scalar = dynamic_to_scalar_json(&item)
+                .map_err(|error| format!("parameter {key:?}: {error}"))?;
+            params.insert(key.to_string(), scalar);
+        }
+        return Ok(Some(params));
+    }
+    if value.is_float() || value.is_int() || value.is_bool() || value.is_string() {
+        let scalar = dynamic_to_scalar_json(value)?;
+        let mut params = BTreeMap::new();
+        params.insert("value".to_owned(), scalar);
+        return Ok(Some(params));
+    }
+    Ok(None)
+}
+
+fn collect_param_script_inputs(
+    values: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    for control in resolve_script_controls(values) {
+        params.insert(control.key, control.default);
+    }
+    if let Some(obj) = values.as_object() {
+        for (key, value) in obj {
+            if is_reserved_script_field(key) {
+                continue;
+            }
+            if value.is_null() && params.contains_key(key) {
+                continue;
+            }
+            params.insert(key.clone(), value.clone());
+        }
+    }
+    params
+}
+
+/// Evaluate a pure parameter Rhai script (one that does not reference `scx`)
+/// and return its named scalar parameters (`rhai::Map`), or a single scalar
+/// stored under `"value"`. Returns `Ok(None)` for geometry scripts that
+/// reference `scx` or return non-parameter values.
+pub(crate) fn evaluate_script_params(
+    code: &str,
+    values: &serde_json::Value,
+) -> Result<Option<BTreeMap<String, serde_json::Value>>, String> {
+    if cancel::current_stop().is_set() {
+        return Err("cancelled".to_owned());
+    }
+    if code.trim().is_empty() || mentions_identifier(code, "scx") {
+        return Ok(None);
+    }
+    let ast = compile_cached(code)?;
+    let engine = new_sandboxed_engine();
+    let mut scope = rhai::Scope::new();
+    let mut params_map = rhai::Map::new();
+    for (key, value) in collect_param_script_inputs(values) {
+        let dynamic = json_to_rhai_dynamic(&value)
+            .map_err(|error| format!("invalid script parameter {key:?}: {error}"))?;
+        params_map.insert(key.as_str().into(), dynamic.clone());
+        if key != "scx" && key != "params" {
+            scope.push_dynamic(key, dynamic);
+        }
+    }
+    scope.push("params", params_map);
+    let output =
+        engine.eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &ast).map_err(format_rhai_error)?;
+    extract_param_map(&output)
+}
+
+/// Evaluate a Rhai parameter expression (for example `"hub_r + 1.0"` or
+/// `"height * 0.5"`) in the sandbox with every entry of `scope` bound as a
+/// variable, returning a scalar JSON value (finite number, bool, or string).
+pub(crate) fn eval_param_expression(
+    expr: &str,
+    scope: &BTreeMap<String, serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    if cancel::current_stop().is_set() {
+        return Err("cancelled".to_owned());
+    }
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("expression cannot be empty".to_owned());
+    }
+    let engine = new_sandboxed_engine();
+    let ast = engine.compile_expression(trimmed).map_err(|error| error.to_string())?;
+    let mut rhai_scope = rhai::Scope::new();
+    for (key, value) in scope {
+        let dynamic = json_to_rhai_dynamic(value)
+            .map_err(|error| format!("invalid parameter {key:?}: {error}"))?;
+        rhai_scope.push_dynamic(key.clone(), dynamic);
+    }
+    let output = engine
+        .eval_ast_with_scope::<rhai::Dynamic>(&mut rhai_scope, &ast)
+        .map_err(format_rhai_error)?;
+    dynamic_to_scalar_json(&output)
+}
+
+fn extract_output_handles(value: rhai::Dynamic, uses_scx: bool) -> Result<Vec<BodyHandle>, String> {
+    if value.is_map() {
+        let _ = extract_param_map(&value)?;
+        return Ok(Vec::new());
+    }
+    if value.is_float() || value.is_bool() || value.is_string() {
+        let _ = dynamic_to_scalar_json(&value)?;
+        return Ok(Vec::new());
+    }
+    if value.is_int() {
+        if !uses_scx {
+            return Ok(Vec::new());
+        }
         let handle = as_usize(value, "script output handle").map_err(|e| e.to_string())?;
         return Ok(vec![handle]);
     }
@@ -1143,7 +1299,7 @@ fn extract_output_handles(value: rhai::Dynamic) -> Result<Vec<BodyHandle>, Strin
         );
     }
     Err(format!(
-        "script must return a body handle or array of body handles, got {}",
+        "script must return a body handle, array of body handles, parameter map, or scalar, got {}",
         value.type_name()
     ))
 }
@@ -1178,6 +1334,7 @@ pub fn run_rhai_script_with_named_inputs(
         return Err("cancelled".to_owned());
     }
 
+    let uses_scx = mentions_identifier(code, "scx");
     let ast = compile_cached(code)?;
     let mut engine = new_sandboxed_engine();
     register_scx(&mut engine);
@@ -1191,7 +1348,7 @@ pub fn run_rhai_script_with_named_inputs(
     let mut scope = rhai::Scope::new();
     let mut params_map = rhai::Map::new();
     for (key, value) in params {
-        let dynamic = rhai::serde::to_dynamic(value)
+        let dynamic = json_to_rhai_dynamic(value)
             .map_err(|error| format!("invalid script parameter {key:?}: {error}"))?;
         params_map.insert(key.as_str().into(), dynamic.clone());
         if key != "scx" && key != "params" {
@@ -1203,7 +1360,7 @@ pub fn run_rhai_script_with_named_inputs(
 
     let output =
         engine.eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &ast).map_err(format_rhai_error)?;
-    let handles = extract_output_handles(output)?;
+    let handles = extract_output_handles(output, uses_scx)?;
 
     let mut guard = shared.lock().map_err(|_| "script host mutex poisoned".to_owned())?;
     let host = guard.as_mut().ok_or_else(|| "script host is no longer active".to_owned())?;

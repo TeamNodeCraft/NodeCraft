@@ -1,0 +1,13 @@
+[package]
+name = "nodecraft-sketch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+scx-num = { workspace = true }
+scx-planar = { workspace = true }
+scx-profile = { workspace = true }
+scx-sketch = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -135,7 +135,31 @@ pub enum NodeEditorAction {
     CleanupLayout {
         mode: LayoutMode,
     },
+    SelectGroup {
+        id: String,
+    },
+    EditGroup {
+        id: String,
+    },
+    MoveGroup {
+        id: String,
+        x: f64,
+        y: f64,
+    },
+    AddNodesToGroup {
+        group_id: String,
+        nodes: Vec<String>,
+    },
+    RemoveNodesFromGroup {
+        group_id: String,
+        nodes: Vec<String>,
+    },
     Deselect,
+}
+
+struct GroupDrag {
+    id: String,
+    last_pointer: Pos2,
 }
 
 struct ViewAnimation {
@@ -301,6 +325,12 @@ pub struct NodeEditor {
     lasso_last: Option<HashSet<String>>,
     z_order: Vec<String>,
     node_drag: Option<NodeDrag>,
+    group_drag: Option<GroupDrag>,
+    selected_group: Option<String>,
+    editing_group: Option<String>,
+    group_bounds_anim: HashMap<String, [f32; 4]>,
+    group_anim_last: Option<Instant>,
+    detached_from_group: Option<String>,
     wire_drag: Option<WireDrag>,
     insert_target: Option<InsertCandidate>,
     insert_preview: Option<InsertPreview>,
@@ -362,6 +392,12 @@ impl Default for NodeEditor {
             lasso_last: None,
             z_order: Vec::new(),
             node_drag: None,
+            group_drag: None,
+            selected_group: None,
+            editing_group: None,
+            group_bounds_anim: HashMap::new(),
+            group_anim_last: None,
+            detached_from_group: None,
             wire_drag: None,
             insert_target: None,
             insert_preview: None,
@@ -962,6 +998,85 @@ impl NodeEditor {
         }
     }
 
+    pub fn set_selected_group(&mut self, id: Option<&str>) {
+        self.selected_group = id.map(str::to_owned);
+    }
+
+    pub fn set_editing_group(&mut self, id: Option<&str>) {
+        self.editing_group = id.map(str::to_owned);
+    }
+
+    fn update_group_animations(
+        &mut self,
+        ctx: &egui::Context,
+        document: &GraphDocument,
+        now: Instant,
+    ) {
+        let dt = self.group_anim_last.replace(now).map_or(0.016, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32().clamp(0.0, 0.05)
+        });
+        let alpha = 1.0 - (-16.0 * dt).exp();
+        let active_ids: HashSet<&str> = document.groups.iter().map(|g| g.id.as_str()).collect();
+        self.group_bounds_anim.retain(|id, _| active_ids.contains(id.as_str()));
+        let mut animating = false;
+        let dragging_idx = self
+            .group_drag
+            .as_ref()
+            .and_then(|d| document.groups.iter().position(|g| g.id == d.id));
+        for (idx, group) in document.groups.iter().enumerate() {
+            let target = group_world_bounds(group, document);
+            // Snap immediately while dragging this frame or an enclosing parent frame
+            // so nested frames stay 1:1 locked to the cursor together.
+            let rigid_drag = dragging_idx.is_some_and(|d_idx| {
+                d_idx == idx || group_index_is_nested_in(idx, d_idx, document, &[])
+            });
+            let entry = self.group_bounds_anim.entry(group.id.clone()).or_insert(target);
+            if rigid_drag {
+                *entry = target;
+            } else {
+                let mut max_diff = 0.0_f32;
+                for i in 0..4 {
+                    let diff = (target[i] - entry[i]).abs();
+                    max_diff = max_diff.max(diff);
+                    if diff < 0.25 {
+                        entry[i] = target[i];
+                    } else {
+                        entry[i] += (target[i] - entry[i]) * alpha;
+                    }
+                }
+                if max_diff >= 0.25 {
+                    animating = true;
+                }
+            }
+        }
+        if animating {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn animated_group_world_bounds(
+        &self,
+        group: &nodecraft_session::NodeGroup,
+        document: &GraphDocument,
+    ) -> [f32; 4] {
+        self.group_bounds_anim
+            .get(&group.id)
+            .copied()
+            .unwrap_or_else(|| group_world_bounds(group, document))
+    }
+
+    fn animated_group_rect(
+        &self,
+        group: &nodecraft_session::NodeGroup,
+        document: &GraphDocument,
+        canvas: Rect,
+        pan: Vec2,
+        zoom: f32,
+    ) -> (Rect, Rect) {
+        let world = self.animated_group_world_bounds(group, document);
+        group_screen_rect_from_world(world, canvas, pan, zoom)
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -1183,6 +1298,7 @@ impl NodeEditor {
             geometry_key: key,
             glow_key,
             geometry,
+            backdrop_shapes: Vec::new(),
             shapes,
             glows: activity_glows,
             cables,
@@ -1339,11 +1455,35 @@ impl NodeEditor {
                     let over_node = document.nodes.iter().any(|node| {
                         node_bounds(node, canvas, self.pan, self.zoom).contains(pointer)
                     });
-                    if canvas.contains(pointer) && !mini.contains(pointer) && !over_node {
+                    let want_lasso = ui.ctx().input(|i| i.modifiers.command || i.modifiers.shift);
+                    let mut group_handled = false;
+                    if !over_node && panel.contains(pointer) && !mini.contains(pointer) {
+                        for group in groups_in_paint_order(document).into_iter().rev() {
+                            let (outer, header) = self
+                                .animated_group_rect(group, document, canvas, self.pan, self.zoom);
+                            if group_edit_button_rect(header, self.zoom).contains(pointer) {
+                                actions.push(NodeEditorAction::EditGroup { id: group.id.clone() });
+                                group_handled = true;
+                                break;
+                            }
+                            if !want_lasso && outer.contains(pointer) {
+                                actions
+                                    .push(NodeEditorAction::SelectGroup { id: group.id.clone() });
+                                self.group_drag =
+                                    Some(GroupDrag { id: group.id.clone(), last_pointer: pointer });
+                                group_handled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !group_handled
+                        && canvas.contains(pointer)
+                        && !mini.contains(pointer)
+                        && !over_node
+                    {
                         self.lasso = Some((pointer, pointer));
                         self.lasso_base = Some(selected_nodes.clone());
-                        self.lasso_additive =
-                            ui.ctx().input(|i| i.modifiers.command || i.modifiers.shift);
+                        self.lasso_additive = want_lasso;
                         self.lasso_last = None;
                     }
                 }
@@ -1456,6 +1596,42 @@ impl NodeEditor {
                     })
                     .collect();
 
+                if let Some(drag) = &mut self.group_drag {
+                    let down = ui.ctx().input(|i| i.pointer.primary_down());
+                    if !down {
+                        self.group_drag = None;
+                    } else if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                        let delta = pointer - drag.last_pointer;
+                        drag.last_pointer = pointer;
+                        if delta != Vec2::ZERO
+                            && let Some(group) = document.groups.iter().find(|g| g.id == drag.id)
+                        {
+                            let dx = (delta.x / self.zoom) as f64;
+                            let dy = (delta.y / self.zoom) as f64;
+                            let positions: Vec<(String, f64, f64)> = group
+                                .nodes
+                                .iter()
+                                .filter_map(|id| {
+                                    document
+                                        .nodes
+                                        .iter()
+                                        .find(|n| &n.id == id)
+                                        .map(|n| (n.id.clone(), n.x + dx, n.y + dy))
+                                })
+                                .collect();
+                            if !positions.is_empty() {
+                                actions.push(NodeEditorAction::MoveNodes { positions });
+                            } else {
+                                actions.push(NodeEditorAction::MoveGroup {
+                                    id: group.id.clone(),
+                                    x: group.x + dx,
+                                    y: group.y + dy,
+                                });
+                            }
+                        }
+                    }
+                }
+
                 // Keep a node drag alive independently of what is under the
                 // pointer. The egui node widget may no longer be hovered once the
                 // card moves or the pointer leaves the panel; the captured drag
@@ -1463,6 +1639,8 @@ impl NodeEditor {
                 if let Some(drag) = &mut self.node_drag {
                     let down = ui.ctx().input(|i| i.pointer.primary_down());
                     if !down {
+                        let dragged_ids = drag.ids.clone();
+                        let detached_from = self.detached_from_group.take();
                         self.node_drag = None;
                         let mut inserting = false;
                         if ui.ctx().input(|i| i.modifiers.shift) {
@@ -1481,6 +1659,34 @@ impl NodeEditor {
                         // downstream shift can ease back out instead of snapping.
                         if inserting {
                             self.insert_preview = None;
+                        }
+                        // Only the group currently in edit mode accepts dropped nodes.
+                        if let Some(edit_gid) = self.editing_group.clone()
+                            && detached_from.as_deref() != Some(edit_gid.as_str())
+                            && let Some(group) = document.groups.iter().find(|g| g.id == edit_gid)
+                        {
+                            let (outer, _) =
+                                group_rect(group, document, canvas, draw_pan, self.zoom);
+                            let mut selection_box = Rect::NOTHING;
+                            for id in &dragged_ids {
+                                if let Some(n) = document.nodes.iter().find(|n| &n.id == id) {
+                                    selection_box = selection_box
+                                        .union(node_bounds(n, canvas, draw_pan, self.zoom));
+                                }
+                            }
+                            if selection_box.is_positive() && outer.intersects(selection_box) {
+                                let newly_inside: Vec<String> = dragged_ids
+                                    .iter()
+                                    .filter(|id| !group.nodes.iter().any(|m| m == *id))
+                                    .cloned()
+                                    .collect();
+                                if !newly_inside.is_empty() {
+                                    actions.push(NodeEditorAction::AddNodesToGroup {
+                                        group_id: group.id.clone(),
+                                        nodes: newly_inside,
+                                    });
+                                }
+                            }
                         }
                     } else if let Some(pointer) = ui.ctx().pointer_latest_pos() {
                         let pointer_delta = pointer - drag.last_pointer;
@@ -1518,6 +1724,60 @@ impl NodeEditor {
                                 })
                                 .collect();
                             if !positions.is_empty() {
+                                // Only the group with edit mode enabled allows pulling nodes
+                                // in or out: pulling a member far enough away detaches it, and
+                                // bringing an outside node into the edited group expands it.
+                                if let Some(edit_gid) = self.editing_group.clone()
+                                    && let Some(group) =
+                                        document.groups.iter().find(|g| g.id == edit_gid)
+                                {
+                                    let rest_world =
+                                        group_world_bounds_without(group, document, &drag.ids);
+                                    let selection_box =
+                                        selection_world_bounds(document, &positions);
+                                    if let Some(sel_bounds) = selection_box {
+                                        let inside_ids: Vec<String> = positions
+                                            .iter()
+                                            .filter(|(id, _, _)| {
+                                                group.nodes.iter().any(|m| m == id)
+                                            })
+                                            .map(|(id, _, _)| id.clone())
+                                            .collect();
+                                        if !inside_ids.is_empty()
+                                            && rect_distance_outside_rect(sel_bounds, rest_world)
+                                                > GROUP_DETACH_DISTANCE
+                                        {
+                                            self.detached_from_group = Some(edit_gid.clone());
+                                            actions.push(NodeEditorAction::RemoveNodesFromGroup {
+                                                group_id: edit_gid.clone(),
+                                                nodes: inside_ids,
+                                            });
+                                        }
+
+                                        let g_world = group_world_bounds(group, document);
+                                        let outside_ids: Vec<String> = positions
+                                            .iter()
+                                            .filter(|(id, _, _)| {
+                                                !group.nodes.iter().any(|m| m == id)
+                                            })
+                                            .map(|(id, _, _)| id.clone())
+                                            .collect();
+                                        if !outside_ids.is_empty()
+                                            && rect_distance_outside_rect(sel_bounds, g_world)
+                                                <= 0.0
+                                        {
+                                            if self.detached_from_group.as_deref()
+                                                == Some(edit_gid.as_str())
+                                            {
+                                                self.detached_from_group = None;
+                                            }
+                                            actions.push(NodeEditorAction::AddNodesToGroup {
+                                                group_id: edit_gid,
+                                                nodes: outside_ids,
+                                            });
+                                        }
+                                    }
+                                }
                                 moved_nodes = Some(positions);
                             }
                         }
@@ -1747,11 +2007,148 @@ impl NodeEditor {
                         ));
                     }
                 }
+                // Smoothly animate group box bounds and build hardware-accelerated
+                // GPU backdrop shapes (rendered underneath cables, cards, and ports).
+                self.update_group_animations(ui.ctx(), document, now);
+                let mut group_overlays: Vec<(String, Rect, Rect, Rect, bool)> = Vec::new();
+                if !document.groups.is_empty() {
+                    for group in groups_in_paint_order(document) {
+                        let world = self.animated_group_world_bounds(group, document);
+                        let (outer, header) =
+                            group_screen_rect_from_world(world, canvas, draw_pan, self.zoom);
+                        if !outer.intersects(panel) {
+                            continue;
+                        }
+                        let selected = self.selected_group.as_deref() == Some(group.id.as_str());
+                        let editing = self.editing_group.as_deref() == Some(group.id.as_str());
+                        let base = parse_group_color(&group.color);
+                        let r = base.r() as f32 / 255.0;
+                        let g = base.g() as f32 / 255.0;
+                        let b = base.b() as f32 / 255.0;
+                        let fill_alpha = if selected || editing { 0.22 } else { 0.13 };
+                        let w = (world[2] - world[0]).max(1.0);
+                        let h = (world[3] - world[1]).max(1.0);
+                        if self.gpu_ready {
+                            // Subtle outer-only squircle ambient shadow behind the Frame so it
+                            // lifts off the canvas without darkening the translucent interior.
+                            draw.backdrop_shapes.push(ShapeInstance {
+                                center: [world[0] + w * 0.5, world[1] + h * 0.5],
+                                size: [w, h],
+                                fill: [0.0, 0.0, 0.0, 0.13],
+                                stroke: [0.0, 0.0, 0.0, 0.0],
+                                radius: 28.0,
+                                stroke_width: 32.0,
+                                kind: 7.0,
+                                _pad: 0.0,
+                            });
+                            // Clean squircle frame area — outline appears only when selected.
+                            // `kind: -1.0` keeps squircle SDF even with a stroke; `_pad: 1.0`
+                            // enables faint thick 45° stripes in edit mode.
+                            draw.backdrop_shapes.push(ShapeInstance {
+                                center: [world[0] + w * 0.5, world[1] + h * 0.5],
+                                size: [w, h],
+                                fill: [r, g, b, fill_alpha],
+                                stroke: [r, g, b, if selected { 0.85 } else { 0.0 }],
+                                radius: 28.0,
+                                stroke_width: if selected { 2.0 } else { 0.0 },
+                                kind: -1.0,
+                                _pad: if editing { 1.0 } else { 0.0 },
+                            });
+                        } else {
+                            let group_painter = painter.with_clip_rect(panel);
+                            let outline = if selected {
+                                Stroke::new(
+                                    (2.0 * self.zoom).clamp(1.25, 3.0),
+                                    Color32::from_rgba_unmultiplied(
+                                        base.r(),
+                                        base.g(),
+                                        base.b(),
+                                        217,
+                                    ),
+                                )
+                            } else {
+                                Stroke::NONE
+                            };
+                            group_painter.add(crate::squircle::shape(
+                                outer,
+                                (28.0 * self.zoom).clamp(8.0, 56.0),
+                                Color32::from_rgba_unmultiplied(
+                                    base.r(),
+                                    base.g(),
+                                    base.b(),
+                                    (fill_alpha * 255.0) as u8,
+                                ),
+                                outline,
+                            ));
+                        }
+                        let title =
+                            if group.name.trim().is_empty() { "Frame" } else { group.name.trim() };
+                        let edit_rect = group_edit_button_rect(header, self.zoom);
+                        let edit_hovered = pointer
+                            .is_some_and(|p| edit_rect.contains(p) && !pointer_over_foreground);
+                        group_overlays.push((
+                            title.to_owned(),
+                            outer,
+                            header,
+                            edit_rect,
+                            edit_hovered,
+                        ));
+                    }
+                }
+
                 if self.gpu_ready {
                     ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                         ctx.content_rect(),
                         NodeCallback(draw),
                     ));
+                }
+
+                // Draw group titles and top-right Edit button (using existing Fluent edit icon)
+                // clipped to `panel` so they follow the exact same top boundary as GPU shapes.
+                if !group_overlays.is_empty() {
+                    let edit_tex = self.icon_texture(
+                        ui.ctx(),
+                        "group-edit",
+                        include_bytes!("../../../../vendor/fluent/edit.svg"),
+                        [245, 248, 252, 235],
+                    );
+                    let group_ui_painter = painter.with_clip_rect(panel);
+                    for (title, outer, _header, edit_rect, edit_hovered) in &group_overlays {
+                        if *edit_hovered {
+                            let btn_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 44);
+                            group_ui_painter.add(crate::squircle::shape(
+                                *edit_rect,
+                                (9.0 * self.zoom).clamp(3.0, 18.0),
+                                btn_bg,
+                                Stroke::NONE,
+                            ));
+                        }
+                        let icon_inset = (6.0 * self.zoom).clamp(2.0, 12.0);
+                        let icon_rect = edit_rect.shrink(icon_inset);
+                        if icon_rect.is_positive() {
+                            let tint = Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                if *edit_hovered { 255 } else { 205 },
+                            );
+                            group_ui_painter.image(
+                                edit_tex.id(),
+                                icon_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                tint,
+                            );
+                        }
+                        paint_frame_title(
+                            &group_ui_painter,
+                            panel,
+                            *outer,
+                            *edit_rect,
+                            self.zoom,
+                            title,
+                            Color32::from_rgba_unmultiplied(245, 248, 252, 240),
+                        );
+                    }
                 }
 
                 for (text, position, size, label_rect, blockers, fade) in &overlay_texts {
@@ -2405,7 +2802,14 @@ impl NodeEditor {
                 {
                     actions.push(NodeEditorAction::SelectCable { key, additive });
                 } else if empty_canvas_clicked {
-                    actions.push(NodeEditorAction::Deselect);
+                    let over_group = document.groups.iter().any(|group| {
+                        let (outer, _) =
+                            group_rect(group, document, panel_canvas(panel), self.pan, self.zoom);
+                        outer.contains(pointer)
+                    });
+                    if !over_group {
+                        actions.push(NodeEditorAction::Deselect);
+                    }
                 }
             }
         } else if empty_canvas_clicked {
@@ -2787,6 +3191,8 @@ fn icon_for(node: &nodecraft_session::GraphNode) -> (&'static str, &'static [u8]
         "torus" => include_bytes!("../../../../vendor/iconify-design/nodes/torus.svg"),
         "sketch" => include_bytes!("../../../../vendor/iconify-design/nodes/sketch.svg"),
         "spline" => include_bytes!("../../../../vendor/iconify-design/nodes/spline.svg"),
+        "axis" => include_bytes!("../../../../vendor/iconify-design/nodes/axis.svg"),
+        "plane" => include_bytes!("../../../../vendor/iconify-design/nodes/plane.svg"),
         "translate" => include_bytes!("../../../../vendor/iconify-design/nodes/translate.svg"),
         "mirror" => include_bytes!("../../../../vendor/iconify-design/nodes/butterfly.svg"),
         "intersection" => include_bytes!("../../../../vendor/icons/boolean/intersection.svg"),
@@ -2799,6 +3205,8 @@ fn icon_for(node: &nodecraft_session::GraphNode) -> (&'static str, &'static [u8]
         "look" => include_bytes!("../../../../vendor/iconify-design/nodes/look.svg"),
         "shell" => include_bytes!("../../../../vendor/iconify-design/nodes/shell.svg"),
         "offsetfaces" => include_bytes!("../../../../vendor/iconify-design/nodes/offsetfaces.svg"),
+        "hole" => include_bytes!("../../../../vendor/iconify-design/nodes/hole.svg"),
+        "nodegroup" => include_bytes!("../../../../vendor/iconify-design/nodes/group.svg"),
         "extrude" => include_bytes!("../../../../vendor/iconify-design/nodes/extrude.svg"),
         "loft" => include_bytes!("../../../../vendor/iconify-design/nodes/loft.svg"),
         "surfaceloft" => include_bytes!("../../../../vendor/iconify-design/nodes/surfaceloft.svg"),
@@ -2833,37 +3241,67 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
     if node.node_type == "groupoutput" {
         return Cow::Owned(graph_marker_ports(node));
     }
-    Cow::Borrowed(match node.node_type.as_str() {
-        "solid" | "primitive" => {
-            match node.values.get("primitiveType").and_then(|value| value.as_str()) {
-                Some("sphere") => &["radius"],
-                Some("cylinder") => &["radius", "height"],
-                Some("torus") => &["majorRadius", "minorRadius"],
-                Some("pyramid") => &["length", "height"],
-                Some("cone") => &["bottomRadius", "topRadius", "height"],
-                Some("partialSphere") => &["radius", "startAngle", "endAngle"],
-                Some("wedge") => &["length", "width", "height", "topLength"],
-                Some("partialTorus") => &["majorRadius", "minorRadius", "startAngle", "endAngle"],
-                _ => &["length", "width", "height"],
+    // Intentionally distinct port sets that do not map 1:1 to
+    // `descriptor.inputs` + numeric contract fields.
+    match node.node_type.as_str() {
+        "spline" | "linkedpart" | "stepimporter" => return Cow::Borrowed(&[]),
+        "sketch" => return Cow::Borrowed(&["plane"]),
+        "axis" => {
+            let mode = nodecraft_node_contract::resolve_choice("axis", &node.values, "mode");
+            return Cow::Borrowed(match mode.as_deref() {
+                Some("two-planes") => &["shape", "planeA", "planeB"],
+                Some("two-points") => {
+                    &["originX", "originY", "originZ", "pointBX", "pointBY", "pointBZ"]
+                }
+                Some("normal-to-face") => &["shape", "angle", "axialOffset"],
+                Some("through-face" | "edge") => &["shape"],
+                _ => &["shape", "originX", "originY", "originZ"],
+            });
+        }
+        "plane" => {
+            let mode = nodecraft_node_contract::resolve_choice("plane", &node.values, "mode");
+            return Cow::Borrowed(match mode.as_deref() {
+                Some("tangent") => &["shape", "offset", "angle", "axialOffset"],
+                Some("angle") => &["shape", "base", "axis", "offset", "angle"],
+                Some("midplane") => &["shape", "base", "offset"],
+                _ => &["shape", "base", "offset"],
+            });
+        }
+        "extrude" => return Cow::Borrowed(&["profile", "amount"]),
+        "chamfer" | "fillet" => return Cow::Borrowed(&["shape", "length"]),
+        "scatter" => {
+            return Cow::Borrowed(&[
+                "shape",
+                "count",
+                "spanX",
+                "spanY",
+                "seed",
+                "distribution",
+                "minScale",
+                "maxScale",
+            ]);
+        }
+        "circularpattern" => {
+            return Cow::Borrowed(&[
+                "shape", "count", "angle", "axis", "centerX", "centerY", "centerZ",
+            ]);
+        }
+        "boolean" | "fuse" => return Cow::Borrowed(&["a", "b"]),
+        "exporter" | "mirror" => return Cow::Borrowed(&["shape"]),
+        _ => {}
+    }
+    if let Some(descriptor) = nodecraft_node_contract::descriptor(&node.node_type) {
+        let mut ports: Vec<&'static str> = descriptor.inputs.iter().map(|port| port.name).collect();
+        for field in nodecraft_node_contract::fields_for(&node.node_type, &node.values) {
+            if matches!(field.kind, nodecraft_node_contract::FieldKind::Number { .. })
+                && !ports.contains(&field.key)
+            {
+                ports.push(field.key);
             }
         }
-        "sketch" | "spline" | "linkedpart" | "stepimporter" => &[],
-        "extrude" => &["profile", "amount"],
-        "chamfer" | "fillet" => &["shape", "length"],
-        "look" => &["shape"],
-        "shell" => &["shape", "thickness"],
-        "translate" => &["shape", "x", "y", "z", "rx", "ry", "rz"],
-        "scatter" => {
-            &["shape", "count", "spanX", "spanY", "seed", "distribution", "minScale", "maxScale"]
-        }
-        "circularpattern" => &["shape", "count", "angle", "axis", "centerX", "centerY", "centerZ"],
-        "combine" => &["shape"],
-        "boolean" | "fuse" => &["a", "b"],
-        "loft" => &["bottom", "top", "ruled"],
-        "surfaceloft" => &["sections", "ruled"],
-        "exporter" | "mirror" => &["shape"],
-        _ => &["shape"],
-    })
+        return Cow::Owned(ports);
+    }
+    Cow::Borrowed(&["shape"])
 }
 
 fn graph_node_ports<'a>(node: &'a nodecraft_session::GraphNode, field: &str) -> Vec<&'a str> {
@@ -2899,6 +3337,11 @@ fn graph_port_names<'a>(node: &'a nodecraft_session::GraphNode, field: &str) -> 
 fn inlet_is_data(node: &nodecraft_session::GraphNode, port: &str) -> bool {
     if matches!(node.node_type.as_str(), "graph" | "group" | "groupinput" | "groupoutput")
         || nodecraft_node_contract::is_script_node(&node.node_type)
+    {
+        return false;
+    }
+    if nodecraft_node_contract::descriptor(&node.node_type)
+        .is_some_and(|descriptor| descriptor.inputs.iter().any(|input| input.name == port))
     {
         return false;
     }
@@ -3247,10 +3690,10 @@ fn document_roi(document: &GraphDocument) -> Option<Rect> {
     let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
     let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
     for node in &document.nodes {
-        let rect = graph_rect(node);
-        min.x = min.x.min(rect.min.x - NODE_LEFT_PADDING);
+        let rect = node_bounds(node, Rect::ZERO, Vec2::ZERO, 1.0);
+        min.x = min.x.min(rect.min.x);
         min.y = min.y.min(rect.min.y);
-        max.x = max.x.max(rect.max.x + NODE_RIGHT_PADDING);
+        max.x = max.x.max(rect.max.x);
         max.y = max.y.max(rect.max.y);
     }
     (min.x.is_finite() && max.x.is_finite()).then(|| Rect::from_min_max(min, max))
@@ -3633,6 +4076,29 @@ fn build_shape_instances(
         let fill = fade_rgba(card_fill, fade);
         let stroke = fade_rgba(if selected_here { accent } else { card_stroke }, fade);
         let control = fade_rgba(control, fade);
+        let (suppress_center, view_center) = button_centers(rect);
+        // Subtle drop shadows under the card and eye button so nodes lift cleanly
+        // off both the canvas and colored Frame backdrops.
+        out.push(ShapeInstance {
+            center: [rect.center().x, rect.center().y + 4.0],
+            size: [rect.width(), rect.height()],
+            fill: [0.0, 0.0, 0.0, 0.18 * fade],
+            stroke: [0.0, 0.0, 0.0, 0.0],
+            radius: 26.0,
+            stroke_width: 24.0,
+            kind: 6.0,
+            _pad: 0.0,
+        });
+        out.push(ShapeInstance {
+            center: [view_center.x, view_center.y + 3.0],
+            size: [VIEW_BUTTON_RADIUS * 2.0, VIEW_BUTTON_RADIUS * 2.0],
+            fill: [0.0, 0.0, 0.0, 0.15 * fade],
+            stroke: [0.0, 0.0, 0.0, 0.0],
+            radius: VIEW_BUTTON_RADIUS,
+            stroke_width: 14.0,
+            kind: 6.0,
+            _pad: 0.0,
+        });
         out.push(ShapeInstance {
             center: [rect.center().x, rect.center().y],
             size: [rect.width(), rect.height()],
@@ -3644,7 +4110,6 @@ fn build_shape_instances(
             _pad: if node.suppressed { 1.0 } else { 0.0 },
         });
 
-        let (suppress_center, view_center) = button_centers(rect);
         shape_circle(&mut out, suppress_center, BUTTON_RADIUS * 2.0, control, stroke, 1.0);
         shape_circle(
             &mut out,
@@ -3888,6 +4353,406 @@ fn drag_autoscroll(canvas: Rect, pointer: Pos2) -> Vec2 {
 fn button_centers(rect: Rect) -> (Pos2, Pos2) {
     let y = rect.center().y;
     (Pos2::new(rect.min.x, y), Pos2::new(rect.max.x, y))
+}
+
+const GROUP_HEADER_HEIGHT: f32 = 48.0;
+const GROUP_PAD_X: f32 = 30.0;
+const GROUP_PAD_TOP: f32 = 14.0;
+const GROUP_PAD_BOTTOM: f32 = 26.0;
+const GROUP_GAP: f32 = 40.0;
+const GROUP_DETACH_DISTANCE: f32 = 48.0;
+
+/// Union bounding box of a set of dragged nodes at their proposed world positions,
+/// using the shared `node_bounds` helper (including suppress/eye button padding).
+fn selection_world_bounds(
+    document: &GraphDocument,
+    positions: &[(String, f64, f64)],
+) -> Option<Rect> {
+    let mut selection_box = Rect::NOTHING;
+    for (id, nx, ny) in positions {
+        let bounds = if let Some(n) = document.nodes.iter().find(|n| n.id == *id) {
+            node_bounds(n, Rect::ZERO, Vec2::ZERO, 1.0)
+                .translate(Vec2::new((nx - n.x) as f32, (ny - n.y) as f32))
+        } else {
+            Rect::from_min_size(
+                Pos2::new(*nx as f32, *ny as f32),
+                Vec2::new(NODE_MIN_WIDTH, NODE_HEIGHT),
+            )
+        };
+        selection_box = selection_box.union(bounds);
+    }
+    selection_box.is_positive().then_some(selection_box)
+}
+
+/// Euclidean gap between a node's full bounds and a frame's `[min_x, min_y, max_x, max_y]`.
+/// Returns `0.0` whenever the node touches or overlaps the frame.
+fn rect_distance_outside_rect(node: Rect, frame: [f32; 4]) -> f32 {
+    let dx = (frame[0] - node.max.x).max(0.0).max(node.min.x - frame[2]);
+    let dy = (frame[1] - node.max.y).max(0.0).max(node.min.y - frame[3]);
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn group_active_members<'a>(
+    group: &'a nodecraft_session::NodeGroup,
+    document: &GraphDocument,
+    excluded_nodes: &[String],
+) -> Vec<&'a str> {
+    let mut members: Vec<&'a str> = group
+        .nodes
+        .iter()
+        .filter(|id| {
+            !excluded_nodes.iter().any(|ex| ex == *id)
+                && document.nodes.iter().any(|n| &n.id == *id)
+        })
+        .map(String::as_str)
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    members
+}
+
+/// True when `child_idx` is nested inside `parent_idx`: every active member node of
+/// `child` belongs to `parent`, and `parent` is strictly larger (or earlier on equal sets).
+/// This defines a strict acyclic partial order across `document.groups`.
+fn group_index_is_nested_in(
+    child_idx: usize,
+    parent_idx: usize,
+    document: &GraphDocument,
+    excluded_nodes: &[String],
+) -> bool {
+    if child_idx == parent_idx {
+        return false;
+    }
+    let child_members = group_active_members(&document.groups[child_idx], document, excluded_nodes);
+    if child_members.is_empty() {
+        return false;
+    }
+    let parent_members =
+        group_active_members(&document.groups[parent_idx], document, excluded_nodes);
+    if parent_members.len() < child_members.len() {
+        return false;
+    }
+    if parent_members.len() == child_members.len() && child_idx < parent_idx {
+        return false;
+    }
+    child_members.iter().all(|id| parent_members.binary_search(id).is_ok())
+}
+
+fn group_nesting_depth(index: usize, document: &GraphDocument) -> usize {
+    (0..document.groups.len())
+        .filter(|&other| group_index_is_nested_in(index, other, document, &[]))
+        .count()
+}
+
+/// Frames ordered back-to-front for painting: outer/parent frames first, nested child frames
+/// in front of their parents. Hit-testing iterates this order in reverse (front-most child first).
+pub fn groups_in_paint_order(document: &GraphDocument) -> Vec<&nodecraft_session::NodeGroup> {
+    let mut indices: Vec<usize> = (0..document.groups.len()).collect();
+    indices.sort_by_key(|&idx| (group_nesting_depth(idx, document), idx));
+    indices.into_iter().map(|idx| &document.groups[idx]).collect()
+}
+
+fn group_world_bounds_without(
+    group: &nodecraft_session::NodeGroup,
+    document: &GraphDocument,
+    excluded_nodes: &[String],
+) -> [f32; 4] {
+    let mut bounds: Option<[f32; 4]> = None;
+    let union = |bounds: &mut Option<[f32; 4]>, b: [f32; 4]| {
+        *bounds = Some(match *bounds {
+            Some(acc) => [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])],
+            None => b,
+        });
+    };
+    for member_id in &group.nodes {
+        if excluded_nodes.iter().any(|ex| ex == member_id) {
+            continue;
+        }
+        if let Some(node) = document.nodes.iter().find(|n| &n.id == member_id) {
+            let rect = node_bounds(node, Rect::ZERO, Vec2::ZERO, 1.0);
+            union(&mut bounds, [rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
+        }
+    }
+    // Include the full outer bounds (header + padding) of every nested child frame so
+    // parent frames always clear child titles, edit buttons, and borders with their own padding.
+    if let Some(parent_idx) = document.groups.iter().position(|g| g.id == group.id) {
+        for (child_idx, child) in document.groups.iter().enumerate() {
+            if group_index_is_nested_in(child_idx, parent_idx, document, excluded_nodes) {
+                let child_bounds = group_world_bounds_without(child, document, excluded_nodes);
+                union(&mut bounds, child_bounds);
+            }
+        }
+    }
+    if let Some(inner) = bounds {
+        [
+            inner[0] - GROUP_PAD_X,
+            inner[1] - (GROUP_HEADER_HEIGHT + GROUP_PAD_TOP),
+            inner[2] + GROUP_PAD_X,
+            inner[3] + GROUP_PAD_BOTTOM,
+        ]
+    } else {
+        [
+            group.x as f32,
+            group.y as f32,
+            (group.x + group.width) as f32,
+            (group.y + group.height) as f32,
+        ]
+    }
+}
+
+/// Compute a frame's target world-space `[min_x, min_y, max_x, max_y]`,
+/// encompassing all member nodes.
+pub fn group_world_bounds(
+    group: &nodecraft_session::NodeGroup,
+    document: &GraphDocument,
+) -> [f32; 4] {
+    group_world_bounds_without(group, document, &[])
+}
+
+/// Separate any overlapping non-nested top-level frames in `positions` using the
+/// shared `group_world_bounds` (which accounts for actual `node_bounds` widths of
+/// wide multi-port nodes, eye buttons, headers, and nested child frame padding).
+/// Guarantees at least `GROUP_GAP` world units of clearance between sibling frames.
+pub fn separate_overlapping_frames(
+    document: &GraphDocument,
+    positions: &mut HashMap<String, (f64, f64)>,
+) {
+    if document.groups.len() < 2 {
+        return;
+    }
+    let mut working = document.clone();
+    for node in &mut working.nodes {
+        if let Some(&(x, y)) = positions.get(&node.id) {
+            node.x = x;
+            node.y = y;
+        }
+    }
+    let top_level: Vec<usize> =
+        (0..working.groups.len()).filter(|&idx| group_nesting_depth(idx, &working) == 0).collect();
+    if top_level.len() < 2 {
+        return;
+    }
+    let member_sets: Vec<HashSet<&str>> = top_level
+        .iter()
+        .map(|&idx| document.groups[idx].nodes.iter().map(String::as_str).collect())
+        .collect();
+
+    const MAX_PASSES: usize = 32;
+    for _ in 0..MAX_PASSES {
+        let mut moved = false;
+        let bounds: Vec<[f32; 4]> = top_level
+            .iter()
+            .map(|&idx| group_world_bounds(&working.groups[idx], &working))
+            .collect();
+        let mut deltas: Vec<[f64; 2]> = vec![[0.0, 0.0]; top_level.len()];
+        for a_i in 0..top_level.len() {
+            for b_i in (a_i + 1)..top_level.len() {
+                if !member_sets[a_i].is_disjoint(&member_sets[b_i]) {
+                    continue;
+                }
+                let a = bounds[a_i];
+                let b = bounds[b_i];
+                let overlap_x = (a[2].min(b[2]) - a[0].max(b[0])) + GROUP_GAP;
+                let overlap_y = (a[3].min(b[3]) - a[1].max(b[1])) + GROUP_GAP;
+                if overlap_x <= 0.5 || overlap_y <= 0.5 {
+                    continue;
+                }
+                moved = true;
+                if overlap_x <= overlap_y {
+                    let push = f64::from(overlap_x) * 0.5 + 0.5;
+                    let ax = f64::from(a[0] + a[2]) * 0.5;
+                    let bx = f64::from(b[0] + b[2]) * 0.5;
+                    if bx >= ax {
+                        deltas[a_i][0] -= push;
+                        deltas[b_i][0] += push;
+                    } else {
+                        deltas[a_i][0] += push;
+                        deltas[b_i][0] -= push;
+                    }
+                } else {
+                    let push = f64::from(overlap_y) * 0.5 + 0.5;
+                    let ay = f64::from(a[1] + a[3]) * 0.5;
+                    let by = f64::from(b[1] + b[3]) * 0.5;
+                    if by >= ay {
+                        deltas[a_i][1] -= push;
+                        deltas[b_i][1] += push;
+                    } else {
+                        deltas[a_i][1] += push;
+                        deltas[b_i][1] -= push;
+                    }
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+        for (slot, delta) in deltas.into_iter().enumerate() {
+            if delta[0].abs() < 1e-6 && delta[1].abs() < 1e-6 {
+                continue;
+            }
+            let g_idx = top_level[slot];
+            let member_ids: HashSet<String> = working.groups[g_idx].nodes.iter().cloned().collect();
+            for node in &mut working.nodes {
+                if member_ids.contains(&node.id) {
+                    node.x += delta[0];
+                    node.y += delta[1];
+                }
+            }
+            working.groups[g_idx].x += delta[0];
+            working.groups[g_idx].y += delta[1];
+        }
+    }
+    for node in &working.nodes {
+        positions.insert(node.id.clone(), (node.x, node.y));
+    }
+}
+
+fn group_screen_rect_from_world(
+    world: [f32; 4],
+    canvas: Rect,
+    pan: Vec2,
+    zoom: f32,
+) -> (Rect, Rect) {
+    let min = canvas.min + pan + Vec2::new(world[0], world[1]) * zoom;
+    let max = canvas.min + pan + Vec2::new(world[2], world[3]) * zoom;
+    let outer = Rect::from_min_max(min, max);
+    let header_h = (GROUP_HEADER_HEIGHT * zoom).min(outer.height());
+    let header = Rect::from_min_max(outer.min, Pos2::new(outer.max.x, outer.min.y + header_h));
+    (outer, header)
+}
+
+/// Compute a visual group's outer frame and top header bar in screen space
+/// using the exact same `node_rect` transform as cards, hit testing, and cables.
+pub fn group_rect(
+    group: &nodecraft_session::NodeGroup,
+    document: &GraphDocument,
+    canvas: Rect,
+    pan: Vec2,
+    zoom: f32,
+) -> (Rect, Rect) {
+    let world = group_world_bounds(group, document);
+    group_screen_rect_from_world(world, canvas, pan, zoom)
+}
+
+pub fn group_edit_button_rect(header: Rect, zoom: f32) -> Rect {
+    let w = (38.0 * zoom).min(header.width() * 0.4);
+    let h = (36.0 * zoom).min((header.height() - 6.0 * zoom).max(12.0));
+    let margin = 12.0 * zoom;
+    let right = header.max.x - margin;
+    let cy = header.center().y;
+    Rect::from_min_max(Pos2::new(right - w, cy - h * 0.5), Pos2::new(right, cy + h * 0.5))
+}
+
+/// Linear fade factor `[0.0, 1.0]` for a vertex at `x` inside `[fade_start_x, fade_end_x]`.
+fn frame_title_right_fade(x: f32, fade_start_x: f32, fade_end_x: f32) -> f32 {
+    if x <= fade_start_x {
+        1.0
+    } else if x >= fade_end_x || fade_end_x <= fade_start_x {
+        0.0
+    } else {
+        ((fade_end_x - x) / (fade_end_x - fade_start_x)).clamp(0.0, 1.0)
+    }
+}
+
+/// Paint a Frame title anchored at the top-left of its text metric inside the
+/// frame (never vertically clipped by a shrunken zoomed header) with a smooth
+/// per-vertex right-edge alpha fade whenever the title exceeds the frame width.
+fn paint_frame_title(
+    painter: &egui::Painter,
+    panel: Rect,
+    outer: Rect,
+    edit_rect: Rect,
+    zoom: f32,
+    title: &str,
+    color: Color32,
+) {
+    let font_size = (20.0 * zoom).clamp(10.0, 44.0);
+    let left_pad = (18.0 * zoom).clamp(6.0, 28.0);
+    let top_pad = (12.0 * zoom).clamp(4.0, 20.0);
+    let text_pos = Pos2::new(outer.min.x + left_pad, outer.min.y + top_pad);
+    let max_right = (edit_rect.min.x - (8.0 * zoom).clamp(4.0, 14.0)).max(text_pos.x);
+    let avail_w = (max_right - text_pos.x).max(0.0);
+    if avail_w <= 1.0 || outer.height() <= top_pad {
+        return;
+    }
+
+    let font_id = egui::FontId::proportional(font_size);
+    let galley = painter.layout_no_wrap(title.to_owned(), font_id.clone(), color);
+    // Clip to the full frame vertically (top-left metric reflow, no top/bottom slicing)
+    // and to `max_right` horizontally so the fade never overlaps the Edit button.
+    let clip =
+        Rect::from_min_max(Pos2::new(outer.min.x, outer.min.y), Pos2::new(max_right, outer.max.y))
+            .intersect(panel);
+    if !clip.is_positive() {
+        return;
+    }
+    let clipped = painter.with_clip_rect(clip);
+
+    if text_pos.x + galley.size().x <= max_right {
+        clipped.galley(text_pos, galley, color);
+        return;
+    }
+
+    let fade_w = (36.0 * zoom).clamp(18.0, 48.0).min(avail_w * 0.55);
+    let fade_start_x = (max_right - fade_w).max(text_pos.x);
+
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    let mut solid_end_byte = 0usize;
+    let mut started_fade = false;
+
+    for (char_idx, (byte_idx, ch)) in title.char_indices().enumerate() {
+        let x0 = text_pos.x + galley.pos_from_cursor(egui::text::CCursor::new(char_idx)).min.x;
+        let x1 = text_pos.x + galley.pos_from_cursor(egui::text::CCursor::new(char_idx + 1)).min.x;
+        if x0 >= max_right {
+            break;
+        }
+        let mid_x = 0.5 * (x0 + x1);
+        let factor = frame_title_right_fade(mid_x, fade_start_x, max_right);
+        if !started_fade && factor >= 0.999 {
+            solid_end_byte = byte_idx + ch.len_utf8();
+            continue;
+        }
+        if !started_fade {
+            if solid_end_byte > 0 {
+                job.append(
+                    &title[..solid_end_byte],
+                    0.0,
+                    egui::TextFormat::simple(font_id.clone(), color),
+                );
+            }
+            started_fade = true;
+        }
+        if factor > 0.01 {
+            job.append(
+                &title[byte_idx..byte_idx + ch.len_utf8()],
+                0.0,
+                egui::TextFormat::simple(font_id.clone(), color.gamma_multiply(factor)),
+            );
+        }
+    }
+    if !started_fade && solid_end_byte > 0 {
+        job.append(&title[..solid_end_byte], 0.0, egui::TextFormat::simple(font_id, color));
+    }
+
+    if !job.is_empty() {
+        let faded = painter.layout_job(job);
+        clipped.galley(text_pos, faded, color);
+    }
+}
+
+fn parse_group_color(hex: &str) -> Color32 {
+    let cleaned = hex.trim().trim_start_matches('#');
+    if cleaned.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&cleaned[0..2], 16),
+            u8::from_str_radix(&cleaned[2..4], 16),
+            u8::from_str_radix(&cleaned[4..6], 16),
+        )
+    {
+        return Color32::from_rgb(r, g, b);
+    }
+    Color32::from_rgb(59, 130, 246)
 }
 
 fn node_rect(node: &nodecraft_session::GraphNode, canvas: Rect, pan: Vec2, zoom: f32) -> Rect {
@@ -4806,6 +5671,216 @@ mod tests {
     }
 
     #[test]
+    fn group_rect_encompasses_members_using_shared_node_transform() {
+        let mut doc = GraphDocument::new("groups");
+        let mut a = node_of("solid", serde_json::json!({}));
+        a.id = "a".into();
+        doc.nodes.push(a);
+        let mut b = node_of("solid", serde_json::json!({}));
+        b.id = "b".into();
+        b.x = 240.0;
+        b.y = 140.0;
+        doc.nodes.push(b);
+        let group = nodecraft_session::NodeGroup {
+            id: "g1".into(),
+            name: "Hub".into(),
+            color: "#3b82f6".into(),
+            nodes: vec!["a".into(), "b".into()],
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 150.0,
+        };
+        doc.groups.push(group.clone());
+        let canvas = Rect::from_min_size(Pos2::new(40.0, 60.0), Vec2::new(800.0, 600.0));
+        let pan = Vec2::new(25.0, -15.0);
+        let zoom = 1.5;
+        let (outer, header) = group_rect(&group, &doc, canvas, pan, zoom);
+        let ra = node_bounds(&doc.nodes[0], canvas, pan, zoom);
+        let rb = node_bounds(&doc.nodes[1], canvas, pan, zoom);
+        assert!(outer.contains_rect(ra));
+        assert!(outer.contains_rect(rb));
+        assert!((ra.min.x - outer.min.x - GROUP_PAD_X * zoom).abs() < 1e-3);
+        assert!((outer.max.x - rb.max.x - GROUP_PAD_X * zoom).abs() < 1e-3);
+        assert!((header.height() - GROUP_HEADER_HEIGHT * zoom).abs() < 1e-3);
+        assert!((header.max.y + GROUP_PAD_TOP * zoom - ra.min.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn frame_entry_and_exit_use_full_node_bounds_not_center() {
+        let frame = [0.0, 0.0, 200.0, 150.0];
+        let mut wide = node_of("axis", serde_json::json!({}));
+        wide.x = 200.0 + f64::from(NODE_LEFT_PADDING) - 5.0;
+        wide.y = 20.0;
+        let bounds = node_bounds(&wide, Rect::ZERO, Vec2::ZERO, 1.0);
+        // Center is well outside the frame, yet the node's left edge overlaps it -> enters.
+        assert!(bounds.center().x > frame[2]);
+        assert_eq!(rect_distance_outside_rect(bounds, frame), 0.0);
+
+        // Moving the node so its left edge clears the frame by GROUP_DETACH_DISTANCE + 1 -> exits.
+        let outside = bounds.translate(Vec2::new(5.0 + GROUP_DETACH_DISTANCE + 1.0, 0.0));
+        assert!(rect_distance_outside_rect(outside, frame) > GROUP_DETACH_DISTANCE);
+        // Just inside the detach threshold -> still attached.
+        let still_close = bounds.translate(Vec2::new(5.0 + GROUP_DETACH_DISTANCE - 1.0, 0.0));
+        assert!(rect_distance_outside_rect(still_close, frame) < GROUP_DETACH_DISTANCE);
+    }
+
+    #[test]
+    fn multi_selection_joins_and_leaves_frame_via_union_bounding_box() {
+        let mut doc = GraphDocument::new("multi-sel");
+        let mut top = node_of("translate", serde_json::json!({}));
+        top.id = "top".into();
+        top.x = 20.0;
+        top.y = 140.0; // overlaps frame [0, 0, 220, 200]
+        let mut bottom = node_of("look", serde_json::json!({}));
+        bottom.id = "bottom".into();
+        bottom.x = 20.0;
+        bottom.y = 260.0; // below frame on its own
+        doc.nodes.push(top);
+        doc.nodes.push(bottom);
+
+        let frame = [0.0, 0.0, 220.0, 200.0];
+        let positions = vec![("top".into(), 20.0, 140.0), ("bottom".into(), 20.0, 260.0)];
+        let sel_box = selection_world_bounds(&doc, &positions).expect("selection bounds");
+        // Union box spans both nodes and touches the frame -> whole selection enters together.
+        assert_eq!(rect_distance_outside_rect(sel_box, frame), 0.0);
+        // Dragging both down until the top of the union box clears the frame by > GROUP_DETACH_DISTANCE -> whole selection leaves together.
+        let far_positions = vec![
+            ("top".into(), 20.0, f64::from(frame[3] + GROUP_DETACH_DISTANCE + 2.0)),
+            ("bottom".into(), 20.0, f64::from(frame[3] + GROUP_DETACH_DISTANCE + 122.0)),
+        ];
+        let far_box = selection_world_bounds(&doc, &far_positions).expect("far bounds");
+        assert!(rect_distance_outside_rect(far_box, frame) > GROUP_DETACH_DISTANCE);
+    }
+
+    #[test]
+    fn nested_frames_paint_children_in_front_and_pad_parent_header_above_child() {
+        let mut doc = GraphDocument::new("nested-frames");
+        for (id, x, y) in [("a", 0.0, 0.0), ("b", 220.0, 120.0), ("c", 420.0, 260.0)] {
+            let mut n = node_of("solid", serde_json::json!({}));
+            n.id = id.into();
+            n.x = x;
+            n.y = y;
+            doc.nodes.push(n);
+        }
+        // Deliberately insert deepest child first and outermost parent last to verify
+        // paint order is driven by nesting depth rather than Vec insertion order.
+        let leaf = nodecraft_session::NodeGroup {
+            id: "leaf".into(),
+            name: "Group 5".into(),
+            color: "#7c3aed".into(),
+            nodes: vec!["a".into()],
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 150.0,
+        };
+        let mid = nodecraft_session::NodeGroup {
+            id: "mid".into(),
+            name: "Sub Assembly".into(),
+            color: "#2563eb".into(),
+            nodes: vec!["a".into(), "b".into()],
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 150.0,
+        };
+        let root = nodecraft_session::NodeGroup {
+            id: "root".into(),
+            name: "Spinner Cone".into(),
+            color: "#475569".into(),
+            nodes: vec!["a".into(), "b".into(), "c".into()],
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 150.0,
+        };
+        doc.groups.push(leaf.clone());
+        doc.groups.push(mid.clone());
+        doc.groups.push(root.clone());
+
+        // Paint order must be outermost parent first (back) -> deepest child last (front).
+        let paint_ids: Vec<&str> =
+            groups_in_paint_order(&doc).iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(paint_ids, vec!["root", "mid", "leaf"]);
+
+        let canvas = Rect::from_min_size(Pos2::new(20.0, 30.0), Vec2::new(1000.0, 800.0));
+        let pan = Vec2::new(10.0, 15.0);
+        let zoom = 1.25;
+        let (root_outer, root_header) = group_rect(&root, &doc, canvas, pan, zoom);
+        let (mid_outer, mid_header) = group_rect(&mid, &doc, canvas, pan, zoom);
+        let (leaf_outer, leaf_header) = group_rect(&leaf, &doc, canvas, pan, zoom);
+
+        // Each parent must strictly enclose its child with full header + padding clearance
+        // so headers and titles can never overlap.
+        assert!(root_outer.contains_rect(mid_outer));
+        assert!(mid_outer.contains_rect(leaf_outer));
+        assert!(!root_header.intersects(mid_outer));
+        assert!(!mid_header.intersects(leaf_outer));
+        assert!(!root_header.intersects(mid_header));
+        assert!(!mid_header.intersects(leaf_header));
+        assert!((mid_outer.min.y - root_header.max.y - GROUP_PAD_TOP * zoom).abs() < 1e-3);
+        assert!((leaf_outer.min.y - mid_header.max.y - GROUP_PAD_TOP * zoom).abs() < 1e-3);
+        assert!((mid_outer.min.x - root_outer.min.x - GROUP_PAD_X * zoom).abs() < 1e-3);
+        assert!((leaf_outer.min.x - mid_outer.min.x - GROUP_PAD_X * zoom).abs() < 1e-3);
+    }
+
+    #[test]
+    fn separate_overlapping_frames_clears_wide_multiport_nodes() {
+        let mut doc = GraphDocument::new("frame-overlap");
+        let mut hole = node_of("hole", serde_json::json!({ "style": "counterbore" }));
+        hole.id = "hub_bolts".into();
+        hole.x = 380.0;
+        hole.y = 360.0;
+        let mut blade = node_of("sweep", serde_json::json!({}));
+        blade.id = "blade_sweep".into();
+        blade.x = 580.0;
+        blade.y = 360.0;
+        doc.nodes.push(hole);
+        doc.nodes.push(blade);
+        doc.groups.push(nodecraft_session::NodeGroup {
+            id: "f-hub".into(),
+            name: "Hub & Bolt Flange".into(),
+            color: "#3b82f6".into(),
+            nodes: vec!["hub_bolts".into()],
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 150.0,
+        });
+        doc.groups.push(nodecraft_session::NodeGroup {
+            id: "f-blades".into(),
+            name: "Main Impeller Blades".into(),
+            color: "#0ea5e9".into(),
+            nodes: vec!["blade_sweep".into()],
+            x: 0.0,
+            y: 0.0,
+            width: 200.0,
+            height: 150.0,
+        });
+
+        // Initially the wide `hole` card makes `f-hub` overlap `f-blades`.
+        let before_hub = group_world_bounds(&doc.groups[0], &doc);
+        let before_blades = group_world_bounds(&doc.groups[1], &doc);
+        assert!(before_hub[2] > before_blades[0], "fixture should overlap before separation");
+
+        let mut positions: HashMap<String, (f64, f64)> =
+            doc.nodes.iter().map(|n| (n.id.clone(), (n.x, n.y))).collect();
+        separate_overlapping_frames(&doc, &mut positions);
+        for node in &mut doc.nodes {
+            let (x, y) = positions[&node.id];
+            node.x = x;
+            node.y = y;
+        }
+        let after_hub = group_world_bounds(&doc.groups[0], &doc);
+        let after_blades = group_world_bounds(&doc.groups[1], &doc);
+        assert!(
+            after_blades[0] >= after_hub[2] + GROUP_GAP - 1.0,
+            "frames must be separated by at least GROUP_GAP: hub={after_hub:?} blades={after_blades:?}"
+        );
+    }
+
+    #[test]
     fn card_labels_icons_and_hit_tests_share_one_transform() {
         let canvas = Rect::from_min_size(Pos2::new(17.0, 29.0), Vec2::new(640.0, 480.0));
         let pan = Vec2::new(3.5, -7.25);
@@ -5291,6 +6366,7 @@ mod tests {
                 nodes: vec![node.clone()],
                 connections: Vec::new(),
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -5551,7 +6627,7 @@ mod tests {
         let mut translate = node_at(0.0, 0.0);
         translate.node_type = "translate".into();
         let inputs = node_inputs(&translate);
-        assert_eq!(inputs.len(), 7);
+        assert_eq!(inputs.len(), 8);
         let width = node_width(&translate);
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, NODE_HEIGHT));
         let xs: Vec<f32> =
@@ -5559,6 +6635,29 @@ mod tests {
         assert!(xs.windows(2).all(|pair| pair[1] > pair[0]));
         assert!(xs.first().is_some_and(|x| *x > rect.min.x));
         assert!(xs.last().is_some_and(|x| *x < rect.max.x));
+    }
+
+    #[test]
+    fn contract_driven_node_inputs_expose_geometry_ports_and_numeric_fields() {
+        let offsetfaces = node_of("offsetfaces", serde_json::json!({}));
+        assert_eq!(node_inputs(&offsetfaces).as_ref(), &["shape", "distance"]);
+        assert!(!inlet_is_data(&offsetfaces, "shape"));
+        assert!(inlet_is_data(&offsetfaces, "distance"));
+
+        let shell = node_of("shell", serde_json::json!({}));
+        assert_eq!(node_inputs(&shell).as_ref(), &["shape", "thickness"]);
+
+        let loft = node_of("loft", serde_json::json!({}));
+        assert_eq!(node_inputs(&loft).as_ref(), &["bottom", "top", "ruled"]);
+
+        let cylinder = node_of("solid", serde_json::json!({"primitiveType": "cylinder"}));
+        assert_eq!(node_inputs(&cylinder).as_ref(), &["radius", "height"]);
+
+        let torus = node_of("primitive", serde_json::json!({"primitiveType": "partialTorus"}));
+        assert_eq!(
+            node_inputs(&torus).as_ref(),
+            &["majorRadius", "minorRadius", "startAngle", "endAngle"]
+        );
     }
 
     fn node_of(node_type: &str, values: serde_json::Value) -> nodecraft_session::GraphNode {
@@ -5588,7 +6687,7 @@ mod tests {
             ("fillet", serde_json::json!({}), "fillet", "Fillet"),
             ("look", serde_json::json!({}), "look", "Look"),
             ("shell", serde_json::json!({}), "shell", "Shell"),
-            ("offsetfaces", serde_json::json!({}), "offsetfaces", "Node"),
+            ("offsetfaces", serde_json::json!({}), "offsetfaces", "Offset Faces"),
             ("translate", serde_json::json!({}), "translate", "Transform"),
             ("mirror", serde_json::json!({}), "mirror", "Mirror"),
             ("combine", serde_json::json!({}), "combine", "Combine to Part"),
@@ -5701,5 +6800,14 @@ mod tests {
         ));
         assert!(editor.resize_start.is_none());
         assert!((editor.width - (start_width + 80.0)).abs() < 1.0e-3);
+    }
+
+    #[test]
+    fn frame_title_right_fade_ramps_smoothly_across_right_margin() {
+        assert_eq!(frame_title_right_fade(50.0, 100.0, 140.0), 1.0);
+        assert_eq!(frame_title_right_fade(100.0, 100.0, 140.0), 1.0);
+        assert!((frame_title_right_fade(120.0, 100.0, 140.0) - 0.5).abs() < 1.0e-6);
+        assert_eq!(frame_title_right_fade(140.0, 100.0, 140.0), 0.0);
+        assert_eq!(frame_title_right_fade(180.0, 100.0, 140.0), 0.0);
     }
 }

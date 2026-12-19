@@ -81,6 +81,8 @@ pub struct Node {
     pub node_type: String,
     #[serde(default)]
     pub values: serde_json::Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub expressions: BTreeMap<String, String>,
     #[serde(default)]
     pub suppressed: bool,
     #[serde(default)]

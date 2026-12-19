@@ -110,6 +110,7 @@ mod tests {
                 }],
                 connections: Vec::<GraphConnection>::new(),
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -159,6 +160,7 @@ mod tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let linked = BTreeMap::new();
         let mut cache = FlatGraphCache::new();

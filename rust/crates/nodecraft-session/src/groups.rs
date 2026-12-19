@@ -359,6 +359,7 @@ fn migrate_graph_nodes(
             },
             nodes: child_nodes,
             connections: payload.connections,
+            groups: Vec::new(),
         });
         node.node_type = "graph".to_owned();
         let interface_inputs: Vec<String> =
@@ -471,6 +472,7 @@ pub fn resize_definition_interface(
             },
             nodes: edit.nodes,
             connections: edit.connections,
+            groups: Vec::new(),
         },
         removed_inputs: edit.removed_inputs,
         removed_outputs: edit.removed_outputs,
@@ -554,6 +556,7 @@ fn expand_groups_at(
                 .collect(),
             connections: Vec::new(),
             interface: GraphInterface::default(),
+            groups: Vec::new(),
         },
         definitions: Vec::new(),
         ingested_sources: Vec::new(),
@@ -652,6 +655,7 @@ fn expand_groups_at(
                     nodes: child_nodes,
                     connections: child_connections,
                     interface: GraphInterface::default(),
+                    groups: Vec::new(),
                 },
                 definitions: child_definitions,
                 ingested_sources: Vec::new(),
@@ -881,6 +885,7 @@ mod tests {
                     connection("g", "after", "shape", "shape"),
                 ],
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -932,6 +937,7 @@ mod tests {
                     connection("g", "after", "shape", "shape"),
                 ],
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -980,6 +986,7 @@ mod tests {
                 nodes: vec![node("box", "primitive", json!({})), node("g", "group", outer)],
                 connections: vec![connection("box", "g", "shape", "shape")],
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -1093,6 +1100,7 @@ mod interface_tests {
                     connection("g", "after", "shape", "shape"),
                 ],
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -1128,6 +1136,7 @@ mod interface_tests {
                 node("out", "groupoutput", json!({"ports":["shape"]})),
             ],
             connections: vec![connection("in", "out", "shape", "shape")],
+            groups: Vec::new(),
         };
         let edit = resize_definition_interface(&definition, 3, 2).expect("resize");
         assert_eq!(edit.definition.interface.inputs, vec!["shape", "shape2", "shape3"]);
@@ -1267,6 +1276,7 @@ mod migration_tests {
             interface: GraphInterface::default(),
             nodes: vec![graph_node("box", "solid", json!({"primitiveType":"box"}))],
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         let outer = GraphDefinition {
             id: "outer".into(),
@@ -1275,6 +1285,7 @@ mod migration_tests {
             interface: GraphInterface::default(),
             nodes: vec![graph_node("nested", "graph", json!({"definition":"inner"}))],
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         let mut document = GraphDocument::new("nested-definitions");
         document.definitions = vec![inner, outer];
@@ -1303,6 +1314,7 @@ mod migration_tests {
                 input: "shape".into(),
                 out: "shape".into(),
             }],
+            groups: Vec::new(),
         };
         let mut document = GraphDocument::new("pass-root");
         document.definitions.push(definition);

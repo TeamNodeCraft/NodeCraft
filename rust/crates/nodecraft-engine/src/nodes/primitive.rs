@@ -64,7 +64,7 @@ pub(crate) fn primitive_brep(node: &Node) -> Result<Brep, String> {
         Frame::new(Point3::new(x, y, z), Vec3::Z, Vec3::X)
             .ok_or_else(|| "invalid primitive frame".to_owned())
     };
-    match kind {
+    let mut brep = match kind {
         "box" => {
             let (length, width, height) = (number("length")?, number("width")?, number("height")?);
             let frame = frame_at(-length / 2.0, -width / 2.0, -height / 2.0)?;
@@ -76,7 +76,7 @@ pub(crate) fn primitive_brep(node: &Node) -> Result<Brep, String> {
                 )
             })
             .map_err(|error| error.to_string())?;
-            Ok(Brep::new(made.body))
+            Brep::new(made.body)
         }
         "cylinder" => {
             let (radius, height) = (number("radius")?, number("height")?);
@@ -85,7 +85,7 @@ pub(crate) fn primitive_brep(node: &Node) -> Result<Brep, String> {
                 scx_make::cylinder(&frame, Length::from_mm(radius), Length::from_mm(height), cx)
             })
             .map_err(|error| error.to_string())?;
-            Ok(Brep::new(made.body))
+            Brep::new(made.body)
         }
         "cone" => {
             let (base, top, height) =
@@ -100,7 +100,7 @@ pub(crate) fn primitive_brep(node: &Node) -> Result<Brep, String> {
                 )
             })
             .map_err(|error| error.to_string())?;
-            Ok(Brep::new(made.body))
+            Brep::new(made.body)
         }
         "sphere" | "sphereNoPole" => {
             let radius = if kind == "sphereNoPole" {
@@ -110,27 +110,27 @@ pub(crate) fn primitive_brep(node: &Node) -> Result<Brep, String> {
             };
             let made = with_cx(|cx| scx_make::sphere(&Frame::WORLD, Length::from_mm(radius), cx))
                 .map_err(|error| error.to_string())?;
-            Ok(Brep::new(made.body))
+            Brep::new(made.body)
         }
         "partialSphere" => {
             let radius = number("radius")?;
             let made = with_cx(|cx| scx_make::sphere(&Frame::WORLD, Length::from_mm(radius), cx))
                 .map_err(|error| error.to_string())?;
-            Ok(Brep::new(made.body))
+            Brep::new(made.body)
         }
         "wedge" => nodecraft_wedge::wedge_body(
             number("length")?,
             number("width")?,
             number("height")?,
             number("topLength")?,
-        ),
+        )?,
         "torus" | "partialTorus" => {
             let (major, minor) = (number("majorRadius")?, number("minorRadius")?);
             let made = with_cx(|cx| {
                 scx_make::torus(&Frame::WORLD, Length::from_mm(major), Length::from_mm(minor), cx)
             })
             .map_err(|error| error.to_string())?;
-            Ok(Brep::new(made.body))
+            Brep::new(made.body)
         }
         "pyramid" => {
             let (length, height) = (number("length")?, number("height")?);
@@ -148,10 +148,29 @@ pub(crate) fn primitive_brep(node: &Node) -> Result<Brep, String> {
                 &[&[0, 3, 2, 1], &[0, 1, 4], &[1, 2, 4], &[2, 3, 4], &[3, 0, 4]];
             let made = with_cx(|cx| scx_make::polyhedron(&corners, rings, cx))
                 .map_err(|error| error.to_string())?;
-            Ok(Brep::new(made.body))
+            Brep::new(made.body)
         }
-        other => Err(format!("primitive {other:?} has no exact closed-solid BRep")),
+        other => return Err(format!("primitive {other:?} has no exact closed-solid BRep")),
+    };
+    if nodecraft_node_contract::resolve_choice("primitive", &node.values, "anchor").as_deref()
+        == Some("base")
+        && let Some((lo, _hi)) = brep.bounds()
+        && lo[2].is_finite()
+        && lo[2] != 0.0
+    {
+        let doc = nodecraft_kernel_profile::document();
+        let affine = nodecraft_solidcore::scx_num::math::Affine::from_axes(
+            Vec3::X,
+            Vec3::Y,
+            Vec3::Z,
+            Point3::new(0.0, 0.0, -lo[2]),
+        );
+        let mut draft = brep.inner().edit();
+        draft.transform(&affine, &doc).map_err(|error| error.to_string())?;
+        let (shifted, _) = draft.finish(&doc).map_err(|error| error.to_string())?;
+        brep = brep.with_inner(shifted);
     }
+    Ok(brep)
 }
 
 /// Alias kept for callers that previously passed an engine-owned kernel.
@@ -206,6 +225,80 @@ mod tests {
             let half = expected / 2.0;
             assert!((min[axis] + half).abs() < 1.0e-6, "min[{axis}] = {}", min[axis]);
             assert!((max[axis] - half).abs() < 1.0e-6, "max[{axis}] = {}", max[axis]);
+        }
+    }
+
+    #[test]
+    fn solid_anchor_base_places_cylinder_box_cone_sphere_on_z_zero() {
+        let eval_bounds = |values: serde_json::Value| -> ([f64; 3], [f64; 3]) {
+            let req: Request = serde_json::from_value(serde_json::json!({
+                "requestId": 1, "targets": ["p"], "meshTargets": [], "binaryMesh": false,
+                "nodes": [
+                    {"id": "p", "type": "solid", "cache": {"key": "p"}, "values": values}
+                ],
+                "connections": []
+            }))
+            .expect("primitive request");
+            let output = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            let part = output.exact_parts.get("p").expect("primitive exact part");
+            part.bodies[0].brep.bounds().expect("primitive bounds")
+        };
+
+        let cases = [
+            (
+                "box",
+                serde_json::json!({"primitiveType": "box", "length": 40.0, "width": 30.0, "height": 20.0}),
+                20.0,
+            ),
+            (
+                "cylinder",
+                serde_json::json!({"primitiveType": "cylinder", "radius": 10.0, "height": 30.0}),
+                30.0,
+            ),
+            (
+                "cone",
+                serde_json::json!({"primitiveType": "cone", "bottomRadius": 12.0, "topRadius": 4.0, "height": 25.0}),
+                25.0,
+            ),
+            ("sphere", serde_json::json!({"primitiveType": "sphere", "radius": 15.0}), 30.0),
+            (
+                "torus",
+                serde_json::json!({"primitiveType": "torus", "majorRadius": 15.0, "minorRadius": 5.0}),
+                10.0,
+            ),
+        ];
+
+        for (label, base_values, expected_height) in cases {
+            let (center_min, center_max) = eval_bounds(base_values.clone());
+            let half = expected_height * 0.5;
+            assert!(
+                (center_min[2] + half).abs() < 1.0e-4,
+                "{label} default center min.z = {}, expected {}",
+                center_min[2],
+                -half
+            );
+            assert!(
+                (center_max[2] - half).abs() < 1.0e-4,
+                "{label} default center max.z = {}, expected {}",
+                center_max[2],
+                half
+            );
+
+            let mut based = base_values;
+            based.as_object_mut().unwrap().insert("anchor".into(), serde_json::json!("base"));
+            let (base_min, base_max) = eval_bounds(based);
+            assert!(
+                base_min[2].abs() < 1.0e-4,
+                "{label} anchor=base min.z = {}, expected 0.0",
+                base_min[2]
+            );
+            assert!(
+                (base_max[2] - expected_height).abs() < 1.0e-4,
+                "{label} anchor=base max.z = {}, expected {}",
+                base_max[2],
+                expected_height
+            );
         }
     }
 }

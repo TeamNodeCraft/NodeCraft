@@ -23,6 +23,8 @@ pub struct PlanInstance {
     pub plan: Arc<nodecraft_layers::tess::TessPlan>,
     /// sRGB colour by B-rep face index, from the display mesh's face groups.
     pub face_colors: Vec<[f32; 3]>,
+    /// Optional per-body PBR material override (`[roughness, metallic]`).
+    pub material: Option<[f32; 2]>,
     /// Stable identity of this body *instance*, used to seed face colours.
     ///
     /// This is [`body_instance_id`] of the body's provenance key plus an
@@ -383,7 +385,9 @@ pub fn mesh_brep(
             key: BodyKey::new(std::sync::Arc::as_ptr(brep) as u64, 0),
             brep: std::sync::Arc::clone(brep),
             placement: Placement::identity(),
+            material: None,
         }],
+        datums: Vec::new(),
     };
     mesh_part(&part, quality, cache).map(|display| display.mesh)
 }
@@ -708,6 +712,7 @@ pub fn plan_part_with_qualities(
             target: String::new(),
             plan: cached.plan,
             face_colors,
+            material: body.material,
             body: body_ids[body_index],
             placement: body.placement.clone(),
             edge_ids: std::sync::Arc::from(cached.edge_ids),
@@ -830,6 +835,7 @@ fn mesh_part_impl(
             target: String::new(),
             plan: std::sync::Arc::clone(&display.plan),
             face_colors: face_colors_by_index(&display.mesh),
+            material: body.material,
             body: body_ids[body_index],
             placement: body.placement.clone(),
             edge_ids: std::sync::Arc::from(display.plan_edge_ids.clone()),
@@ -872,6 +878,7 @@ fn blend_feature_plan(
         target: "feature".into(),
         plan: std::sync::Arc::new(filtered),
         face_colors: Vec::new(),
+        material: None,
         body,
         placement: placement.clone(),
         edge_ids: std::sync::Arc::from(Vec::new()),
@@ -983,6 +990,7 @@ mod tests {
                 key: BodyKey::new(0, 0),
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
+                material: None,
             }],
         };
         let path = std::env::temp_dir().join("nodecraft-display-export-test.step");
@@ -1002,6 +1010,7 @@ mod tests {
                 key: BodyKey::new(0, 0),
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
+                material: None,
             }],
         };
         let mut cache = PlanCache::new(8);
@@ -1019,6 +1028,7 @@ mod tests {
                 key: BodyKey::new(0, 0),
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
+                material: None,
             }],
         };
         let mut cache = PlanCache::new(4);
@@ -1040,6 +1050,7 @@ mod tests {
                 key: BodyKey::new(0, 0),
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
+                material: None,
             }],
         };
         let mut cache = PlanCache::new(4);
@@ -1060,6 +1071,7 @@ mod tests {
                     key,
                     brep: std::sync::Arc::clone(&brep),
                     placement: Placement::identity(),
+                    material: None,
                 })
                 .collect(),
         };
@@ -1095,11 +1107,17 @@ mod tests {
         let coarse = BodyKey::new(2, 0);
         let part = ExactPart {
             bodies: vec![
-                ExactBody { key: fine, brep: Arc::clone(&brep), placement: Placement::identity() },
+                ExactBody {
+                    key: fine,
+                    brep: Arc::clone(&brep),
+                    placement: Placement::identity(),
+                    material: None,
+                },
                 ExactBody {
                     key: coarse,
                     brep: Arc::clone(&brep),
                     placement: Placement::identity(),
+                    material: None,
                 },
             ],
         };
@@ -1163,6 +1181,7 @@ mod tests {
                 key: BodyKey::new(4, 0),
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
+                material: None,
             }],
         };
         let mut cache = PlanCache::new(4);
@@ -1196,6 +1215,7 @@ mod tests {
                 key: BodyKey::new(3, 0),
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
+                material: None,
             }],
         };
         let mut cache = PlanCache::new(4);

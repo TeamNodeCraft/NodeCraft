@@ -502,21 +502,229 @@ fn parse_display_face(name: &str) -> Option<(u32, u32)> {
     }
 }
 
+pub(crate) const SHADOW_MAP_SIZE: u32 = 2048;
+
+/// Shared normalized studio key-light direction (pointing from the model toward
+/// the key light). Classic 3/4 upper-front-left angle relative to the viewport
+/// Iso view (`yaw = +45°`, `pitch = 35.26°`): ~37° elevation, casting clean
+/// diagonal shadows across the XY floor.
+///
+/// Both `shadow_matrix_for_bounds` and `OBJECT_FRAGMENT_SHADER` (via
+/// `ObjectUniforms::key_light`) read this single constant so highlights and
+/// shadows match 1:1.
+pub(crate) const STUDIO_KEY_LIGHT_DIR: [f32; 3] = {
+    // Exact unit vector for normalize(-0.80, 0.05, 0.60).
+    let inv_len = 0.998_752_34_f32;
+    [-0.80 * inv_len, 0.05 * inv_len, 0.60 * inv_len]
+};
+
+/// Key light radiant intensity paired with [`STUDIO_KEY_LIGHT_DIR`].
+pub(crate) const STUDIO_KEY_LIGHT_INTENSITY: f32 = 2.8;
+
+/// `[dir.x, dir.y, dir.z, intensity]` uniform payload for the studio key light.
+pub(crate) fn default_key_light() -> [f32; 4] {
+    [
+        STUDIO_KEY_LIGHT_DIR[0],
+        STUDIO_KEY_LIGHT_DIR[1],
+        STUDIO_KEY_LIGHT_DIR[2],
+        STUDIO_KEY_LIGHT_INTENSITY,
+    ]
+}
+
+/// Shared 9-tap Vogel-disk PCF shadow sampler used by both the PBR object
+/// fragment shader and the ground shadow catcher so shadow softness stays
+/// identical across model faces and the studio floor.
+const VOGEL_PCF_WGSL: &str = r#"
+fn vogel_pcf_shadow(
+    shadow_map: texture_depth_2d,
+    shadow_sampler: sampler_comparison,
+    uv: vec2<f32>,
+    depth: f32,
+    frag_xy: vec2<f32>,
+    radius: f32,
+) -> f32 {
+    // Per-pixel Interleaved Gradient Noise rotation turns a 9-tap Vogel disk
+    // with hardware bilinear PCF into silky, banding-free soft penumbrae.
+    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let ca = cos(angle);
+    let sa = sin(angle);
+    let taps = array<vec2<f32>, 9>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(0.38, 0.0),
+        vec2<f32>(-0.28, 0.42),
+        vec2<f32>(-0.14, -0.58),
+        vec2<f32>(0.64, -0.24),
+        vec2<f32>(-0.74, -0.18),
+        vec2<f32>(0.22, 0.80),
+        vec2<f32>(0.76, 0.56),
+        vec2<f32>(-0.56, 0.78),
+    );
+    var sum = 0.0;
+    for (var i = 0u; i < 9u; i += 1u) {
+        let p = taps[i];
+        let rot = vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+        sum += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rot * radius, depth);
+    }
+    return sum * (1.0 / 9.0);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct ObjectUniforms {
     view_proj: [[f32; 4]; 4],
     back: [f32; 4],
     eye: [f32; 4],
-    // x = object alpha, yzw reserved.
+    // x = object alpha, y = zebra, z = roughness, w = metallic.
     params: [f32; 4],
     /// Interactive placement applied after the per-instance model matrix.
     extra_model: [[f32; 4]; 4],
+    /// Orthographic light-space view-projection matrix for the key light shadow map.
+    shadow_view_proj: [[f32; 4]; 4],
+    // x = enabled (1/0), y = normal bias in world units, z = 1/SHADOW_MAP_SIZE, w = strength.
+    shadow_params: [f32; 4],
+    // xyz = normalized STUDIO_KEY_LIGHT_DIR, w = STUDIO_KEY_LIGHT_INTENSITY.
+    key_light: [f32; 4],
+    // x = direct_intensity, y = ambient_intensity, z = IBL_MAX_MIP, w = unused.
+    light_params: [f32; 4],
+    // Section clip plane `[nx, ny, nz, d]`; zero disables clipping.
+    clip_plane: [f32; 4],
+}
+
+/// Depth-only shadow pass shader for instanced plan geometry (with section clip support).
+pub(crate) const PLAN_SHADOW_SHADER: &str = r#"
+struct U {
+    view_proj: mat4x4<f32>,
+    back: vec4<f32>,
+    eye: vec4<f32>,
+    params: vec4<f32>,
+    extra_model: mat4x4<f32>,
+    shadow_view_proj: mat4x4<f32>,
+    shadow_params: vec4<f32>,
+    key_light: vec4<f32>,
+    light_params: vec4<f32>,
+    clip_plane: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+struct In {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(3) model_0: vec4<f32>,
+    @location(4) model_1: vec4<f32>,
+    @location(5) model_2: vec4<f32>,
+    @location(6) model_3: vec4<f32>,
+    @location(7) normal_0: vec4<f32>,
+    @location(8) normal_1: vec4<f32>,
+    @location(9) normal_2: vec4<f32>,
+    @location(10) normal_3: vec4<f32>,
+    @location(11) instance_material: vec4<f32>,
+};
+
+struct ShadowOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+};
+
+@vertex
+fn vs(in: In) -> ShadowOut {
+    let model = u.extra_model * mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
+    let world = model * vec4<f32>(in.position, 1.0);
+    var out: ShadowOut;
+    out.position = u.shadow_view_proj * world;
+    out.world = world.xyz;
+    return out;
+}
+
+@fragment
+fn fs_shadow(in: ShadowOut) {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
+}
+"#;
+
+/// Build a texel-snapped orthographic light view-projection matrix matching
+/// [`STUDIO_KEY_LIGHT_DIR`] tightly fitted to `bounds`.
+/// Returns `(light_view_proj, normal_bias)`.
+pub(crate) fn shadow_matrix_for_bounds(
+    min: [f64; 3],
+    max: [f64; 3],
+    map_size: u32,
+) -> ([[f32; 4]; 4], f32) {
+    let valid = min.iter().chain(max.iter()).all(|v| v.is_finite())
+        && min[0] <= max[0]
+        && min[1] <= max[1]
+        && min[2] <= max[2];
+    let (center, radius) = if valid {
+        let c = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
+        let dx = max[0] - min[0];
+        let dy = max[1] - min[1];
+        let dz = max[2] - min[2];
+        let r = ((dx * dx + dy * dy + dz * dz).sqrt() * 0.5).max(1.0);
+        (c, r)
+    } else {
+        ([0.0, 0.0, 0.0], 50.0)
+    };
+    // Shared key light direction used identically by OBJECT_FRAGMENT_SHADER.
+    let l_raw = [
+        f64::from(STUDIO_KEY_LIGHT_DIR[0]),
+        f64::from(STUDIO_KEY_LIGHT_DIR[1]),
+        f64::from(STUDIO_KEY_LIGHT_DIR[2]),
+    ];
+    let l_len = (l_raw[0] * l_raw[0] + l_raw[1] * l_raw[1] + l_raw[2] * l_raw[2]).sqrt();
+    let l = [l_raw[0] / l_len, l_raw[1] / l_len, l_raw[2] / l_len];
+    // Orthonormal light basis: +Z points toward the light (right-handed look_at).
+    let world_up = [0.0_f64, 0.0, 1.0];
+    let cross = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] };
+    let norm = |a: [f64; 3]| -> [f64; 3] {
+        let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12);
+        [a[0] / len, a[1] / len, a[2] / len]
+    };
+    let right = norm(cross(world_up, l));
+    let up = cross(l, right);
+
+    let extent = radius * 1.18;
+    let texel = (2.0 * extent) / f64::from(map_size.max(1));
+    // Texel-snap the light-space center to eliminate shadow shimmer on orbit/pan.
+    let cx = (dot(right, center) / texel).round() * texel;
+    let cy = (dot(up, center) / texel).round() * texel;
+    let cz = dot(l, center);
+
+    // Orthographic projection mapping light-space:
+    //   x in [cx - extent, cx + extent] -> [-1, 1]
+    //   y in [cy - extent, cy + extent] -> [-1, 1]
+    //   z_from_light = (cz + depth_extent) - dot(l, p) in [0, 2 * depth_extent] -> [0, 1]
+    let depth_extent = radius * 2.2;
+    let inv_e = 1.0 / extent;
+    let inv_d = 1.0 / (2.0 * depth_extent);
+
+    // Column-major 4x4 matrix (WGSL mat4x4<f32> layout).
+    let col0 = [(right[0] * inv_e) as f32, (up[0] * inv_e) as f32, (-l[0] * inv_d) as f32, 0.0];
+    let col1 = [(right[1] * inv_e) as f32, (up[1] * inv_e) as f32, (-l[1] * inv_d) as f32, 0.0];
+    let col2 = [(right[2] * inv_e) as f32, (up[2] * inv_e) as f32, (-l[2] * inv_d) as f32, 0.0];
+    let col3 =
+        [(-cx * inv_e) as f32, (-cy * inv_e) as f32, ((cz + depth_extent) * inv_d) as f32, 1.0];
+    let normal_bias = (texel * 1.8) as f32;
+    ([col0, col1, col2, col3], normal_bias)
 }
 
 impl ObjectUniforms {
     pub(crate) fn with_extra(&self, extra_model: [[f32; 4]; 4]) -> Self {
         Self { extra_model, ..*self }
+    }
+
+    pub(crate) fn with_shadow_view_proj(&self, shadow_view_proj: [[f32; 4]; 4]) -> Self {
+        Self { shadow_view_proj, ..*self }
+    }
+
+    pub(crate) fn clip_plane(&self) -> [f32; 4] {
+        self.clip_plane
     }
 
     pub(crate) fn view_proj(&self) -> [[f32; 4]; 4] {
@@ -539,8 +747,18 @@ struct U {
     eye: vec4<f32>,
     params: vec4<f32>,
     extra_model: mat4x4<f32>,
+    shadow_view_proj: mat4x4<f32>,
+    shadow_params: vec4<f32>,
+    key_light: vec4<f32>,
+    light_params: vec4<f32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var env_cube: texture_cube<f32>;
+@group(0) @binding(4) var brdf_lut: texture_2d<f32>;
+@group(0) @binding(5) var ibl_sampler: sampler;
 
 struct In {
     @location(0) position: vec3<f32>,
@@ -557,7 +775,8 @@ struct In {
     @location(8) normal_1: vec4<f32>,
     @location(9) normal_2: vec4<f32>,
     @location(10) normal_3: vec4<f32>,
-    @location(11) instance_alpha: f32,
+    // x = alpha, y = roughness, z = metallic, w = has_material (1/0).
+    @location(11) instance_material: vec4<f32>,
 };
 struct Out {
     @builtin(position) position: vec4<f32>,
@@ -565,6 +784,7 @@ struct Out {
     @location(1) world: vec3<f32>,
     @location(2) colour: vec3<f32>,
     @location(3) alpha: f32,
+    @location(4) material: vec4<f32>,
 };
 
 @vertex
@@ -577,7 +797,8 @@ fn vs(in: In) -> Out {
     out.normal = (normal_matrix * vec4<f32>(in.normal, 0.0)).xyz;
     out.world = world.xyz;
     out.colour = in.colour;
-    out.alpha = in.instance_alpha;
+    out.alpha = in.instance_material.x;
+    out.material = in.instance_material;
     return out;
 }
 "#;
@@ -592,8 +813,18 @@ struct U {
     eye: vec4<f32>,
     params: vec4<f32>,
     extra_model: mat4x4<f32>,
+    shadow_view_proj: mat4x4<f32>,
+    shadow_params: vec4<f32>,
+    key_light: vec4<f32>,
+    light_params: vec4<f32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var env_cube: texture_cube<f32>;
+@group(0) @binding(4) var brdf_lut: texture_2d<f32>;
+@group(0) @binding(5) var ibl_sampler: sampler;
 @group(1) @binding(0) var<storage, read> colours: array<vec4<f32>>;
 @group(1) @binding(1) var<storage, read> body_offsets: array<u32>;
 
@@ -611,7 +842,8 @@ struct In {
     @location(8) normal_1: vec4<f32>,
     @location(9) normal_2: vec4<f32>,
     @location(10) normal_3: vec4<f32>,
-    @location(11) instance_alpha: f32,
+    // x = alpha, y = roughness, z = metallic, w = has_material (1/0).
+    @location(11) instance_material: vec4<f32>,
     @location(12) body: u32,
 };
 struct Out {
@@ -620,6 +852,7 @@ struct Out {
     @location(1) world: vec3<f32>,
     @location(2) colour: vec3<f32>,
     @location(3) alpha: f32,
+    @location(4) material: vec4<f32>,
 };
 
 @vertex
@@ -636,12 +869,25 @@ fn vs(in: In) -> Out {
     // index is always in range (a missing face id is 0, i.e. face 0).
     let face = in.face_id & 0xFFFFFu;
     out.colour = colours[body_offsets[in.body] + face].rgb;
-    out.alpha = in.instance_alpha;
+    out.alpha = in.instance_material.x;
+    out.material = in.instance_material;
     return out;
 }
 "#;
 
 const OBJECT_FRAGMENT_SHADER: &str = r#"
+// Exact IEC 61966-2-1 sRGB -> linear decode (inverse of `encode`).
+// Every colour source (Look hex, face palette, STEP, DEFAULT_FACE_COLOUR) is
+// authored in sRGB and decoded once here before linear PBR shading.
+fn decode_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(
+        clamped / 12.92,
+        pow((clamped + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+        clamped > vec3<f32>(0.04045),
+    );
+}
+
 fn encode(c: vec3<f32>) -> vec3<f32> {
     return select(c * 12.92, 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), c > vec3<f32>(0.0031308));
 }
@@ -665,6 +911,11 @@ fn geometry_schlick_ggx(nv: f32, roughness: f32) -> f32 {
 
 fn fresnel_schlick(cosine: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
+}
+
+fn fresnel_schlick_roughness(cosine: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let max_f = max(vec3<f32>(1.0 - roughness), f0);
+    return f0 + (max_f - f0) * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
 }
 
 fn eval_pbr(
@@ -692,8 +943,76 @@ fn eval_pbr(
     return (diffuse * (vec3<f32>(1.0) - fresnel) + specular * fresnel) * nl;
 }
 
+// Procedural studio softbox environment sampled along the reflection vector.
+// Smoothstep widths widen and peak intensity tapers with roughness so glossy
+// and metallic CAD surfaces pick up crisp softbox bands while matte parts stay
+// rich and never wash out.
+fn sample_studio_ibl(dir: vec3<f32>, roughness: f32, key_dir: vec3<f32>) -> vec3<f32> {
+    let d = normalize(dir);
+    let soft = 0.04 + roughness * 0.55;
+
+    // Ground bounce (z < 0) and deep studio dome gradient (z >= 0).
+    let ground_col = mix(
+        vec3<f32>(0.03, 0.032, 0.038),
+        vec3<f32>(0.085, 0.09, 0.10),
+        clamp(d.z + 1.0, 0.0, 1.0),
+    );
+    let sky_col = mix(
+        vec3<f32>(0.07, 0.075, 0.085),
+        vec3<f32>(0.15, 0.16, 0.18),
+        clamp(d.z, 0.0, 1.0),
+    );
+    let horizon_mix = smoothstep(-0.04 - roughness * 0.25, 0.04 + roughness * 0.25, d.z);
+    var col = mix(ground_col, sky_col, horizon_mix);
+
+    // Dark studio horizon band for crisp contrast across metallic silhouettes.
+    let horizon_band = 1.0 - smoothstep(0.0, 0.14 + roughness * 0.22, abs(d.z - 0.02));
+    col = mix(col, col * 0.42, horizon_band * (1.0 - roughness * 0.7));
+
+    // Key softbox aligned with the shared studio key light direction.
+    let key_box = smoothstep(0.72 - soft * 0.65, 0.92 - soft * 0.25, dot(d, key_dir));
+    // Overhead studio softbox panel.
+    let overhead_box = smoothstep(0.55 - soft * 0.55, 0.85 - soft * 0.15, d.z);
+    // Cool soft side fill strip (opposite front-right).
+    let fill_dir = normalize(vec3<f32>(0.28, -0.90, 0.34));
+    let fill_strip = smoothstep(0.60 - soft * 0.55, 0.88 - soft * 0.20, dot(d, fill_dir));
+    // Subtle rim strip behind-top for edge separation.
+    let rim_dir = normalize(vec3<f32>(0.55, 0.68, 0.48));
+    let rim_strip = smoothstep(0.78 - soft * 0.45, 0.94 - soft * 0.15, dot(d, rim_dir));
+
+    let box_gain = mix(1.0, 0.32, roughness);
+    let boxes = key_box * vec3<f32>(1.0, 0.98, 0.94) * 1.45
+        + overhead_box * vec3<f32>(0.95, 0.97, 1.0) * 0.78
+        + fill_strip * vec3<f32>(0.82, 0.89, 1.0) * 0.42
+        + rim_strip * vec3<f32>(0.92, 0.95, 1.0) * 0.65;
+    return col + boxes * box_gain;
+}
+
+fn sample_shadow(world: vec3<f32>, n: vec3<f32>, light_dir: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+    if (u.shadow_params.x < 0.5) {
+        return 1.0;
+    }
+    let ndl = max(dot(n, light_dir), 0.0);
+    // Slope-aware normal offset eliminates shadow acne on curved B-rep faces
+    // without detaching contact shadows.
+    let bias_pos = world + n * (u.shadow_params.y * (1.0 - 0.55 * ndl));
+    let clip = u.shadow_view_proj * vec4<f32>(bias_pos, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth <= 0.0 || depth >= 1.0) {
+        return 1.0;
+    }
+    return vogel_pcf_shadow(shadow_map, shadow_sampler, uv, depth, frag_xy, u.shadow_params.z * 2.25);
+}
+
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
     var n = normalize(in.normal);
     var v = normalize(u.back.xyz);
     if (u.eye.w > 0.5) { v = normalize(u.eye.xyz - in.world); }
@@ -716,57 +1035,332 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
         return vec4<f32>(encode(vec3<f32>(tone)), u.params.x * in.alpha);
     }
 
-    let base = in.colour;
-    let metallic = clamp(u.params.w, 0.0, 1.0);
-    let roughness = clamp(u.params.z, 0.045, 1.0);
+    let base = decode_srgb(in.colour);
+    let roughness = clamp(select(u.params.z, in.material.y, in.material.w > 0.5), 0.045, 1.0);
+    let metallic = clamp(select(u.params.w, in.material.z, in.material.w > 0.5), 0.0, 1.0);
     let nv = max(dot(n, v), 1.0e-4);
     let f0 = mix(vec3<f32>(0.04), base, metallic);
 
-    // Swift viewer light rig: hemisphere + key/fill/rim/bounce.
-    let sky = vec3<f32>(0.95, 0.94, 0.925);
-    let ground = vec3<f32>(0.23, 0.23, 0.23);
-    let hemisphere = mix(ground, sky, clamp(n.z * 0.5 + 0.5, 0.0, 1.0));
-
+    // Balanced 3-point studio rig anchored to the shared key light direction.
+    let key_dir = normalize(u.key_light.xyz);
+    let lights = array<vec4<f32>, 3>(
+        vec4<f32>(key_dir, u.key_light.w),
+        vec4<f32>(normalize(vec3<f32>(0.25, -0.92, 0.30)), 0.55),
+        vec4<f32>(normalize(vec3<f32>(0.55, 0.68, 0.48)), 0.75),
+    );
+    let light_colours = array<vec3<f32>, 3>(
+        vec3<f32>(1.0, 0.98, 0.95),
+        vec3<f32>(0.82, 0.88, 1.0),
+        vec3<f32>(0.92, 0.95, 1.0),
+    );
+    let shadow = sample_shadow(in.world, n, lights[0].xyz, in.position.xy);
+    let key_vis = mix(1.0 - u.shadow_params.w, 1.0, shadow);
     var radiance = vec3<f32>(0.0);
-    let lights = array<vec4<f32>, 4>(
-        vec4<f32>(normalize(vec3<f32>(-5.0, 7.0, 8.0)), 3.0),
-        vec4<f32>(normalize(vec3<f32>(6.0, -3.0, 4.0)), 0.62),
-        vec4<f32>(normalize(vec3<f32>(3.0, 5.0, -7.0)), 1.02),
-        vec4<f32>(normalize(vec3<f32>(-2.0, -7.0, -2.0)), 0.3),
-    );
-    let light_colours = array<vec3<f32>, 4>(
-        vec3<f32>(1.0, 0.976, 0.949),
-        vec3<f32>(0.871, 0.871, 0.878),
-        vec3<f32>(0.957, 0.949, 0.933),
-        vec3<f32>(0.812, 0.812, 0.812),
-    );
-    for (var index = 0u; index < 4u; index += 1u) {
+    for (var index = 0u; index < 3u; index += 1u) {
+        let vis = select(1.0, key_vis, index == 0u);
         radiance += eval_pbr(n, v, lights[index].xyz, base, metallic, roughness)
-            * light_colours[index] * lights[index].w;
+            * light_colours[index] * lights[index].w * vis;
     }
+    radiance *= u.light_params.x;
 
-    // Cheap analytic ambient: diffuse irradiance plus a rough environment
-    // specular term, appropriate for the studio rig and a CAD viewer.
-    let diffuse_ambient = base * (1.0 - metallic) * hemisphere * 0.55;
+    // Prefiltered studio room cubemap IBL + split-sum GGX BRDF LUT.
+    let ambient_vis = mix(1.0 - u.shadow_params.w * 0.42, 1.0, shadow);
+    let max_mip = max(u.light_params.z, 1.0);
+    let irradiance = textureSampleLevel(env_cube, ibl_sampler, n, max_mip).rgb;
+    let k_s = fresnel_schlick_roughness(nv, f0, roughness);
+    let k_d = (vec3<f32>(1.0) - k_s) * (1.0 - metallic);
+    let diffuse_ambient = base * k_d * irradiance * 0.52 * ambient_vis;
+
     let reflection = reflect(-v, n);
-    let environment = mix(ground, sky, clamp(reflection.z * 0.5 + 0.5, 0.0, 1.0));
-    let ambient_specular = environment * fresnel_schlick(nv, f0)
-        * (1.0 - roughness * 0.8) * 1.1;
+    let prefiltered = textureSampleLevel(env_cube, ibl_sampler, reflection, roughness * max_mip).rgb;
+    let brdf = textureSampleLevel(brdf_lut, ibl_sampler, vec2<f32>(nv, roughness), 0.0).rg;
+    let env_vis = mix(0.62, 1.0, ambient_vis);
+    let ambient_specular = prefiltered * (f0 * brdf.x + vec3<f32>(brdf.y)) * env_vis;
 
-    let mapped = aces(radiance + diffuse_ambient + ambient_specular + vec3<f32>(0.005));
+    let mapped = aces(radiance + (diffuse_ambient + ambient_specular) * u.light_params.y);
     return vec4<f32>(encode(mapped), u.params.x * in.alpha);
 }
 "#;
 
 /// The object renderer's PBR shader: per-vertex colour, no face table.
 pub(crate) fn object_shader() -> String {
-    [OBJECT_VERTEX_SHADER, OBJECT_FRAGMENT_SHADER].concat()
+    [OBJECT_VERTEX_SHADER, VOGEL_PCF_WGSL, OBJECT_FRAGMENT_SHADER].concat()
 }
 
 /// The plan renderer's PBR shader: the same fragment code, but the vertex stage
 /// looks the colour up from the shared face-colour table.
 pub(crate) fn plan_object_shader() -> String {
-    [PLAN_VERTEX_SHADER, OBJECT_FRAGMENT_SHADER].concat()
+    [PLAN_VERTEX_SHADER, VOGEL_PCF_WGSL, OBJECT_FRAGMENT_SHADER].concat()
+}
+
+const SHADOW_CATCHER_BODY_SHADER: &str = r#"
+struct ShadowCatcherUniforms {
+    view_proj: mat4x4<f32>,
+    shadow_view_proj: mat4x4<f32>,
+    // x = center_x, y = center_y, z = plane_z, w = half_extent.
+    plane: vec4<f32>,
+    // x = enabled (1/0), y = normal bias in world units, z = 1/SHADOW_MAP_SIZE, w = strength.
+    shadow_params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> sc: ShadowCatcherUniforms;
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;
+
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) local_uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 1.0,  1.0),
+        vec2<f32>(-1.0,  1.0),
+    );
+    let uv = corners[idx];
+    let world = vec3<f32>(
+        sc.plane.x + uv.x * sc.plane.w,
+        sc.plane.y + uv.y * sc.plane.w,
+        sc.plane.z,
+    );
+    var out: VsOut;
+    out.position = sc.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
+    out.local_uv = uv;
+    return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    if (sc.shadow_params.x < 0.5) {
+        discard;
+    }
+    let radial = length(in.local_uv);
+    let radial_fade = 1.0 - smoothstep(0.55, 1.0, radial);
+    if (radial_fade <= 0.001) {
+        discard;
+    }
+    let bias_pos = in.world + vec3<f32>(0.0, 0.0, sc.shadow_params.y * 0.5);
+    let clip = sc.shadow_view_proj * vec4<f32>(bias_pos, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth <= 0.0 || depth >= 1.0) {
+        discard;
+    }
+    let shadow = vogel_pcf_shadow(shadow_map, shadow_sampler, uv, depth, in.position.xy, sc.shadow_params.z * 2.5);
+    let alpha = (1.0 - shadow) * 0.38 * radial_fade;
+    if (alpha <= 0.002) {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, alpha);
+}
+"#;
+
+pub(crate) fn shadow_catcher_shader() -> String {
+    [VOGEL_PCF_WGSL, SHADOW_CATCHER_BODY_SHADER].concat()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct ShadowCatcherUniforms {
+    view_proj: [[f32; 4]; 4],
+    shadow_view_proj: [[f32; 4]; 4],
+    // x = center_x, y = center_y, z = plane_z, w = half_extent.
+    plane: [f32; 4],
+    // x = enabled (1/0), y = normal bias in world units, z = 1/SHADOW_MAP_SIZE, w = strength.
+    shadow_params: [f32; 4],
+}
+
+fn shadow_catcher_plane(min: [f64; 3], max: [f64; 3]) -> Option<[f32; 4]> {
+    let valid = min.iter().chain(max.iter()).all(|v| v.is_finite())
+        && min[0] <= max[0]
+        && min[1] <= max[1]
+        && min[2] <= max[2];
+    if !valid {
+        return None;
+    }
+    let cx = (min[0] + max[0]) * 0.5;
+    let cy = (min[1] + max[1]) * 0.5;
+    let dx = max[0] - min[0];
+    let dy = max[1] - min[1];
+    let dz = max[2] - min[2];
+    let radius = ((dx * dx + dy * dy + dz * dz).sqrt() * 0.5).max(1.0);
+    Some([cx as f32, cy as f32, (min[2] - 0.02) as f32, (radius * 2.2) as f32])
+}
+
+/// Build ground shadow-catcher uniforms for the active camera.
+///
+/// Auto-disables when shadows are off or the camera eye sits below the model's
+/// bottom Z plane so underside/bottom views never show a floating floor shadow.
+fn shadow_catcher_for_camera(
+    enabled: bool,
+    min: [f64; 3],
+    max: [f64; 3],
+    eye: [f32; 3],
+    view_proj: [[f32; 4]; 4],
+    shadow_view_proj: [[f32; 4]; 4],
+    shadow_params: [f32; 4],
+) -> Option<ShadowCatcherUniforms> {
+    if !enabled || eye[2] < min[2] as f32 {
+        return None;
+    }
+    shadow_catcher_plane(min, max).map(|plane| ShadowCatcherUniforms {
+        view_proj,
+        shadow_view_proj,
+        plane,
+        shadow_params,
+    })
+}
+
+struct ShadowCatcherRenderer {
+    pipeline: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
+    buffer: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    cached: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+impl ShadowCatcherRenderer {
+    fn install(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+        reversed: bool,
+    ) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewport-shadow-catcher"),
+            source: wgpu::ShaderSource::Wgsl(shadow_catcher_shader().into()),
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-shadow-catcher-uniforms"),
+            size: std::mem::size_of::<ShadowCatcherUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewport-shadow-catcher-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewport-shadow-catcher-bind-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewport-shadow-catcher-layout"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewport-shadow-catcher-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(translucent_face_depth(reversed).state(depth)),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipeline, bind_layout, buffer, sampler, cached: None }
+    }
+
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shadow_view: &wgpu::TextureView,
+        uniforms: &ShadowCatcherUniforms,
+    ) {
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(uniforms));
+        let needs_rebuild =
+            !matches!(self.cached.as_ref(), Some((cached_view, _)) if cached_view == shadow_view);
+        if needs_rebuild {
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("viewport-shadow-catcher-bind-group"),
+                layout: &self.bind_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(shadow_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            self.cached = Some((shadow_view.clone(), bind_group));
+        }
+    }
+
+    fn paint(&self, pass: &mut wgpu::RenderPass<'static>) {
+        let Some((_, bind_group)) = self.cached.as_ref() else { return };
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..6, 0..1);
+    }
 }
 
 pub(crate) use crate::viewport::DEFAULT_FACE_COLOUR;
@@ -981,12 +1575,26 @@ pub(crate) struct GpuInstance {
     model: [[f32; 4]; 4],
     normal: [[f32; 4]; 4],
     alpha: f32,
-    _padding: [f32; 3],
+    /// `[roughness, metallic, has_material]`. When `has_material > 0.5`, the
+    /// shader overrides the global viewport roughness/metallic sliders.
+    material: [f32; 3],
 }
 
 impl GpuInstance {
     pub(crate) fn from_model(model: [[f32; 4]; 4], alpha: f32) -> Self {
-        Self { model, normal: normal_matrix(model), alpha, _padding: [0.0; 3] }
+        Self::from_model_with_material(model, alpha, None)
+    }
+
+    pub(crate) fn from_model_with_material(
+        model: [[f32; 4]; 4],
+        alpha: f32,
+        material: Option<[f32; 2]>,
+    ) -> Self {
+        let mat = match material {
+            Some([roughness, metallic]) => [roughness, metallic, 1.0],
+            None => [0.0; 3],
+        };
+        Self { model, normal: normal_matrix(model), alpha, material: mat }
     }
 }
 
@@ -1006,7 +1614,11 @@ const OBJECT_INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 9] = [
         offset: 112,
         shader_location: 10,
     },
-    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 128, shader_location: 11 },
+    wgpu::VertexAttribute {
+        format: wgpu::VertexFormat::Float32x4,
+        offset: 128,
+        shader_location: 11,
+    },
 ];
 
 pub(crate) fn object_instance_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -1210,9 +1822,17 @@ struct PendingObjectMesh {
     indices: Vec<u32>,
 }
 
+/// Two-pass cull order for translucent/X-ray rendering: draw all back-facing
+/// triangles first (`Face::Front` culled), then all front-facing triangles on
+/// top (`Face::Back` culled). Because `{Front} ∪ {Back}` partitions every
+/// triangle, zero faces are dropped even on open sheets while eliminating
+/// index-buffer-order alpha-blending patches on closed curved shells.
+pub(crate) const TRANSPARENT_CULL_PASSES: [wgpu::Face; 2] = [wgpu::Face::Front, wgpu::Face::Back];
+
 struct ObjectRenderer {
     pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
+    transparent_back_pipeline: wgpu::RenderPipeline,
+    transparent_front_pipeline: wgpu::RenderPipeline,
     ghost_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     ghost_bind_group: wgpu::BindGroup,
@@ -1242,6 +1862,18 @@ impl ObjectRenderer {
         depth: wgpu::TextureFormat,
         reversed: bool,
     ) -> Self {
+        let dummy = crate::gpu_ibl::StudioIbl::dummy(device);
+        Self::install_with_ibl(device, format, samples, depth, reversed, &dummy)
+    }
+
+    fn install_with_ibl(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        depth: wgpu::TextureFormat,
+        reversed: bool,
+        ibl: &crate::gpu_ibl::StudioIbl,
+    ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport-object"),
             source: wgpu::ShaderSource::Wgsl(object_shader().into()),
@@ -1256,23 +1888,109 @@ impl ObjectRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dummy_shadow = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewport-object-dummy-shadow"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dummy_shadow_view = dummy_shadow.create_view(&wgpu::TextureViewDescriptor::default());
+        let dummy_shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewport-object-shadow-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
         let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport-object-bind-layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewport-object-bind-group"),
             layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&dummy_shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ibl.env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+                },
+            ],
         });
         let ghost_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport-object-ghost-uniforms"),
@@ -1283,10 +2001,29 @@ impl ObjectRenderer {
         let ghost_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("viewport-object-ghost-bind-group"),
             layout: &bind_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: ghost_uniforms.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ghost_uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dummy_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&dummy_shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ibl.env_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+                },
+            ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport-object-layout"),
@@ -1331,39 +2068,46 @@ impl ObjectRenderer {
             multiview_mask: None,
             cache: None,
         });
-        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewport-object-transparent-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(object_vertex_layout()), Some(object_instance_layout())],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(translucent_face_depth(reversed).state(depth)),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_transparent_pipeline = |label: &'static str, cull_face: wgpu::Face| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(object_vertex_layout()), Some(object_instance_layout())],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(cull_face),
+                    ..Default::default()
+                },
+                depth_stencil: Some(translucent_face_depth(reversed).state(depth)),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let [back_cull, front_cull] = TRANSPARENT_CULL_PASSES;
+        let transparent_back_pipeline =
+            make_transparent_pipeline("viewport-object-transparent-back-pipeline", back_cull);
+        let transparent_front_pipeline =
+            make_transparent_pipeline("viewport-object-transparent-front-pipeline", front_cull);
         let ghost_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("viewport-object-ghost-layer-pipeline"),
             layout: Some(&layout),
@@ -1399,7 +2143,8 @@ impl ObjectRenderer {
         });
         Self {
             pipeline,
-            transparent_pipeline,
+            transparent_back_pipeline,
+            transparent_front_pipeline,
             ghost_pipeline,
             bind_group,
             ghost_bind_group,
@@ -1580,9 +2325,11 @@ impl ObjectRenderer {
             );
         };
         if transparent {
-            pass.set_pipeline(&self.transparent_pipeline);
-            for (index, draw) in self.draws.iter().enumerate() {
-                emit(draw, pass, index);
+            for pipeline in [&self.transparent_back_pipeline, &self.transparent_front_pipeline] {
+                pass.set_pipeline(pipeline);
+                for (index, draw) in self.draws.iter().enumerate() {
+                    emit(draw, pass, index);
+                }
             }
             return;
         }
@@ -2123,8 +2870,10 @@ struct BlitPipeline {
 pub(crate) struct SceneTarget {
     size: [u32; 2],
     color_view: wgpu::TextureView,
+    resolve: wgpu::Texture,
     resolve_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    ssao_depth_view: wgpu::TextureView,
     blit: BlitPipeline,
 }
 
@@ -2155,7 +2904,9 @@ impl SceneTarget {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -2171,6 +2922,17 @@ impl SceneTarget {
         let color_view = color.create_view(&Default::default());
         let resolve_view = resolve.create_view(&Default::default());
         let depth_view = depth_texture.create_view(&Default::default());
+        let ssao_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("viewport-ssao-depth"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let ssao_depth_view = ssao_depth_texture.create_view(&Default::default());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport-blit"),
             source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
@@ -2260,8 +3022,10 @@ impl SceneTarget {
         Self {
             size,
             color_view,
+            resolve,
             resolve_view,
             depth_view,
+            ssao_depth_view,
             blit: BlitPipeline { pipeline, bind_group },
         }
     }
@@ -2548,6 +3312,68 @@ impl DisplaySwap {
     }
 }
 
+pub(crate) struct OffscreenCaptureRequest {
+    pub path: std::path::PathBuf,
+    pub camera: Camera,
+    pub width: u32,
+    pub height: u32,
+    pub zoom: f32,
+    /// Independent view settings for this scratch offscreen render (never
+    /// inherited from the user's live viewport toggles).
+    pub view: ViewSettings,
+}
+
+struct PassUniforms {
+    view_proj: [[f32; 4]; 4],
+    eye: [f32; 3],
+    back: [f32; 3],
+    grid: Option<GridUniforms>,
+    axis: Option<AxisUniforms>,
+    shadow_catcher: Option<ShadowCatcherUniforms>,
+    section_spec: Option<crate::gpu_section::SectionPlaneSpec>,
+    object: ObjectUniforms,
+    ssao_camera: Option<([[f32; 4]; 4], f32, bool)>,
+}
+
+fn align_up_256(n: u32) -> u32 {
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    n.div_ceil(align) * align
+}
+
+fn copy_padded_pixels_to_rgba(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    format: wgpu::TextureFormat,
+) -> Vec<u8> {
+    let is_bgra =
+        matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+    let row_bytes = (width * 4) as usize;
+    let stride = padded_bytes_per_row as usize;
+    let mut out = vec![0u8; row_bytes * height as usize];
+    for y in 0..height as usize {
+        let src_row = &src[y * stride..y * stride + row_bytes];
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        if is_bgra {
+            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                dst_px[0] = src_px[2];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[0];
+                dst_px[3] = 255;
+            }
+        } else {
+            for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
+                dst_px[3] = 255;
+            }
+        }
+    }
+    out
+}
+
 pub struct GpuViewport {
     adapter: String,
     backend: String,
@@ -2587,6 +3413,13 @@ pub struct GpuViewport {
     bounds: Aabb3,
     #[allow(dead_code)] // Kept for future resource creation after GPU init.
     device: wgpu::Device,
+    queue: wgpu::Queue,
+    clear: Arc<ViewportClear>,
+    grid_renderer: Arc<GridRenderer>,
+    axis_renderer: Arc<AxisRenderer>,
+    shadow_catcher: Arc<Mutex<ShadowCatcherRenderer>>,
+    ssao_pass: Arc<Mutex<crate::gpu_ssao::SsaoPass>>,
+    section_cap: Arc<Mutex<crate::gpu_section::SectionCapRenderer>>,
     object: Arc<Mutex<ObjectRenderer>>,
     /// GPU-evaluated plan mesh; falls back to the CPU object above.
     plan: Arc<Mutex<crate::gpu_plan::PlanState>>,
@@ -2713,38 +3546,65 @@ impl GpuViewport {
             multiview_mask: None,
             cache: None,
         });
-        rs.renderer.write().callback_resources.insert(ViewportClear {
+        let clear = Arc::new(ViewportClear {
             pipeline,
             bind_group: clear_bind_group,
             buffer: clear_buffer,
         });
-        rs.renderer.write().callback_resources.insert(GridRenderer::install(
+        rs.renderer.write().callback_resources.insert(clear.clone());
+        let grid_renderer = Arc::new(GridRenderer::install(
             &rs.device,
             rs.target_format,
             msaa_samples(),
             depth_format(&rs.device, true),
         ));
-        rs.renderer.write().callback_resources.insert(AxisRenderer::install(
+        rs.renderer.write().callback_resources.insert(grid_renderer.clone());
+        let axis_renderer = Arc::new(AxisRenderer::install(
             &rs.device,
             rs.target_format,
             msaa_samples(),
             depth_format(&rs.device, true),
         ));
+        rs.renderer.write().callback_resources.insert(axis_renderer.clone());
         let reversed_depth = reversed_depth(Some(depth_format(&rs.device, true)));
-        let object = Arc::new(Mutex::new(ObjectRenderer::install(
+        let shadow_catcher = Arc::new(Mutex::new(ShadowCatcherRenderer::install(
             &rs.device,
             rs.target_format,
             msaa_samples(),
             depth_format(&rs.device, true),
             reversed_depth,
         )));
-        rs.renderer.write().callback_resources.insert(object.clone());
-        let plan = Arc::new(Mutex::new(crate::gpu_plan::PlanState::new(
+        rs.renderer.write().callback_resources.insert(shadow_catcher.clone());
+        let studio_ibl =
+            Arc::new(crate::gpu_ibl::StudioIbl::new(&rs.device, &rs.queue, STUDIO_KEY_LIGHT_DIR));
+        rs.renderer.write().callback_resources.insert(studio_ibl.clone());
+        let ssao_pass =
+            Arc::new(Mutex::new(crate::gpu_ssao::SsaoPass::new(&rs.device, rs.target_format)));
+        rs.renderer.write().callback_resources.insert(ssao_pass.clone());
+        let section_cap = Arc::new(Mutex::new(crate::gpu_section::SectionCapRenderer::new(
             &rs.device,
             rs.target_format,
             msaa_samples(),
             depth_format(&rs.device, true),
             reversed_depth,
+        )));
+        rs.renderer.write().callback_resources.insert(section_cap.clone());
+        let object = Arc::new(Mutex::new(ObjectRenderer::install_with_ibl(
+            &rs.device,
+            rs.target_format,
+            msaa_samples(),
+            depth_format(&rs.device, true),
+            reversed_depth,
+            &studio_ibl,
+        )));
+        rs.renderer.write().callback_resources.insert(object.clone());
+        let plan = Arc::new(Mutex::new(crate::gpu_plan::PlanState::new_with_ibl(
+            &rs.device,
+            rs.target_format,
+            msaa_samples(),
+            depth_format(&rs.device, true),
+            reversed_depth,
+            &studio_ibl,
         )));
         Some(Self {
             adapter: adapter_info.name,
@@ -2780,6 +3640,13 @@ impl GpuViewport {
                 max: Vec3::new(EMPTY_GRID_RADIUS, EMPTY_GRID_RADIUS, EMPTY_GRID_RADIUS),
             },
             device: rs.device.clone(),
+            queue: rs.queue.clone(),
+            clear,
+            grid_renderer,
+            axis_renderer,
+            shadow_catcher,
+            ssao_pass,
+            section_cap,
             object,
             plan,
             display_swap: Arc::new(Mutex::new(DisplaySwap::default())),
@@ -2992,6 +3859,7 @@ impl GpuViewport {
             plan.set_edge_width(view.edge_width_px);
             plan.set_edges_enabled(view.edges && !view.zebra);
             plan.set_show_seam_edges(view.show_seam_edges);
+            plan.set_edge_style(view.edge_style);
             // Face-colours is a table fill, not a different renderer: the plan
             // chunks keep their meshes and instance buffers and only the
             // colour table is rewritten.
@@ -3414,17 +4282,16 @@ impl GpuViewport {
         self.backdrop_id
     }
 
-    pub fn frame(
+    fn build_pass_uniforms(
         &self,
         camera: &Camera,
         lens_shift: [f32; 2],
         width: f32,
         height: f32,
-        pixels_per_point: f32,
         bounds: &solidcraft_geom::Aabb3,
-        backdrop_crop: [f32; 4],
-        backdrop_blur_scale: [f32; 4],
-    ) -> GpuCallback {
+        draw_grid: bool,
+        view: &ViewSettings,
+    ) -> PassUniforms {
         let bounds = solidcraft_viewport::vec::Bounds { min: bounds.min, max: bounds.max };
         let aspect = f64::from(width) / f64::from(height.max(1.0));
         let half_height = camera.half_height();
@@ -3453,18 +4320,10 @@ impl GpuViewport {
         // destroys depth precision and makes large perspective models flicker.
         let view_proj =
             shift_view_proj(camera.view_proj_bounds(aspect, &bounds).to_f32(), lens_shift);
-        // The display unit's preview is the one source for this frame. It
-        // transforms the scene projection instead of rebuilding edge geometry.
-        // `prepare` may replace this value in the same step as a staged
-        // activation.
-        let unit_preview = self.display_swap.lock().ok().and_then(|swap| swap.preview.clone());
-        let drawn =
-            DrawnPreview::new(view_proj, crop_view_proj(view_proj, backdrop_crop), unit_preview);
-        let scene_view_proj = drawn.scene_view_proj();
         let eye = camera.eye().to_f32();
         let back = camera.back().to_f32();
         let (right, up, _) = camera.basis();
-        let (grid, axis) = if draws_grid(&self.view) {
+        let (grid, axis) = if draw_grid {
             let theme = crate::theme::get();
             let grid = GridUniforms {
                 eye: [eye[0], eye[1], eye[2], 1.0],
@@ -3501,7 +4360,7 @@ impl GpuViewport {
                 },
                 axis_y: {
                     let mut colour = colour(theme.axis_y, 1.0);
-                    colour[3] = camera.clip_bounds(&bounds).1 as f32;
+                    colour[3] = clip_far as f32;
                     colour
                 },
                 options: [
@@ -3521,18 +4380,393 @@ impl GpuViewport {
         } else {
             (None, None)
         };
+        let (shadow_view_proj, shadow_bias) = if self.view.shadows {
+            shadow_matrix_for_bounds(
+                [bounds.min.x, bounds.min.y, bounds.min.z],
+                [bounds.max.x, bounds.max.y, bounds.max.z],
+                SHADOW_MAP_SIZE,
+            )
+        } else {
+            (identity_matrix(), 0.0)
+        };
+        let gpu_vp = gpu_view_proj(view_proj, self.reversed_depth);
+        let shadow_params =
+            [if view.shadows { 1.0 } else { 0.0 }, shadow_bias, 1.0 / SHADOW_MAP_SIZE as f32, 0.78];
+        let shadow_catcher = shadow_catcher_for_camera(
+            view.shadows,
+            [bounds.min.x, bounds.min.y, bounds.min.z],
+            [bounds.max.x, bounds.max.y, bounds.max.z],
+            eye,
+            gpu_vp,
+            shadow_view_proj,
+            shadow_params,
+        );
+        let section_spec = if view.clip_enabled {
+            let axis = match view.clip_axis {
+                crate::viewport::ClipAxis::X => 0,
+                crate::viewport::ClipAxis::Y => 1,
+                crate::viewport::ClipAxis::Z => 2,
+            };
+            crate::gpu_section::section_plane_from_bounds(
+                [bounds.min.x, bounds.min.y, bounds.min.z],
+                [bounds.max.x, bounds.max.y, bounds.max.z],
+                axis,
+                view.clip_position,
+                view.clip_flip,
+            )
+        } else {
+            None
+        };
+        let clip_plane = section_spec.map_or([0.0; 4], |s| s.plane);
         let object = ObjectUniforms {
-            view_proj: gpu_view_proj(view_proj, self.reversed_depth),
+            view_proj: gpu_vp,
             back: [back[0], back[1], back[2], 0.0],
             eye: [eye[0], eye[1], eye[2], if camera.fov > 0.0 { 1.0 } else { 0.0 }],
             params: [
-                if self.view.translucent { 0.34 } else { 1.0 },
-                if self.view.zebra { 1.0 } else { 0.0 },
-                self.view.roughness,
-                self.view.metallic,
+                if view.translucent { 0.34 } else { 1.0 },
+                if view.zebra { 1.0 } else { 0.0 },
+                view.roughness,
+                view.metallic,
             ],
             extra_model: identity_matrix(),
+            shadow_view_proj,
+            shadow_params,
+            key_light: default_key_light(),
+            light_params: [
+                view.direct_intensity,
+                view.ambient_intensity,
+                crate::gpu_ibl::IBL_MAX_MIP,
+                0.0,
+            ],
+            clip_plane,
         };
+        // Disable unclipped SSAO while a section cut is active so interior
+        // geometry behind the cut plane never ghosts through the solid cap.
+        let ssao_camera = if view.ssao && !view.translucent && !view.zebra && !view.clip_enabled {
+            let diag = ((bounds.max.x - bounds.min.x).powi(2)
+                + (bounds.max.y - bounds.min.y).powi(2)
+                + (bounds.max.z - bounds.min.z).powi(2))
+            .sqrt() as f32;
+            let radius = (diag * 0.055).clamp(1.2, 16.0);
+            Some((view_proj, radius, camera.fov > 0.0))
+        } else {
+            None
+        };
+        PassUniforms {
+            view_proj,
+            eye,
+            back,
+            grid,
+            axis,
+            shadow_catcher,
+            section_spec,
+            object,
+            ssao_camera,
+        }
+    }
+
+    /// Render the active 3D scene directly into a scratch offscreen target and
+    /// save the resulting PNG without touching the live viewport camera, UI,
+    /// or egui paint callbacks.
+    pub(crate) fn capture_offscreen(
+        &self,
+        req: &OffscreenCaptureRequest,
+    ) -> Result<(u32, u32), String> {
+        let w = req.width.max(1);
+        let h = req.height.max(1);
+        let size = [w, h];
+        let mut camera = req.camera.clone();
+        camera.distance = (camera.distance / f64::from(req.zoom.clamp(0.25, 4.0))).max(1.0);
+        let capture_view = &req.view;
+        let pass_uniforms = self.build_pass_uniforms(
+            &camera,
+            [0.0, 0.0],
+            w as f32,
+            h as f32,
+            &self.bounds,
+            capture_view.grid,
+            capture_view,
+        );
+        let samples = msaa_samples();
+        let target = SceneTarget::new(
+            &self.device,
+            size,
+            self.target_format,
+            depth_format(&self.device, true),
+            samples,
+        );
+        let plan_active = self.plan.lock().map(|plan| plan.is_available()).unwrap_or(false);
+
+        self.clear.set_background(&self.queue, self.background);
+        if let Some(grid) = pass_uniforms.grid.as_ref() {
+            self.grid_renderer.prepare(&self.queue, grid);
+        }
+        if let Some(axis) = pass_uniforms.axis.as_ref() {
+            self.axis_renderer.prepare(&self.queue, axis);
+        }
+        if let Ok(plan) = self.plan.lock() {
+            plan.write_uniforms(&self.queue, &pass_uniforms.object, None, [w as f32, h as f32]);
+        }
+        if let Ok(mut object) = self.object.lock() {
+            object.prepare(&self.device, &self.queue, &pass_uniforms.object);
+        }
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("viewport-offscreen-capture"),
+        });
+
+        let mut draw_shadow_catcher = false;
+        if capture_view.shadows
+            && plan_active
+            && let Ok(plan) = self.plan.lock()
+            && let Some(shadow_view) = plan.shadow_view()
+        {
+            let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewport-offscreen-shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            plan.paint_shadow_depth(&mut shadow_pass);
+            drop(shadow_pass);
+            if let Some(sc_uniforms) = pass_uniforms.shadow_catcher.as_ref()
+                && let Ok(mut sc) = self.shadow_catcher.lock()
+            {
+                sc.prepare(&self.device, &self.queue, shadow_view, sc_uniforms);
+                draw_shadow_catcher = true;
+            }
+        }
+
+        if plan_active
+            && capture_view.clip_enabled
+            && capture_view.clip_cap
+            && let Some(spec) = pass_uniforms.section_spec.as_ref()
+            && let Ok(cap) = self.section_cap.lock()
+        {
+            cap.prepare(
+                &self.queue,
+                pass_uniforms.object.view_proj,
+                identity_matrix(),
+                spec,
+                [0.24, 0.27, 0.31, 1.0],
+            );
+        }
+
+        let (view, resolve_target) =
+            scene_color_attachment(samples, &target.color_view, &target.resolve_view);
+        {
+            let mut scene_pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("viewport-offscreen-scene"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &target.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            scene_pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+            scene_pass.set_pipeline(&self.clear.pipeline);
+            scene_pass.set_bind_group(0, &self.clear.bind_group, &[]);
+            scene_pass.draw(0..3, 0..1);
+            if plan_active && let Ok(plan) = self.plan.lock() {
+                plan.paint_with_style(
+                    &mut scene_pass,
+                    capture_view.translucent,
+                    capture_view.triangles,
+                );
+                if capture_view.clip_enabled
+                    && capture_view.clip_cap
+                    && pass_uniforms.section_spec.is_some()
+                    && let Ok(cap) = self.section_cap.lock()
+                {
+                    cap.begin_stencil_mask(&mut scene_pass);
+                    plan.paint_stencil_geometry(&mut scene_pass);
+                    cap.paint_cap(&mut scene_pass);
+                }
+            }
+            if let Ok(object) = self.object.lock() {
+                object.paint(
+                    &mut scene_pass,
+                    capture_view.translucent && !plan_active,
+                    !plan_active,
+                );
+            }
+            if draw_shadow_catcher && let Ok(sc) = self.shadow_catcher.lock() {
+                sc.paint(&mut scene_pass);
+            }
+            if let Ok(mut plan) = self.plan.lock() {
+                plan.paint_edges_with_override(
+                    &mut scene_pass,
+                    plan_active,
+                    Some(capture_view.edges),
+                    false,
+                );
+            }
+            if pass_uniforms.grid.is_some() {
+                self.grid_renderer.paint(&mut scene_pass);
+            }
+            if pass_uniforms.axis.is_some() {
+                self.axis_renderer.paint(&mut scene_pass);
+            }
+        }
+
+        if plan_active
+            && let Some((ssao_vp, ssao_radius, is_perspective)) = pass_uniforms.ssao_camera
+            && let Ok(plan) = self.plan.lock()
+            && let Ok(mut ssao) = self.ssao_pass.lock()
+        {
+            plan.prepare_camera_depth(&self.queue, &pass_uniforms.object, ssao_vp);
+            let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewport-offscreen-ssao-depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.ssao_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            plan.paint_camera_depth(&mut depth_pass);
+            drop(depth_pass);
+            let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
+                ssao_vp,
+                invert4x4(ssao_vp),
+                ssao_radius,
+                is_perspective,
+                w,
+                h,
+            );
+            ssao.render(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &target.ssao_depth_view,
+                &target.resolve_view,
+                ssao_uniforms,
+                w,
+                h,
+            );
+        }
+
+        let padded_bytes_per_row = align_up_256(w * 4);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport-offscreen-readback"),
+            size: u64::from(padded_bytes_per_row) * u64::from(h),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.resolve,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+
+        self.queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        receiver
+            .recv()
+            .map_err(|_| "offscreen capture map callback dropped".to_owned())?
+            .map_err(|err| format!("offscreen capture map failed: {err}"))?;
+        let rgba = {
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|err| format!("offscreen capture map range failed: {err}"))?;
+            copy_padded_pixels_to_rgba(&mapped, w, h, padded_bytes_per_row, self.target_format)
+        };
+        staging.unmap();
+
+        let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(w, h, rgba)
+            .ok_or_else(|| "offscreen capture buffer dimensions were invalid".to_owned())?;
+        image.save(&req.path).map_err(|err| format!("failed to save offscreen capture: {err}"))?;
+        Ok((w, h))
+    }
+
+    pub fn frame(
+        &self,
+        camera: &Camera,
+        lens_shift: [f32; 2],
+        width: f32,
+        height: f32,
+        pixels_per_point: f32,
+        bounds: &solidcraft_geom::Aabb3,
+        backdrop_crop: [f32; 4],
+        backdrop_blur_scale: [f32; 4],
+    ) -> GpuCallback {
+        let pass = self.build_pass_uniforms(
+            camera,
+            lens_shift,
+            width,
+            height,
+            bounds,
+            draws_grid(&self.view),
+            &self.view,
+        );
+        let view_proj = pass.view_proj;
+        let eye = pass.eye;
+        let back = pass.back;
+        // The display unit's preview is the one source for this frame. It
+        // transforms the scene projection instead of rebuilding edge geometry.
+        // `prepare` may replace this value in the same step as a staged
+        // activation.
+        let unit_preview = self.display_swap.lock().ok().and_then(|swap| swap.preview.clone());
+        let drawn =
+            DrawnPreview::new(view_proj, crop_view_proj(view_proj, backdrop_crop), unit_preview);
+        let scene_view_proj = drawn.scene_view_proj();
+        let grid = pass.grid;
+        let axis = pass.axis;
+        let shadow_catcher = pass.shadow_catcher;
+        let section_spec = pass.section_spec;
+        let object = pass.object;
         let plan_available = self.plan.lock().map(|plan| plan.is_available()).unwrap_or(false);
         let (pick_segments, ghost_edges) = if self.ghost_edge_present {
             (self.ghost_pick.segments.clone(), true)
@@ -3616,6 +4850,9 @@ impl GpuViewport {
             display_swap: self.display_swap.clone(),
             grid,
             axis,
+            shadow_catcher,
+            section_spec,
+            ssao_camera: pass.ssao_camera,
             pick: self.pick.clone(),
             pick_frame,
             pick_request: self.pick_request.clone(),
@@ -3666,6 +4903,9 @@ pub struct GpuCallback {
     pub pick_request: Arc<Mutex<Option<crate::gpu_pick::PickRequest>>>,
     pub grid: Option<GridUniforms>,
     pub axis: Option<AxisUniforms>,
+    pub shadow_catcher: Option<ShadowCatcherUniforms>,
+    pub section_spec: Option<crate::gpu_section::SectionPlaneSpec>,
+    pub ssao_camera: Option<([[f32; 4]; 4], f32, bool)>,
     /// Copied from the viewport each frame; checked before touching any
     /// profiler resource.
     pub profiler_enabled: bool,
@@ -3690,15 +4930,15 @@ impl GpuCallback {
         let profiler_slot = profiler_slot.flatten();
         let mut profiler_guard = profiler_slot.as_ref().and_then(|slot| slot.lock().ok());
         let mut profiler = profiler_guard.as_deref_mut();
-        if let Some(clear) = resources.get::<ViewportClear>() {
+        if let Some(clear) = resources.get::<Arc<ViewportClear>>() {
             clear.set_background(queue, self.background);
         }
-        if let Some(grid) = resources.get::<GridRenderer>()
+        if let Some(grid) = resources.get::<Arc<GridRenderer>>()
             && let Some(uniforms) = self.grid.as_ref()
         {
             grid.prepare(queue, uniforms);
         }
-        if let Some(axis) = resources.get::<AxisRenderer>()
+        if let Some(axis) = resources.get::<Arc<AxisRenderer>>()
             && let Some(uniforms) = self.axis.as_ref()
         {
             axis.prepare(queue, uniforms);
@@ -3788,11 +5028,15 @@ impl GpuCallback {
         let samples = msaa_samples();
         let size =
             [frame.size_px[0].round().max(1.0) as u32, frame.size_px[1].round().max(1.0) as u32];
-        let clear = resources.get::<ViewportClear>();
+        let clear = resources.get::<Arc<ViewportClear>>();
         let object = resources.get::<Arc<Mutex<ObjectRenderer>>>();
         let renderer = resources.get::<Renderer>();
-        let grid = resources.get::<GridRenderer>();
-        let axis = resources.get::<AxisRenderer>();
+        let grid = resources.get::<Arc<GridRenderer>>();
+        let axis = resources.get::<Arc<AxisRenderer>>();
+        let shadow_catcher = resources.get::<Arc<Mutex<ShadowCatcherRenderer>>>();
+        let ssao_pass = resources.get::<Arc<Mutex<crate::gpu_ssao::SsaoPass>>>();
+        let section_cap = resources.get::<Arc<Mutex<crate::gpu_section::SectionCapRenderer>>>();
+        let mut draw_shadow_catcher = false;
         let mut external_view = None;
         if let (Some(clear), Some(object), Some(renderer), Some(grid), Some(axis)) =
             (clear, object, renderer, grid, axis)
@@ -3809,6 +5053,39 @@ impl GpuCallback {
                 }
                 if let Some(target) = scene.as_ref() {
                     external_view = Some(target.resolve_view.clone());
+                    if self.view.shadows
+                        && plan_active
+                        && let Ok(plan) = self.plan.lock()
+                        && let Some(shadow_view) = plan.shadow_view()
+                    {
+                        let mut shadow_pass =
+                            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("viewport-shadow"),
+                                color_attachments: &[],
+                                depth_stencil_attachment: Some(
+                                    wgpu::RenderPassDepthStencilAttachment {
+                                        view: shadow_view,
+                                        depth_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(1.0),
+                                            store: wgpu::StoreOp::Store,
+                                        }),
+                                        stencil_ops: None,
+                                    },
+                                ),
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                        plan.paint_shadow_depth(&mut shadow_pass);
+                        drop(shadow_pass);
+                        if let Some(sc_renderer) = shadow_catcher
+                            && let Some(sc_uniforms) = self.shadow_catcher.as_ref()
+                            && let Ok(mut sc) = sc_renderer.lock()
+                        {
+                            sc.prepare(device, queue, shadow_view, sc_uniforms);
+                            draw_shadow_catcher = true;
+                        }
+                    }
                     let (view, resolve_target) =
                         scene_color_attachment(samples, &target.color_view, &target.resolve_view);
                     crate::gpu_profiler::render_pass(
@@ -3833,7 +5110,10 @@ impl GpuCallback {
                                         load: wgpu::LoadOp::Clear(1.0),
                                         store: wgpu::StoreOp::Discard,
                                     }),
-                                    stencil_ops: None,
+                                    stencil_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(0),
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
                                 },
                             ),
                             timestamp_writes: None,
@@ -3847,6 +5127,23 @@ impl GpuCallback {
                             pass.draw(0..3, 0..1);
                             if plan_active && let Ok(plan) = self.plan.lock() {
                                 plan.paint(pass);
+                                if self.view.clip_enabled
+                                    && self.view.clip_cap
+                                    && let Some(spec) = self.section_spec.as_ref()
+                                    && let Some(cap_res) = section_cap
+                                    && let Ok(cap) = cap_res.lock()
+                                {
+                                    cap.prepare(
+                                        queue,
+                                        self.object.view_proj,
+                                        identity_matrix(),
+                                        spec,
+                                        [0.24, 0.27, 0.31, 1.0],
+                                    );
+                                    cap.begin_stencil_mask(pass);
+                                    plan.paint_stencil_geometry(pass);
+                                    cap.paint_cap(pass);
+                                }
                             }
                             if let Ok(object) = object.lock() {
                                 object.paint(
@@ -3854,6 +5151,16 @@ impl GpuCallback {
                                     self.view.translucent && !plan_active,
                                     !plan_active,
                                 );
+                            }
+                            // Subtle studio ground shadow catcher: depth-tested
+                            // against the solids so only the floor receives the
+                            // soft shadow, drawn before edges and the grid so
+                            // lines stay crisp.
+                            if draw_shadow_catcher
+                                && let Some(sc_renderer) = shadow_catcher
+                                && let Ok(sc) = sc_renderer.lock()
+                            {
+                                sc.paint(pass);
                             }
                             if let Ok(mut plan) = self.plan.lock() {
                                 plan.paint_edges(pass, plan_active);
@@ -3874,6 +5181,52 @@ impl GpuCallback {
                             }
                         },
                     );
+                    if plan_active
+                        && let Some((ssao_vp, ssao_radius, is_perspective)) = self.ssao_camera
+                        && let Some(ssao_res) = ssao_pass
+                        && let Ok(plan) = self.plan.lock()
+                        && let Ok(mut ssao) = ssao_res.lock()
+                    {
+                        plan.prepare_camera_depth(queue, &self.object, ssao_vp);
+                        let mut depth_pass =
+                            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("viewport-ssao-depth"),
+                                color_attachments: &[],
+                                depth_stencil_attachment: Some(
+                                    wgpu::RenderPassDepthStencilAttachment {
+                                        view: &target.ssao_depth_view,
+                                        depth_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(1.0),
+                                            store: wgpu::StoreOp::Store,
+                                        }),
+                                        stencil_ops: None,
+                                    },
+                                ),
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
+                        plan.paint_camera_depth(&mut depth_pass);
+                        drop(depth_pass);
+                        let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
+                            ssao_vp,
+                            invert4x4(ssao_vp),
+                            ssao_radius,
+                            is_perspective,
+                            size[0],
+                            size[1],
+                        );
+                        ssao.render(
+                            device,
+                            queue,
+                            encoder,
+                            &target.ssao_depth_view,
+                            &target.resolve_view,
+                            ssao_uniforms,
+                            size[0],
+                            size[1],
+                        );
+                    }
                 }
             }
         }
@@ -4181,8 +5534,7 @@ mod tests {
 
     #[test]
     fn instance_payload_is_two_column_major_matrices() {
-        // Two column-major matrices (128 bytes), then the per-instance ghost
-        // alpha with three padding floats.
+        // Two column-major matrices (128 bytes), then alpha + [roughness, metallic, has_material].
         assert_eq!(std::mem::size_of::<GpuInstance>(), 144);
         assert_eq!(OBJECT_INSTANCE_ATTRIBUTES[4].offset, 64);
         assert_eq!(OBJECT_INSTANCE_ATTRIBUTES[7].offset, 112);
@@ -4190,8 +5542,16 @@ mod tests {
             assert_eq!(attribute.format, wgpu::VertexFormat::Float32x4);
         }
         assert_eq!(OBJECT_INSTANCE_ATTRIBUTES[8].offset, 128);
-        assert_eq!(OBJECT_INSTANCE_ATTRIBUTES[8].format, wgpu::VertexFormat::Float32);
+        assert_eq!(OBJECT_INSTANCE_ATTRIBUTES[8].format, wgpu::VertexFormat::Float32x4);
         assert_eq!(object_instance_layout().step_mode, wgpu::VertexStepMode::Instance);
+
+        let default_inst = GpuInstance::from_model(identity_matrix(), 0.75);
+        assert_eq!(default_inst.alpha, 0.75);
+        assert_eq!(default_inst.material, [0.0, 0.0, 0.0]);
+        let mat_inst =
+            GpuInstance::from_model_with_material(identity_matrix(), 1.0, Some([0.22, 0.9]));
+        assert_eq!(mat_inst.alpha, 1.0);
+        assert_eq!(mat_inst.material, [0.22, 0.9, 1.0]);
     }
 
     #[test]
@@ -5003,6 +6363,11 @@ mod tests {
             eye: [eye[0], eye[1], eye[2], 1.0],
             params: [1.0, 0.0, 0.45, 0.0],
             extra_model: identity_matrix(),
+            shadow_view_proj: identity_matrix(),
+            shadow_params: [0.0; 4],
+            key_light: default_key_light(),
+            light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
+            clip_plane: [0.0; 4],
         };
         let mut plan = crate::gpu_plan::PlanState::new(
             &device,
@@ -5023,6 +6388,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&shared),
             face_colors,
+            material: None,
             placement: nodecraft_display::Placement::from(
                 nodecraft_display::DisplayTransform::Place {
                     offset: [x, 0.0, 0.0],
@@ -5096,6 +6462,11 @@ mod tests {
             eye: [eye[0], eye[1], eye[2], 1.0],
             params: [1.0, 0.0, 0.45, 0.0],
             extra_model: identity_matrix(),
+            shadow_view_proj: identity_matrix(),
+            shadow_params: [0.0; 4],
+            key_light: default_key_light(),
+            light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
+            clip_plane: [0.0; 4],
         };
         let mut plan = crate::gpu_plan::PlanState::new(
             &device,
@@ -5118,6 +6489,7 @@ mod tests {
                 target: "test".into(),
                 plan: std::sync::Arc::clone(&shared),
                 face_colors: Vec::new(),
+                material: None,
                 body,
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
@@ -5170,6 +6542,7 @@ mod tests {
                 target: "test".into(),
                 plan,
                 face_colors: Vec::new(),
+                material: None,
                 body,
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
@@ -5207,6 +6580,7 @@ mod tests {
             target: "test".into(),
             plan: std::sync::Arc::clone(&plan_arc),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -5253,6 +6627,11 @@ mod tests {
             eye: [10.0, 0.0, 200.0, 1.0],
             params: [1.0, 0.0, 0.45, 0.0],
             extra_model: identity_matrix(),
+            shadow_view_proj: identity_matrix(),
+            shadow_params: [0.0; 4],
+            key_light: default_key_light(),
+            light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
+            clip_plane: [0.0; 4],
         };
         let plan = mirrored_plan_pair(&device, &queue, immediate);
         plan.write_uniforms(&queue, &uniforms, None, [64.0, 64.0]);
@@ -5542,6 +6921,11 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: identity_matrix(),
+            shadow_view_proj: identity_matrix(),
+            shadow_params: [0.0; 4],
+            key_light: default_key_light(),
+            light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
+            clip_plane: [0.0; 4],
         };
         object.prepare(&device, &queue, &object_uniforms);
         let frame = crate::gpu_pick::PickFrame {
@@ -5633,6 +7017,7 @@ mod tests {
                 target: "test".into(),
                 plan: box_plan_sized(1.0),
                 face_colors: Vec::new(),
+                material: None,
                 body: 0,
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
@@ -5988,12 +7373,15 @@ mod tests {
         phase: f64,
         show_seams: bool,
     ) -> (Vec<u8>, [[f32; 4]; 4]) {
-        let mut plan = crate::gpu_plan::PlanState::new(
+        let key = default_key_light();
+        let ibl = crate::gpu_ibl::StudioIbl::new(device, queue, [key[0], key[1], key[2]]);
+        let mut plan = crate::gpu_plan::PlanState::new_with_ibl(
             device,
             wgpu::TextureFormat::Rgba8Unorm,
             1,
             wgpu::TextureFormat::Depth32Float,
             reversed,
+            &ibl,
         );
         let aspect = f64::from(size[0]) / f64::from(size[1]);
         let normal = seam_camera_phase(aspect, phase);
@@ -6004,6 +7392,11 @@ mod tests {
             eye: [103.923, 11.259, -20.709, 1.0],
             params: [1.0, 0.0, 0.45, 0.0],
             extra_model: identity_matrix(),
+            shadow_view_proj: identity_matrix(),
+            shadow_params: [0.0; 4],
+            key_light: default_key_light(),
+            light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
+            clip_plane: [0.0; 4],
         };
         plan.set_plans(plans, true, None, 1);
         plan.prepare_chunks(device, queue);
@@ -6080,6 +7473,7 @@ mod tests {
             target: "seam".into(),
             plan,
             face_colors: Vec::new(),
+            material: None,
             body,
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -6383,5 +7777,213 @@ mod tests {
             seam_is_dark(&pixels, size, vp, [20.0, 0.0, 0.0]),
             "a translucent body must not hide the edge behind it",
         );
+    }
+
+    #[test]
+    fn shadow_matrix_maps_model_bounds_inside_ndc_unit_cube() {
+        let min = [-42.0, -40.0, 0.0];
+        let max = [42.0, 40.0, 48.0];
+        let (m, bias) = shadow_matrix_for_bounds(min, max, SHADOW_MAP_SIZE);
+        assert!(bias > 0.0 && bias < 1.0, "bias={bias}");
+        let project = |p: [f64; 3]| -> [f32; 3] {
+            let x = m[0][0] * p[0] as f32 + m[1][0] * p[1] as f32 + m[2][0] * p[2] as f32 + m[3][0];
+            let y = m[0][1] * p[0] as f32 + m[1][1] * p[1] as f32 + m[2][1] * p[2] as f32 + m[3][1];
+            let z = m[0][2] * p[0] as f32 + m[1][2] * p[1] as f32 + m[2][2] * p[2] as f32 + m[3][2];
+            [x, y, z]
+        };
+        for &x in &[min[0], max[0]] {
+            for &y in &[min[1], max[1]] {
+                for &z in &[min[2], max[2]] {
+                    let ndc = project([x, y, z]);
+                    assert!(
+                        ndc[0].abs() < 1.0 && ndc[1].abs() < 1.0,
+                        "ndc xy out of range: {ndc:?}"
+                    );
+                    assert!(ndc[2] > 0.0 && ndc[2] < 1.0, "ndc z out of range: {ndc:?}");
+                }
+            }
+        }
+        // Key light is along STUDIO_KEY_LIGHT_DIR: a point shifted toward it must have smaller depth.
+        let d = STUDIO_KEY_LIGHT_DIR;
+        let front =
+            project([f64::from(d[0]) * 20.0, f64::from(d[1]) * 20.0, f64::from(d[2]) * 20.0]);
+        let back =
+            project([-f64::from(d[0]) * 20.0, -f64::from(d[1]) * 20.0, -f64::from(d[2]) * 20.0]);
+        assert!(front[2] < back[2], "front depth {} must be < back depth {}", front[2], back[2]);
+    }
+
+    #[test]
+    fn shadow_matrix_matches_studio_key_light_dir() {
+        let l = STUDIO_KEY_LIGHT_DIR;
+        let len = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
+        assert!((len - 1.0).abs() < 1.0e-5, "STUDIO_KEY_LIGHT_DIR must be normalized: {len}");
+        let elev_deg = l[2].asin().to_degrees();
+        assert!(
+            (30.0..=45.0).contains(&elev_deg),
+            "studio key elevation {elev_deg:.1}° should be upper 3/4 (~35-40°)"
+        );
+
+        let min = [-20.0, -20.0, 0.0];
+        let max = [20.0, 20.0, 30.0];
+        let (m, _) = shadow_matrix_for_bounds(min, max, SHADOW_MAP_SIZE);
+        // The third row of the light-space matrix (negated) must point along STUDIO_KEY_LIGHT_DIR.
+        let row_z = [-m[0][2], -m[1][2], -m[2][2]];
+        let rz_len = (row_z[0] * row_z[0] + row_z[1] * row_z[1] + row_z[2] * row_z[2]).sqrt();
+        let row_z_norm = [row_z[0] / rz_len, row_z[1] / rz_len, row_z[2] / rz_len];
+        let dot = row_z_norm[0] * l[0] + row_z_norm[1] * l[1] + row_z_norm[2] * l[2];
+        assert!(
+            (dot - 1.0).abs() < 1.0e-5,
+            "shadow matrix depth axis {row_z_norm:?} must match STUDIO_KEY_LIGHT_DIR {l:?} (dot={dot})"
+        );
+
+        // Verify the uniform helper carries the exact same direction.
+        let key = default_key_light();
+        assert_eq!([key[0], key[1], key[2]], STUDIO_KEY_LIGHT_DIR);
+        assert!(key[3] > 0.0);
+
+        // Verify both vertex/fragment shaders use the shared key light uniform
+        // and never reintroduce the legacy hardcoded light vector.
+        let obj = object_shader();
+        assert!(obj.contains("u.key_light.xyz"));
+        assert!(!obj.contains("vec3<f32>(-5.0, 7.0, 8.0)"));
+        assert!(obj.contains("decode_srgb(in.colour)"));
+        assert!(obj.contains("sample_studio_ibl("));
+        assert!(obj.contains("in.material.y"));
+        assert!(obj.contains("in.material.z"));
+        assert!(obj.contains("in.material.w > 0.5"));
+    }
+
+    #[test]
+    fn default_face_colour_decodes_to_previous_linear_grey() {
+        let decode = |c: f32| -> f32 {
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let linear = DEFAULT_FACE_COLOUR.map(decode);
+        assert!((linear[0] - 0.17).abs() < 0.01, "r={}", linear[0]);
+        assert!((linear[1] - 0.18).abs() < 0.01, "g={}", linear[1]);
+        assert!((linear[2] - 0.195).abs() < 0.01, "b={}", linear[2]);
+    }
+
+    #[test]
+    fn all_viewport_shaders_validate() {
+        let Some((device, _queue)) = headless_device() else {
+            return;
+        };
+        let shaders = [
+            ("object", object_shader()),
+            ("plan_object", plan_object_shader()),
+            ("plan_shadow", PLAN_SHADOW_SHADER.to_owned()),
+            ("shadow_catcher", shadow_catcher_shader()),
+            ("ghost", GHOST_SHADER.to_owned()),
+        ];
+        for (label, source) in shaders {
+            let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let err = pollster::block_on(guard.pop());
+            assert!(err.is_none(), "WGSL validation failed for {label}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn shadow_catcher_disables_when_camera_below_model() {
+        let min = [-20.0, -15.0, 5.0];
+        let max = [20.0, 15.0, 45.0];
+        let plane = shadow_catcher_plane(min, max).expect("valid bounds produce plane");
+        let expected_radius =
+            ((40.0_f64.powi(2) + 30.0_f64.powi(2) + 40.0_f64.powi(2)).sqrt() * 0.5).max(1.0);
+        assert!(
+            (plane[3] - (expected_radius * 2.2) as f32).abs() < 1.0e-3,
+            "expected widened half-extent radius * 2.2 = {}, got {}",
+            expected_radius * 2.2,
+            plane[3]
+        );
+
+        let vp = identity_matrix();
+        let params = [1.0, 0.1, 1.0 / SHADOW_MAP_SIZE as f32, 0.78];
+
+        // Camera looking up from below min.z disables the floor shadow catcher.
+        let below = shadow_catcher_for_camera(true, min, max, [0.0, 0.0, 4.9], vp, vp, params);
+        assert!(below.is_none(), "shadow catcher must disable when eye.z < bounds.min.z");
+
+        // Camera at or above min.z keeps it enabled.
+        let above = shadow_catcher_for_camera(true, min, max, [0.0, 0.0, 20.0], vp, vp, params);
+        assert!(above.is_some(), "shadow catcher must enable when eye.z >= bounds.min.z");
+
+        // Explicit shadows=false still disables it even when eye is above.
+        let off = shadow_catcher_for_camera(false, min, max, [0.0, 0.0, 20.0], vp, vp, params);
+        assert!(off.is_none(), "shadow catcher must stay disabled when shadows are off");
+    }
+
+    #[test]
+    fn capture_offscreen_swizzle_handles_bgra_and_rgba() {
+        let width = 2_u32;
+        let height = 2_u32;
+        let padded = align_up_256(width * 4);
+        assert_eq!(padded, 256);
+
+        let mut src = vec![0xEE_u8; (padded * height) as usize];
+        // Row 0: pixel(0,0) = [10, 20, 30, 40], pixel(1,0) = [50, 60, 70, 80]
+        src[0..8].copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        // Row 1: pixel(0,1) = [90, 100, 110, 120], pixel(1,1) = [130, 140, 150, 160]
+        let r1 = padded as usize;
+        src[r1..r1 + 8].copy_from_slice(&[90, 100, 110, 120, 130, 140, 150, 160]);
+
+        for fmt in [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb] {
+            let rgba = copy_padded_pixels_to_rgba(&src, width, height, padded, fmt);
+            assert_eq!(
+                rgba,
+                vec![30, 20, 10, 255, 70, 60, 50, 255, 110, 100, 90, 255, 150, 140, 130, 255,],
+                "BGRA swizzle failed for {fmt:?}"
+            );
+        }
+
+        for fmt in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
+            let rgba = copy_padded_pixels_to_rgba(&src, width, height, padded, fmt);
+            assert_eq!(
+                rgba,
+                vec![10, 20, 30, 255, 50, 60, 70, 255, 90, 100, 110, 255, 130, 140, 150, 255,],
+                "RGBA copy failed for {fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transparent_cull_passes_draw_back_faces_before_front_faces() {
+        assert_eq!(
+            TRANSPARENT_CULL_PASSES,
+            [wgpu::Face::Front, wgpu::Face::Back],
+            "translucent X-ray must cull front faces first (drawing back faces) then cull back faces (drawing front faces)"
+        );
+    }
+
+    #[test]
+    fn offscreen_view_overrides_stay_independent_of_live_toggles() {
+        let default_view = crate::viewport::OffscreenViewOverrides::default().resolve(false);
+        assert!(!default_view.translucent, "default scratch capture must be opaque");
+        assert!(!default_view.clip_enabled, "default scratch capture must disable section cut");
+        assert!(!default_view.grid, "default scratch capture must hide grid when grid=false");
+        assert!(default_view.shadows, "default scratch capture must keep studio shadows");
+        assert!(default_view.edges, "default scratch capture must keep crisp edges");
+
+        let custom = crate::viewport::OffscreenViewOverrides {
+            translucent: Some(true),
+            clip_enabled: Some(true),
+            clip_axis: Some(crate::viewport::ClipAxis::Y),
+            clip_position: Some(0.35),
+            shadows: Some(false),
+            edges: Some(false),
+            ..Default::default()
+        }
+        .resolve(true);
+        assert!(custom.translucent);
+        assert!(custom.clip_enabled);
+        assert_eq!(custom.clip_axis, crate::viewport::ClipAxis::Y);
+        assert!((custom.clip_position - 0.35).abs() < 1.0e-6);
+        assert!(!custom.shadows);
+        assert!(!custom.edges);
+        assert!(custom.grid);
     }
 }

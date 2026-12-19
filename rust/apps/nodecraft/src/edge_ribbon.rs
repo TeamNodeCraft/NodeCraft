@@ -180,6 +180,8 @@ pub(crate) struct EdgeUniforms {
     /// x: [`nodecraft_layers::PlanEdgeClass`] bits the setting shows. It is the
     /// only state a seam toggle writes; the edge buffer never changes.
     pub mask: [u32; 4],
+    /// Section clip plane `[nx, ny, nz, d]`; zero disables clipping.
+    pub clip_plane: [f32; 4],
 }
 
 impl EdgeUniforms {
@@ -198,6 +200,7 @@ impl EdgeUniforms {
             colour,
             // Seams are hidden unless the caller opts in (the default setting).
             mask: [0; 4],
+            clip_plane: [0.0; 4],
         }
     }
 
@@ -205,6 +208,13 @@ impl EdgeUniforms {
     #[must_use]
     pub(crate) fn show_seams(mut self, show: bool) -> Self {
         self.mask[0] = nodecraft_layers::PlanEdgeClass::mask(show);
+        self
+    }
+
+    /// Set the section clip plane (`[0.0; 4]` disables clipping).
+    #[must_use]
+    pub(crate) fn with_clip_plane(mut self, clip_plane: [f32; 4]) -> Self {
+        self.clip_plane = clip_plane;
         self
     }
 }
@@ -216,6 +226,7 @@ struct U {
     screen: vec4<f32>,
     colour: vec4<f32>,
     mask: vec4<u32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -233,6 +244,7 @@ struct In {
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) colour: vec4<f32>,
+    @location(1) world: vec3<f32>,
 };
 
 @vertex
@@ -242,20 +254,30 @@ fn vs(in: In, @builtin(vertex_index) vi: u32) -> Out {
     if (edge_class_hidden(in.edge_class, u.mask.x)) {
         out.position = vec4<f32>(0.0);
         out.colour = vec4<f32>(0.0);
+        out.world = vec3<f32>(0.0);
         return out;
     }
     let model = u.extra_model * mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
-    let ca = u.view_proj * model * vec4<f32>(in.a, 1.0);
-    let cb = u.view_proj * model * vec4<f32>(in.b, 1.0);
+    let wa = model * vec4<f32>(in.a, 1.0);
+    let wb = model * vec4<f32>(in.b, 1.0);
+    let ca = u.view_proj * wa;
+    let cb = u.view_proj * wb;
     let ribbon = edge_ribbon(ca, cb, u.screen.xy, u.screen.z, vi);
     out.position = ribbon.position;
     let instance_alpha = mix(1.0, in.alpha, u.screen.w);
     out.colour = vec4<f32>(u.colour.rgb, u.colour.a * instance_alpha * ribbon.alpha);
+    var ts = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    out.world = mix(wa.xyz, wb.xyz, ts[vi % 6u]);
     return out;
 }
 
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
     return in.colour;
 }
 "#;

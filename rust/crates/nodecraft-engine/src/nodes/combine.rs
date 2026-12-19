@@ -40,7 +40,7 @@ impl BuiltinNode for Combine {
                 .map(|error| format!("Combine has failed operands: {error}"))
                 .unwrap_or_else(|| "Combine Part has no inputs".into()));
         }
-        Ok(Part { bodies, sketches })
+        Ok(Part { bodies, sketches, datums: Vec::new() })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

@@ -16,6 +16,7 @@ use super::{PRIMITIVE_TYPES, resolve_choice};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockSection {
     Create,
+    Axis,
     Modify,
     Boolean,
     Pattern,
@@ -71,8 +72,9 @@ pub struct NodeMetadata {
     pub icon_kind: IconKind,
     /// Inspector badge, for example "Feature" or "Output".
     pub category: &'static str,
-    /// Inspector section heading, for example "FILLET".
-    pub section: &'static str,
+    /// Inspector section heading override, for example `"PARAMETERS"` or `"VALUES"`.
+    /// `None` derives the heading from `label.to_ascii_uppercase()`.
+    pub section: Option<&'static str>,
     /// Inspector/dock display label.
     pub label: &'static str,
     /// Node-canvas card title. Some card titles are shorter than the inspector
@@ -98,13 +100,23 @@ pub struct PrimitiveMetadata {
     pub dock_label: &'static str,
 }
 
+impl NodeMetadata {
+    /// Inspector section heading: the explicit override if set, otherwise
+    /// `label` uppercased.
+    #[must_use]
+    pub fn section_title(&self) -> std::borrow::Cow<'static, str> {
+        match self.section {
+            Some(section) => std::borrow::Cow::Borrowed(section),
+            None => std::borrow::Cow::Owned(self.label.to_ascii_uppercase()),
+        }
+    }
+}
+
 const fn plain(
     node_type: &'static str,
     icon: &'static str,
     category: &'static str,
-    section: &'static str,
     label: &'static str,
-    card_label: &'static str,
     description: &'static str,
 ) -> NodeMetadata {
     NodeMetadata {
@@ -112,14 +124,24 @@ const fn plain(
         icon,
         icon_kind: IconKind::Static,
         category,
-        section,
+        section: None,
         label,
-        card_label,
+        card_label: label,
         dock_label: label,
         description,
         description_kind: DescriptionKind::Static,
         dock: None,
     }
+}
+
+const fn with_section(mut metadata: NodeMetadata, section: &'static str) -> NodeMetadata {
+    metadata.section = Some(section);
+    metadata
+}
+
+const fn with_card_label(mut metadata: NodeMetadata, card_label: &'static str) -> NodeMetadata {
+    metadata.card_label = card_label;
+    metadata
 }
 
 const fn with_dock_label(mut metadata: NodeMetadata, dock_label: &'static str) -> NodeMetadata {
@@ -156,14 +178,15 @@ const fn docked(
 pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         with_icon(
-            plain(
-                "solid",
-                "box",
-                "Solid",
+            with_section(
+                plain(
+                    "solid",
+                    "box",
+                    "Solid",
+                    "Solid",
+                    "Creates a parametric primitive solid. Dimensions are in model units.",
+                ),
                 "PARAMETERS",
-                "Solid",
-                "Solid",
-                "Creates a parametric primitive solid. Dimensions are in model units.",
             ),
             IconKind::Primitive,
         ),
@@ -174,26 +197,31 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         Some("box"),
     ),
     with_icon(
-        plain(
-            "primitive",
-            "box",
-            "Solid",
+        with_section(
+            plain(
+                "primitive",
+                "box",
+                "Solid",
+                "Solid",
+                "Creates a parametric primitive solid. Dimensions are in model units.",
+            ),
             "PARAMETERS",
-            "Solid",
-            "Solid",
-            "Creates a parametric primitive solid. Dimensions are in model units.",
         ),
         IconKind::Primitive,
     ),
     docked(
-        plain(
-            "stepimporter",
-            "import",
-            "Import",
-            "CAD FILE",
-            "Import CAD",
+        with_card_label(
+            with_section(
+                plain(
+                    "stepimporter",
+                    "import",
+                    "Import",
+                    "Import CAD",
+                    "Imports CAD solids with cadmpeg: STEP (AP203/AP214/AP242), FreeCAD .FCStd and Rhino .3dm are detected from the file contents.",
+                ),
+                "CAD FILE",
+            ),
             "Import STEP",
-            "Imports CAD solids with cadmpeg: STEP (AP203/AP214/AP242), FreeCAD .FCStd and Rhino .3dm are detected from the file contents.",
         ),
         DockSection::Io,
         "",
@@ -203,10 +231,36 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     ),
     docked(
         plain(
+            "axis",
+            "axis",
+            "Axis",
+            "Axis",
+            "Creates a parametric construction axis from world axes, two points, two planes, an edge, or a planar/curved face.",
+        ),
+        DockSection::Axis,
+        "Axes",
+        10,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "plane",
+            "plane",
+            "Axis",
+            "Plane",
+            "Creates a parametric construction plane offset from a plane/face, tangent to a curved face, angled around an axis, or midplane.",
+        ),
+        DockSection::Axis,
+        "Planes",
+        20,
+        true,
+        None,
+    ),
+    docked(
+        plain(
             "translate",
             "translate",
-            "Transform",
-            "TRANSFORM",
             "Transform",
             "Transform",
             "Moves and rotates the incoming shape. Select it in the graph or use the viewport gizmo.",
@@ -219,11 +273,23 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     ),
     docked(
         plain(
+            "scale",
+            "translate",
+            "Transform",
+            "Scale",
+            "Scales the incoming shape uniformly or per axis about a center point.",
+        ),
+        DockSection::Modify,
+        "",
+        5,
+        false,
+        None,
+    ),
+    docked(
+        plain(
             "mirror",
             "mirror",
             "Node",
-            "MIRROR",
-            "Mirror",
             "Mirror",
             "Reflects the incoming shape across a world plane.",
         ),
@@ -234,14 +300,15 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain(
-            "combine",
-            "combine",
-            "Part",
+        with_section(
+            plain(
+                "combine",
+                "combine",
+                "Part",
+                "Combine to Part",
+                "Collects every connected shape into a single Part.",
+            ),
             "SHAPES",
-            "Combine to Part",
-            "Combine to Part",
-            "Collects every connected shape into a single Part.",
         ),
         DockSection::Organise,
         "",
@@ -252,14 +319,15 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         with_description(
             with_icon(
-                plain(
-                    "boolean",
-                    "union",
-                    "Boolean",
+                with_section(
+                    plain(
+                        "boolean",
+                        "union",
+                        "Boolean",
+                        "Boolean",
+                        "Combines both input shapes into one result.",
+                    ),
                     "OPERATION",
-                    "Boolean",
-                    "Boolean",
-                    "Combines both input shapes into one result.",
                 ),
                 IconKind::BooleanMode,
             ),
@@ -271,16 +339,34 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         false,
         None,
     ),
+    docked(
+        plain(
+            "split",
+            "subtract",
+            "Boolean",
+            "Split",
+            "Splits a solid by a plane or tool sheet, or imprints tool edges onto it.",
+        ),
+        DockSection::Boolean,
+        "",
+        1,
+        false,
+        None,
+    ),
     with_description(
         with_icon(
-            plain(
-                "fuse",
-                "union",
+            with_card_label(
+                with_section(
+                    plain(
+                        "fuse",
+                        "union",
+                        "Boolean",
+                        "Fuse",
+                        "Combines both input shapes into one result.",
+                    ),
+                    "OPERATION",
+                ),
                 "Boolean",
-                "OPERATION",
-                "Fuse",
-                "Boolean",
-                "Combines both input shapes into one result.",
             ),
             IconKind::BooleanMode,
         ),
@@ -291,8 +377,6 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "chamfer",
             "chamfer",
             "Feature",
-            "CHAMFER",
-            "Chamfer",
             "Chamfer",
             "Cuts selected edges of the incoming shape.",
         ),
@@ -307,8 +391,6 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "fillet",
             "fillet",
             "Feature",
-            "FILLET",
-            "Fillet",
             "Fillet",
             "Rounds selected edges of the incoming shape.",
         ),
@@ -323,8 +405,6 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "shell",
             "shell",
             "Feature",
-            "SHELL",
-            "Shell",
             "Shell",
             "Hollows the incoming shape by removing selected faces.",
         ),
@@ -335,14 +415,15 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain(
-            "offsetfaces",
-            "offsetfaces",
-            "Feature",
+        with_section(
+            plain(
+                "offsetfaces",
+                "offsetfaces",
+                "Feature",
+                "Offset Faces",
+                "Moves the selected faces along their normals.",
+            ),
             "OFFSET",
-            "Offset Faces",
-            "Node",
-            "Moves the selected faces along their normals.",
         ),
         DockSection::Modify,
         "",
@@ -352,13 +433,70 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     ),
     docked(
         plain(
-            "extrude",
-            "extrude",
-            "Operation",
+            "draft",
+            "offsetfaces",
+            "Feature",
+            "Draft",
+            "Applies a taper draft angle to selected faces along a pull axis.",
+        ),
+        DockSection::Modify,
+        "",
+        6,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "hole",
+            "hole",
+            "Feature",
+            "Hole",
+            "Drills a simple, counterbored, or countersunk hole.",
+        ),
+        DockSection::Modify,
+        "",
+        7,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "thicken",
+            "shell",
+            "Feature",
+            "Thicken",
+            "Thickens a sheet into a solid or offsets its surface along face normals.",
+        ),
+        DockSection::Modify,
+        "",
+        7,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "sheettosolid",
+            "shell",
+            "Feature",
+            "Sheet to Solid",
+            "Sews open sheet bodies into a closed solid or thickens them.",
+        ),
+        DockSection::Modify,
+        "",
+        8,
+        false,
+        None,
+    ),
+    docked(
+        with_section(
+            plain(
+                "extrude",
+                "extrude",
+                "Operation",
+                "Extrude",
+                "Extrudes a sketch profile by the given amount.",
+            ),
             "EXTRUSION",
-            "Extrude",
-            "Extrude",
-            "Extrudes a sketch profile by the given amount.",
         ),
         DockSection::Create,
         "Features",
@@ -367,7 +505,35 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain("loft", "loft", "Node", "VALUES", "Loft", "Loft", ""),
+        plain(
+            "revolve",
+            "extrude",
+            "Operation",
+            "Revolve",
+            "Revolves a sketch profile around an axis by the given angle.",
+        ),
+        DockSection::Create,
+        "Features",
+        23,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "sweep",
+            "extrude",
+            "Operation",
+            "Sweep",
+            "Sweeps a sketch profile along a path curve.",
+        ),
+        DockSection::Create,
+        "Features",
+        24,
+        false,
+        None,
+    ),
+    docked(
+        with_section(plain("loft", "loft", "Node", "Loft", ""), "VALUES"),
         DockSection::Create,
         "Features",
         21,
@@ -375,7 +541,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain("surfaceloft", "surfaceloft", "Node", "VALUES", "Surface Loft", "Surface Loft", ""),
+        with_section(plain("surfaceloft", "surfaceloft", "Node", "Surface Loft", ""), "VALUES"),
         DockSection::Create,
         "Features",
         22,
@@ -387,8 +553,6 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "scatter",
             "scatter",
             "Generator",
-            "SCATTER",
-            "Scatter",
             "Scatter",
             "Repeats a shape across a seeded area.",
         ),
@@ -403,8 +567,6 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "circularpattern",
             "circular-pattern",
             "Pattern",
-            "CIRCULAR PATTERN",
-            "Circular Pattern",
             "Circular Pattern",
             "Repeats a shape around an axis.",
         ),
@@ -415,7 +577,21 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain("sketch", "sketch", "Sketch", "SKETCH", "Sketch", "Sketch", ""),
+        plain(
+            "linearpattern",
+            "scatter",
+            "Pattern",
+            "Linear Pattern",
+            "Repeats a shape in a linear or 3D grid array.",
+        ),
+        DockSection::Pattern,
+        "",
+        3,
+        false,
+        None,
+    ),
+    docked(
+        plain("sketch", "sketch", "Sketch", "Sketch", ""),
         DockSection::Create,
         "Sketch",
         0,
@@ -423,7 +599,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain("spline", "spline", "Curve", "SPLINE", "Spline", "Spline", ""),
+        plain("spline", "spline", "Curve", "Spline", ""),
         DockSection::Create,
         "Sketch",
         1,
@@ -432,13 +608,28 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     ),
     docked(
         plain(
-            "exporter",
-            "export",
-            "Output",
+            "helix",
+            "spline",
+            "Curve",
+            "Helix",
+            "Creates a 3D helical or conical spiral curve path.",
+        ),
+        DockSection::Create,
+        "Sketch",
+        2,
+        false,
+        None,
+    ),
+    docked(
+        with_section(
+            plain(
+                "exporter",
+                "export",
+                "Output",
+                "Export STEP",
+                "Writes the connected shape to a STEP file on disk.",
+            ),
             "OUTPUT FILE",
-            "Export STEP",
-            "Export STEP",
-            "Writes the connected shape to a STEP file on disk.",
         ),
         DockSection::Io,
         "",
@@ -448,7 +639,10 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     ),
     docked(
         with_dock_label(
-            plain("linkedpart", "linked", "Output", "VALUES", "Linkedpart", "Linked Part", ""),
+            with_card_label(
+                with_section(plain("linkedpart", "linked", "Output", "Linkedpart", ""), "VALUES"),
+                "Linked Part",
+            ),
             "Linked Part",
         ),
         DockSection::Io,
@@ -458,7 +652,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain("graph", "graph", "Graph", "GRAPH", "Graph", "Graph", ""),
+        plain("graph", "graph", "Graph", "Graph", ""),
         DockSection::Organise,
         "",
         1,
@@ -470,24 +664,23 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "group",
             "group",
             "Graph",
-            "GRAPH",
-            "Graph",
             "Graph",
             "Graph with {count} child node(s), {inputs} input port(s) and {outputs} output port(s). It is flattened into the parent graph during evaluation.",
         ),
         DescriptionKind::GroupSummary,
     ),
-    plain("groupinput", "box", "Interface", "GRAPH INTERFACE", "Graph Input", "Graph Input", ""),
-    plain("groupoutput", "box", "Interface", "GRAPH INTERFACE", "Graph Output", "Graph Output", ""),
-    plain("time", "box", "Node", "VALUES", "Time", "Node", ""),
-    plain("sceneTransform", "box", "Node", "VALUES", "SceneTransform", "Node", ""),
+    with_section(plain("groupinput", "box", "Interface", "Graph Input", ""), "GRAPH INTERFACE"),
+    with_section(plain("groupoutput", "box", "Interface", "Graph Output", ""), "GRAPH INTERFACE"),
+    with_card_label(with_section(plain("time", "box", "Node", "Time", ""), "VALUES"), "Node"),
+    with_card_label(
+        with_section(plain("sceneTransform", "box", "Node", "SceneTransform", ""), "VALUES"),
+        "Node",
+    ),
     docked(
         plain(
             "look",
             "look",
             "Feature",
-            "LOOK",
-            "Look",
             "Look",
             "Applies a colour to every body in the incoming Part. The geometry is unchanged.",
         ),
@@ -498,12 +691,24 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
+        plain(
+            "nodegroup",
+            "nodegroup",
+            "Organise",
+            "Frame",
+            "Wraps nodes inside a named, coloured visual frame on the canvas.",
+        ),
+        DockSection::Organise,
+        "",
+        3,
+        false,
+        None,
+    ),
+    docked(
         with_dock_label(
             plain(
                 "script",
                 "graph",
-                "Script",
-                "SCRIPT",
                 "Script",
                 "Script",
                 "Generates or modifies geometry using a Rhai script and custom controls.",
@@ -518,12 +723,12 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     ),
     // Legacy document node types: the canvas and inspector still resolve them so
     // an older file keeps its icon and title.
-    plain("box", "box", "Node", "VALUES", "Box", "Box", ""),
-    plain("cylinder", "cylinder", "Node", "VALUES", "Cylinder", "Cylinder", ""),
-    plain("cone", "cone", "Node", "VALUES", "Cone", "Cone", ""),
-    plain("sphere", "sphere", "Node", "VALUES", "Sphere", "Sphere", ""),
-    plain("torus", "torus", "Node", "VALUES", "Torus", "Torus", ""),
-    plain("wedge", "wedge", "Node", "VALUES", "Wedge", "Wedge", ""),
+    with_section(plain("box", "box", "Node", "Box", ""), "VALUES"),
+    with_section(plain("cylinder", "cylinder", "Node", "Cylinder", ""), "VALUES"),
+    with_section(plain("cone", "cone", "Node", "Cone", ""), "VALUES"),
+    with_section(plain("sphere", "sphere", "Node", "Sphere", ""), "VALUES"),
+    with_section(plain("torus", "torus", "Node", "Torus", ""), "VALUES"),
+    with_section(plain("wedge", "wedge", "Node", "Wedge", ""), "VALUES"),
 ];
 
 /// Primitive kind icon keys and dock order. Labels remain in [`PRIMITIVE_TYPES`].
@@ -669,14 +874,18 @@ mod tests {
             assert!(seen.insert(row.node_type), "duplicate metadata row {}", row.node_type);
             assert!(!row.icon.is_empty(), "{} has no icon key", row.node_type);
             assert!(!row.category.is_empty(), "{} has no category", row.node_type);
-            assert!(!row.section.is_empty(), "{} has no section", row.node_type);
+            assert!(!row.section_title().is_empty(), "{} has no section", row.node_type);
             assert!(!row.label.is_empty(), "{} has no label", row.node_type);
             assert!(!row.card_label.is_empty(), "{} has no card label", row.node_type);
             assert!(!row.dock_label.is_empty(), "{} has no dock label", row.node_type);
             if let Some(dock) = row.dock {
+                let has_mode_choices =
+                    crate::fields(row.node_type).unwrap_or(&[]).iter().any(|field| {
+                        field.key == "mode" && matches!(field.kind, crate::FieldKind::Choice(_))
+                    });
                 assert!(
-                    !dock.split || dock.primitive.is_some(),
-                    "{} split dock entry has no primitive",
+                    !dock.split || dock.primitive.is_some() || has_mode_choices,
+                    "{} split dock entry has neither primitive nor mode choices",
                     row.node_type
                 );
             }
@@ -735,7 +944,7 @@ mod tests {
         assert_eq!(script.card_label, "Script");
         assert_eq!(script.dock_label, "New Script");
         assert_eq!(script.category, "Script");
-        assert_eq!(script.section, "SCRIPT");
+        assert_eq!(script.section_title(), "SCRIPT");
         assert_eq!(
             script.dock.map(|dock| (dock.section, dock.group, dock.order)),
             Some((DockSection::Scripts, "", 0))

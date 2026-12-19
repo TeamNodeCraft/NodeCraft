@@ -1,9 +1,16 @@
-//! Thin Rust CLI over the NodeCraft Rust worker.
+//! Thin Rust CLI over the NodeCraft session + engine stack.
 //!
-//! It prepares a graph request, spawns `nodecraft-worker`, and prints the
-//! response; evaluation remains entirely in the worker (the new solidcore stack).
+//! Loads documents through `nodecraft-session` (canonicalizing, migrating,
+//! applying `--set` commands, and flattening `Graph` subgraphs / linked parts
+//! identically to the GUI app), then evaluates either in-process (`--check`) or
+//! through `nodecraft-worker`.
 
+mod mcp;
+
+use nodecraft_session::flat::FlatGraphCache;
+use nodecraft_session::{Command as SessionCommand, GraphDocument, Session, store};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +19,9 @@ struct Args {
     graph: PathBuf,
     targets: Vec<String>,
     all_targets: bool,
+    check: bool,
     mesh: bool,
+    save: bool,
     export: Option<PathBuf>,
     format: Option<String>,
     json: bool,
@@ -23,12 +32,14 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
-    let graph = args.next().ok_or("usage: nodecraft GRAPH.nodecraft [--target ID] [--all-targets] [--mesh] [--time] [--set NODE:FIELD=VALUE] [--log PATH] [--export PATH] [--json]")?;
+    let graph = args.next().ok_or("usage: nodecraft GRAPH.nodecraft [--check] [--target ID] [--all-targets] [--mesh] [--time] [--set NODE:FIELD=VALUE] [--save] [--log PATH] [--export PATH] [--json]")?;
     let mut out = Args {
         graph: PathBuf::from(graph),
         targets: Vec::new(),
         all_targets: false,
+        check: false,
         mesh: false,
+        save: false,
         export: None,
         format: None,
         json: false,
@@ -40,7 +51,9 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--target" => out.targets.push(args.next().ok_or("--target needs a node id")?),
             "--all-targets" | "--all" => out.all_targets = true,
+            "--check" => out.check = true,
             "--mesh" => out.mesh = true,
+            "--save" => out.save = true,
             "--json" => out.json = true,
             "--time" => out.time = true,
             "--log" => out.log = Some(PathBuf::from(args.next().ok_or("--log needs a path")?)),
@@ -91,6 +104,13 @@ fn terminal_targets(nodes: &[Value], connections: &[Value]) -> Vec<String> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        if let Err(error) = mcp::run_stdio() {
+            eprintln!("error: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     if let Err(error) = nodecraft_engine::thread_pools::init_rayon_pool() {
         eprintln!("{error}");
     }
@@ -102,28 +122,9 @@ fn main() {
     }
 }
 
-fn run() -> Result<(), String> {
-    let args = parse_args()?;
-    if args.time && cfg!(debug_assertions) {
-        eprintln!("warning: --time in a debug build; timings are not release-representative");
-    }
-    let text = std::fs::read_to_string(&args.graph)
-        .map_err(|error| format!("{}: {error}", args.graph.display()))?;
-    let document: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("{}: {error}", args.graph.display()))?;
-    let mut nodes =
-        document.get("nodes").and_then(Value::as_array).cloned().ok_or("graph needs nodes[]")?;
-    let mut connections = document
-        .get("connections")
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or("graph needs connections[]")?;
-    let viewed: Vec<String> = document
-        .get("viewedNodes")
-        .and_then(Value::as_object)
-        .map(|values| values.values().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
-    for patch in &args.patches {
+fn parse_set_commands(patches: &[String]) -> Result<Vec<SessionCommand>, String> {
+    let mut commands = Vec::with_capacity(patches.len());
+    for patch in patches {
         let (path, raw) = patch
             .split_once('=')
             .ok_or_else(|| format!("--set expects NODE:FIELD=VALUE, got {patch}"))?;
@@ -131,12 +132,80 @@ fn run() -> Result<(), String> {
             .split_once(':')
             .ok_or_else(|| format!("--set expects NODE:FIELD=VALUE, got {patch}"))?;
         let value = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| json!(raw));
-        let node = nodes
-            .iter_mut()
-            .find(|node| node.get("id").and_then(Value::as_str) == Some(node_id))
-            .ok_or_else(|| format!("--set node {node_id} not found"))?;
-        node["values"][field] = value;
+        commands.push(SessionCommand::SetValue {
+            node: node_id.to_owned(),
+            field: field.to_owned(),
+            value,
+        });
     }
+    Ok(commands)
+}
+
+fn prepare_flat_document(
+    document: GraphDocument,
+    graph_path: Option<&Path>,
+    patches: &[String],
+) -> Result<(GraphDocument, GraphDocument), String> {
+    let mut session = Session::new(document);
+    if let Some(path) = graph_path {
+        let import_cmds = store::import_path_commands(session.document(), path);
+        if !import_cmds.is_empty() {
+            session
+                .apply_derived_commands(&import_cmds)
+                .map_err(|error| format!("import path resolution failed: {error}"))?;
+        }
+    }
+    let set_cmds = parse_set_commands(patches)?;
+    if !set_cmds.is_empty() {
+        session.apply_commands(&set_cmds).map_err(|error| format!("--set failed: {error}"))?;
+    }
+    let edited = session.document().clone();
+    let mut cache = FlatGraphCache::new();
+    let flat = cache
+        .resolve(&edited, &BTreeMap::new())
+        .map_err(|error| format!("graph flatten failed: {error}"))?
+        .document()
+        .clone();
+    Ok((edited, flat))
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    if args.time && cfg!(debug_assertions) {
+        eprintln!("warning: --time in a debug build; timings are not release-representative");
+    }
+    let raw_text = std::fs::read_to_string(&args.graph)
+        .map_err(|error| format!("{}: {error}", args.graph.display()))?;
+    let raw_json: Value = serde_json::from_str(&raw_text)
+        .map_err(|error| format!("{}: {error}", args.graph.display()))?;
+    let viewed: Vec<String> = raw_json
+        .get("viewedNodes")
+        .and_then(Value::as_object)
+        .map(|values| values.values().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+
+    let loaded = store::load(&args.graph)?;
+    let (edited, flat) = prepare_flat_document(loaded, Some(&args.graph), &args.patches)?;
+    if args.save {
+        store::save_atomic(&args.graph, &edited)?;
+    }
+    let mut nodes: Vec<Value> = flat
+        .nodes
+        .iter()
+        .map(|node| {
+            serde_json::to_value(node)
+                .map_err(|error| format!("serialize node {}: {error}", node.id))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut connections: Vec<Value> = flat
+        .connections
+        .iter()
+        .map(|link| {
+            serde_json::to_value(link).map_err(|error| {
+                format!("serialize connection {}->{}: {error}", link.from, link.to)
+            })
+        })
+        .collect::<Result<_, _>>()?;
     let mut targets = if args.all_targets {
         nodes
             .iter()
@@ -148,13 +217,16 @@ fn run() -> Result<(), String> {
         args.targets.clone()
     };
     for viewed in viewed {
-        if !targets.contains(&viewed) {
+        if nodes.iter().any(|n| n.get("id").and_then(Value::as_str) == Some(viewed.as_str()))
+            && !targets.contains(&viewed)
+        {
             targets.push(viewed);
         }
     }
     if targets.is_empty() {
         return Err("no target node".into());
     }
+    let original_targets = targets.clone();
     if let Some(path) = &args.export {
         let absolute = path
             .canonicalize()
@@ -190,9 +262,18 @@ fn run() -> Result<(), String> {
             selected
         };
         connections.push(json!({"from":source,"out":"shape","to":"__cli_export","in":"shape"}));
-        targets = vec!["__cli_export".into()];
+        if args.check {
+            if !targets.iter().any(|t| t == "__cli_export") {
+                targets.push("__cli_export".into());
+            }
+        } else {
+            targets = vec!["__cli_export".into()];
+        }
     }
     let request = json!({"requestId":1,"targets":targets,"meshTargets":if args.mesh { targets.clone() } else { Vec::<String>::new() },"nodes":nodes,"connections":connections,"binaryMesh":true});
+    if args.check {
+        return run_exact_check(&args, request, &original_targets);
+    }
     let worker = worker_binary()?;
     let stderr =
         if std::env::var("NODECRAFT_CLI_DEBUG").is_ok() { Stdio::inherit() } else { Stdio::null() };
@@ -288,4 +369,199 @@ fn run() -> Result<(), String> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Result<(), String> {
+    let mut request: nodecraft_protocol::Request =
+        serde_json::from_value(raw_request).map_err(|error| format!("invalid request: {error}"))?;
+    if args.export.is_some() {
+        request.run_exporters = true;
+    }
+    let output =
+        nodecraft_engine::evaluate_exact(request, nodecraft_engine::EngineCache::new(), None);
+    let mut target_reports = serde_json::Map::new();
+    for id in targets {
+        let mut entry = serde_json::Map::new();
+        if let Some(part) = output.exact_parts.get(id) {
+            let realized = part.realized_breps()?;
+            let mut faces = 0usize;
+            let mut edges = 0usize;
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            let mut has_bounds = false;
+            for brep in &realized {
+                faces += brep.faces().count();
+                edges += brep.edges().len();
+                if let Some((lo, hi)) = brep.bounds() {
+                    has_bounds = true;
+                    for axis in 0..3 {
+                        min[axis] = min[axis].min(lo[axis]);
+                        max[axis] = max[axis].max(hi[axis]);
+                    }
+                }
+            }
+            let datums: Vec<Value> = part
+                .datums
+                .iter()
+                .map(|datum| match datum {
+                    nodecraft_exact::Datum::Axis(a) => json!({
+                        "kind": "axis",
+                        "origin": a.origin,
+                        "dir": a.dir,
+                    }),
+                    nodecraft_exact::Datum::Plane(p) => json!({
+                        "kind": "plane",
+                        "origin": p.origin,
+                        "normal": p.normal,
+                    }),
+                })
+                .collect();
+            entry.insert("bodies".into(), json!(realized.len()));
+            entry.insert("faces".into(), json!(faces));
+            entry.insert("edges".into(), json!(edges));
+            if has_bounds {
+                entry.insert("bounds".into(), json!({"min": min, "max": max}));
+            }
+            if !datums.is_empty() {
+                entry.insert("datums".into(), json!(datums));
+            }
+        } else {
+            entry.insert("missing".into(), json!(true));
+        }
+        target_reports.insert(id.clone(), Value::Object(entry));
+    }
+
+    if args.time {
+        println!("TIME {:.3} ms", output.response.evaluation_ms);
+    }
+    if args.json {
+        let summary = json!({
+            "graph": args.graph.to_string_lossy(),
+            "ok": output.response.node_errors.is_empty(),
+            "evaluationMs": output.response.evaluation_ms,
+            "nodeErrors": output.response.node_errors,
+            "nodeWarnings": output.response.node_warnings,
+            "targets": target_reports,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    } else {
+        for (id, msg) in &output.response.node_errors {
+            println!("ERROR {id}: {msg}");
+        }
+        for (id, warns) in &output.response.node_warnings {
+            for warn in warns {
+                println!("WARN {id}: {warn}");
+            }
+        }
+        for (id, report) in &target_reports {
+            let bodies = report.get("bodies").and_then(Value::as_u64).unwrap_or(0);
+            let faces = report.get("faces").and_then(Value::as_u64).unwrap_or(0);
+            let edges = report.get("edges").and_then(Value::as_u64).unwrap_or(0);
+            let bounds = report.get("bounds").map_or_else(String::new, |b| {
+                let lo = &b["min"];
+                let hi = &b["max"];
+                format!(
+                    " bounds=[{:.2},{:.2},{:.2}]..[{:.2},{:.2},{:.2}]",
+                    lo[0].as_f64().unwrap_or(0.0),
+                    lo[1].as_f64().unwrap_or(0.0),
+                    lo[2].as_f64().unwrap_or(0.0),
+                    hi[0].as_f64().unwrap_or(0.0),
+                    hi[1].as_f64().unwrap_or(0.0),
+                    hi[2].as_f64().unwrap_or(0.0),
+                )
+            });
+            let datums = report
+                .get("datums")
+                .and_then(Value::as_array)
+                .map(|list| format!(" datums={}", list.len()))
+                .unwrap_or_default();
+            println!("{id}: bodies={bodies} faces={faces} edges={edges}{bounds}{datums}");
+        }
+        if output.response.node_errors.is_empty() {
+            println!("OK");
+        }
+    }
+    if !output.response.node_errors.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nodecraft_session::{GraphConnection, GraphDefinition, GraphInterface, GraphNode};
+
+    #[test]
+    fn prepare_flat_document_applies_set_and_flattens_graph_definitions() {
+        let mut doc = GraphDocument::new("cli-flat-test");
+        doc.definitions.push(GraphDefinition {
+            id: "def_box".into(),
+            name: "BoxMaker".into(),
+            kind: "graph".into(),
+            interface: GraphInterface { inputs: vec![], outputs: vec!["shape".into()] },
+            nodes: vec![
+                GraphNode {
+                    id: "inner_box".into(),
+                    node_type: "solid".into(),
+                    values: json!({"primitiveType": "box", "length": 10.0, "width": 10.0, "height": 10.0}),
+                    expressions: Default::default(),
+                    suppressed: false,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                GraphNode {
+                    id: "inner_out".into(),
+                    node_type: "groupoutput".into(),
+                    values: json!({"port": "shape"}),
+                    expressions: Default::default(),
+                    suppressed: false,
+                    x: 0.0,
+                    y: 120.0,
+                },
+            ],
+            connections: vec![GraphConnection {
+                from: "inner_box".into(),
+                to: "inner_out".into(),
+                input: "shape".into(),
+                out: "shape".into(),
+            }],
+            groups: vec![],
+        });
+        doc.nodes.push(GraphNode {
+            id: "g1".into(),
+            node_type: "graph".into(),
+            values: json!({"definition": "def_box"}),
+            expressions: Default::default(),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        doc.nodes.push(GraphNode {
+            id: "move1".into(),
+            node_type: "translate".into(),
+            values: json!({"x": 0.0, "y": 0.0, "z": 0.0}),
+            expressions: Default::default(),
+            suppressed: false,
+            x: 0.0,
+            y: 160.0,
+        });
+        doc.connections.push(GraphConnection {
+            from: "g1".into(),
+            to: "move1".into(),
+            input: "shape".into(),
+            out: "shape".into(),
+        });
+
+        let (edited, flat) =
+            prepare_flat_document(doc, None, &["move1:z=25".to_owned()]).expect("prepare flat");
+        let moved = edited.nodes.iter().find(|n| n.id == "move1").expect("move1");
+        assert_eq!(moved.values["z"], json!(25));
+        assert!(
+            !flat.nodes.iter().any(|n| n.node_type == "graph"),
+            "graph node must be flattened before engine evaluation"
+        );
+        assert!(flat.nodes.iter().any(|n| n.id == "move1"));
+        assert!(flat.nodes.iter().any(|n| n.node_type == "solid"));
+    }
 }

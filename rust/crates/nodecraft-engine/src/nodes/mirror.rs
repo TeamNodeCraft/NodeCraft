@@ -21,6 +21,41 @@ impl BuiltinNode for Mirror {
         let Some(source) = ctx.input_part(&["shape"])? else {
             return Err("Part mirror has no input".into());
         };
+        if let Some(plane) = ctx.input_part(&["plane"])?.as_deref().and_then(Part::datum_plane) {
+            let n = plane.normal;
+            let d = n[0] * plane.origin[0] + n[1] * plane.origin[1] + n[2] * plane.origin[2];
+            let linear = [
+                [1.0 - 2.0 * n[0] * n[0], -2.0 * n[0] * n[1], -2.0 * n[0] * n[2]],
+                [-2.0 * n[1] * n[0], 1.0 - 2.0 * n[1] * n[1], -2.0 * n[1] * n[2]],
+                [-2.0 * n[2] * n[0], -2.0 * n[2] * n[1], 1.0 - 2.0 * n[2] * n[2]],
+            ];
+            let translation = [2.0 * d * n[0], 2.0 * d * n[1], 2.0 * d * n[2]];
+            let refl = nodecraft_exact::Affine3::from_linear_translation(linear, translation);
+            let mut mirrored = source.bodies.clone();
+            for body in &mut mirrored {
+                body.placement =
+                    nodecraft_exact::Placement::from_matrix(refl.compose(*body.placement.matrix()));
+                body.realized = Default::default();
+            }
+            let mut sketches = source.sketches.clone();
+            for sketch in &mut sketches {
+                sketch.placement = nodecraft_exact::Placement::from_matrix(
+                    refl.compose(*sketch.placement.matrix()),
+                );
+            }
+            let mirrored_datums: Vec<_> =
+                source.datums.iter().filter_map(|d| d.transformed(&refl)).collect();
+            if !crate::mirror_combine(node.values) {
+                return Ok(Part { bodies: mirrored, sketches, datums: mirrored_datums });
+            }
+            let mut bodies = source.bodies.clone();
+            bodies.extend(mirrored);
+            let mut all_sketches = source.sketches.clone();
+            all_sketches.extend(sketches);
+            let mut all_datums = source.datums.clone();
+            all_datums.extend(mirrored_datums);
+            return Ok(Part { bodies, sketches: all_sketches, datums: all_datums });
+        }
         Ok(source.mirrored(node.values))
     }
 

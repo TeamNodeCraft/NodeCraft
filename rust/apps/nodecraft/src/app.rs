@@ -648,6 +648,37 @@ fn selection_is_edit_target(selected_nodes: &HashSet<String>, edit_target: Optio
     selected_nodes.len() == 1 && edit_target == selected_nodes.iter().next().map(String::as_str)
 }
 
+/// Construction datums (`plane` / `axis`) are shown only when the datum node
+/// itself is selected/breakpointed, or when a direct downstream consumer of
+/// that datum node is selected/breakpointed.
+fn visible_datums_for_selection(
+    document: &GraphDocument,
+    exact_parts: &std::collections::BTreeMap<String, nodecraft_exact::ExactPart>,
+    selected_nodes: &HashSet<String>,
+    viewer_breakpoint: Option<&str>,
+) -> Vec<nodecraft_exact::Datum> {
+    let mut active: HashSet<&str> = selected_nodes.iter().map(String::as_str).collect();
+    if let Some(bp) = viewer_breakpoint {
+        active.insert(bp);
+    }
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut visible_sources: HashSet<&str> = active.clone();
+    for link in &document.connections {
+        if active.contains(link.to.as_str()) {
+            visible_sources.insert(link.from.as_str());
+        }
+    }
+    let mut out = Vec::new();
+    for (node_id, part) in exact_parts {
+        if !part.datums.is_empty() && visible_sources.contains(node_id.as_str()) {
+            out.extend(part.datums.iter().copied());
+        }
+    }
+    out
+}
+
 fn ghost_alpha(view: &crate::viewport::ViewSettings) -> f32 {
     view.ghost_opacity.clamp(0.0, 1.0)
 }
@@ -764,6 +795,12 @@ struct CaptureRequest {
     id: u64,
     reply: Option<Sender<String>>,
     exit_after: bool,
+    /// When true, hide all UI panels, chrome, and (unless overridden) the XY grid
+    /// during capture so the saved PNG shows only the 3D model, then restore.
+    model_only: bool,
+    saved_chrome: Option<bool>,
+    saved_grid: Option<bool>,
+    saved_camera: Option<solidcraft_viewport::Camera>,
     started: Instant,
     frames: u32,
     requests: u32,
@@ -838,6 +875,8 @@ pub struct NodeCraftApp {
     documents: DocumentStore,
     next_document_id: u64,
     selected_nodes: HashSet<String>,
+    selected_group: Option<String>,
+    editing_group: Option<String>,
     selected_connections: HashSet<ConnectionKey>,
     /// The node explicitly entered for editing. Selection alone never opens a
     /// gizmo; double-clicking a node sets this independent edit target.
@@ -1199,6 +1238,7 @@ fn nodecraft_graph_definition(
         interface: definition.interface.clone(),
         nodes: definition.nodes.clone(),
         connections: definition.connections.clone(),
+        groups: definition.groups.clone(),
     }
 }
 
@@ -1504,6 +1544,8 @@ impl NodeCraftApp {
             documents: DocumentStore::new(),
             next_document_id: 1,
             selected_nodes: HashSet::new(),
+            selected_group: None,
+            editing_group: None,
             edit_target: None,
             selected_connections: HashSet::new(),
             viewer_breakpoint: None,
@@ -1587,6 +1629,10 @@ impl NodeCraftApp {
                 id: 1,
                 reply: None,
                 exit_after: true,
+                model_only: render_model,
+                saved_chrome: None,
+                saved_grid: None,
+                saved_camera: None,
                 started: Instant::now(),
                 frames: 0,
                 requests: 0,
@@ -3330,12 +3376,204 @@ impl NodeCraftApp {
         }
     }
 
+    fn add_node_group(&mut self, workspace: egui::Rect) {
+        const PALETTE: &[&str] = &[
+            "#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#a855f7", "#06b6d4", "#ec4899", "#64748b",
+        ];
+        let Some(session) = &self.session else {
+            self.status = "No document".to_owned();
+            return;
+        };
+        let mut idx = session.document().groups.len() + 1;
+        let mut id = format!("frame-{idx}");
+        while session.document().groups.iter().any(|g| g.id == id) {
+            idx += 1;
+            id = format!("frame-{idx}");
+        }
+        let color = PALETTE[(idx - 1) % PALETTE.len()].to_owned();
+        let mut nodes: Vec<String> = session
+            .document()
+            .nodes
+            .iter()
+            .filter(|n| self.selected_nodes.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
+        nodes.dedup();
+        let panel = self.node_editor.panel_rect(workspace);
+        let center =
+            self.node_editor.graph_pos(panel.center()).unwrap_or(egui::Pos2::new(120.0, 120.0));
+        let group = nodecraft_session::NodeGroup {
+            id: id.clone(),
+            name: format!("Frame {idx}"),
+            color,
+            nodes,
+            x: (center.x - 130.0) as f64,
+            y: (center.y - 90.0) as f64,
+            width: 260.0,
+            height: 180.0,
+        };
+        if self.apply_commands(&[Command::AddGroup { group }], Some("add-frame")) {
+            self.selected_nodes.clear();
+            self.selected_group = Some(id.clone());
+            self.editing_group = Some(id);
+            self.status = format!("Created Frame {idx}");
+        }
+    }
+
+    fn convert_frame_to_graph(&mut self, frame_id: &str) {
+        let (definition_ids, definition_names) = self.definition_registry();
+        let Some(session) = &self.session else { return };
+        let Some(frame) = session.document().groups.iter().find(|g| g.id == frame_id).cloned()
+        else {
+            return;
+        };
+        match convert_frame_to_graph_commands(
+            session.document(),
+            &frame,
+            &definition_ids,
+            &definition_names,
+        ) {
+            Ok((graph_id, commands)) => {
+                if self.apply_commands(&commands, Some("convert-frame-to-graph")) {
+                    self.selected_group = None;
+                    self.editing_group = None;
+                    self.selected_nodes.clear();
+                    self.selected_nodes.insert(graph_id);
+                    self.evaluate();
+                    self.status = format!("Converted '{}' to Graph", frame.name);
+                }
+            }
+            Err(err) => {
+                self.status = err;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_group_inspector_body(
+        ui: &mut egui::Ui,
+        mut group: nodecraft_session::NodeGroup,
+        is_editing: bool,
+        theme: &crate::theme::Theme,
+        group_update: &mut Option<nodecraft_session::NodeGroup>,
+        group_delete: &mut Option<String>,
+        group_convert: &mut Option<String>,
+        toggle_edit_mode: &mut Option<bool>,
+    ) {
+        const PALETTE: &[(&str, [u8; 3])] = &[
+            ("#3b82f6", [59, 130, 246]),
+            ("#10b981", [16, 185, 129]),
+            ("#f59e0b", [245, 158, 11]),
+            ("#ef4444", [239, 68, 68]),
+            ("#a855f7", [168, 85, 247]),
+            ("#06b6d4", [6, 182, 212]),
+            ("#ec4899", [236, 72, 153]),
+            ("#64748b", [100, 116, 139]),
+        ];
+        let original = group.clone();
+        let muted = theme.with_alpha(theme.muted, 220);
+        ui.horizontal(|ui| {
+            let label = if is_editing { "Done Editing" } else { "Edit Frame" };
+            if ui.button(label).clicked() {
+                *toggle_edit_mode = Some(!is_editing);
+            }
+            if !group.nodes.is_empty()
+                && ui
+                    .button("Convert to Graph")
+                    .on_hover_text("Encapsulate these nodes into a reusable Graph node")
+                    .clicked()
+            {
+                *group_convert = Some(group.id.clone());
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Name").size(11.5).color(muted));
+        ui.add(egui::TextEdit::singleline(&mut group.name).desired_width(f32::INFINITY));
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new("Colour").size(11.5).color(muted));
+        ui.horizontal_wrapped(|ui| {
+            for &(hex, [r, g, b]) in PALETTE {
+                let active = group.color.eq_ignore_ascii_case(hex);
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                let c = egui::Color32::from_rgb(r, g, b);
+                ui.painter().rect_filled(rect, 5.0, c);
+                if active {
+                    ui.painter().rect_stroke(
+                        rect,
+                        5.0,
+                        egui::Stroke::new(2.0, egui::Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resp.clicked() {
+                    group.color = hex.to_owned();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(format!("Nodes ({})", group.nodes.len())).size(11.5).color(muted),
+        );
+        if group.nodes.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "Enable Edit Frame, then drag nodes into this frame to add them.",
+                )
+                .size(11.0)
+                .color(muted),
+            );
+        } else {
+            let mut remove_member = None;
+            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                for member in &group.nodes {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(member).size(11.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("×").on_hover_text("Remove from frame").clicked() {
+                                remove_member = Some(member.clone());
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some(member) = remove_member {
+                group.nodes.retain(|id| id != &member);
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(if is_editing {
+                "Drag a node far enough away to leave this frame, or drag a node into it to add it."
+            } else {
+                "Click Edit Frame (or the top-right pencil) to add or remove nodes by dragging."
+            })
+            .size(10.5)
+            .color(muted),
+        );
+        ui.add_space(8.0);
+        if ui
+            .button(
+                egui::RichText::new("Delete Frame").color(egui::Color32::from_rgb(248, 113, 113)),
+            )
+            .clicked()
+        {
+            *group_delete = Some(group.id.clone());
+        } else if group != original {
+            *group_update = Some(group);
+        }
+    }
+
     fn add_tool_node(
         &mut self,
         tool: ToolItem,
         workspace: egui::Rect,
         connect_source: Option<String>,
     ) {
+        if tool.node_type == "nodegroup" {
+            self.add_node_group(workspace);
+            return;
+        }
         let (definition_ids, definition_names) = self.definition_registry();
         let Some(session) = &self.session else {
             self.status = "No document".to_owned();
@@ -3386,6 +3624,7 @@ impl NodeCraftApp {
                     input: "shape".into(),
                     out: "shape".into(),
                 }],
+                groups: Vec::new(),
             });
             serde_json::json!({
                 "definition": definition_id,
@@ -3396,6 +3635,9 @@ impl NodeCraftApp {
         } else {
             match tool.primitive {
                 Some(primitive) => serde_json::json!({ "primitiveType": primitive }),
+                None if tool.mode.is_some() => serde_json::json!({
+                    "mode": tool.mode.unwrap_or_default(),
+                }),
                 None if tool.node_type == "stepimporter" => serde_json::json!({
                     "pathMode": "relative",
                     "ingest": false,
@@ -3963,9 +4205,18 @@ impl NodeCraftApp {
         ];
         let local_axes =
             node.values.get("space").and_then(serde_json::Value::as_str) == Some("local");
+        // If this Transform moves a datum (plane/axis) or a sketch attached to
+        // a construction plane, anchor the gizmo pivot at that datum's origin
+        // plus the translate offset so it sits right on the geometry.
+        let base_origin = self.upstream_datum_origin(document, &selected_id).unwrap_or([0.0; 3]);
+        let pivot = frame.chain.apply_point([
+            base_origin[0] + frame.translate.x,
+            base_origin[1] + frame.translate.y,
+            base_origin[2] + frame.translate.z,
+        ]);
         Some(Gizmo {
             node_id: selected_id,
-            pivot: frame.pivot,
+            pivot,
             x: frame.translate.x,
             y: frame.translate.y,
             z: frame.translate.z,
@@ -3976,6 +4227,26 @@ impl NodeCraftApp {
             axes,
             local_axes,
         })
+    }
+
+    fn upstream_datum_origin(&self, document: &GraphDocument, node_id: &str) -> Option<[f64; 3]> {
+        let (_, evaluation) = self.last_exact.as_ref()?;
+        let source = document
+            .connections
+            .iter()
+            .find(|link| link.to == node_id && (link.input == "shape" || link.input == "profile"))
+            .map(|link| link.from.as_str())?;
+        if let Some(part) = evaluation.exact_parts.get(source)
+            && let Some(datum) = part.datums.first()
+        {
+            return Some(match datum {
+                nodecraft_exact::Datum::Axis(axis) => axis.origin,
+                nodecraft_exact::Datum::Plane(plane) => plane.origin,
+            });
+        }
+        // Sketch attached to a construction plane: walk one hop to its plane input.
+        let plane = self.sketch_datum_plane(source)?;
+        Some(plane.origin)
     }
 
     /// Resolve the immutable parts of a drag preview — the downstream placement
@@ -4532,7 +4803,7 @@ impl NodeCraftApp {
         let Some(node) = session.document().nodes.iter().find(|node| node.id == node_id) else {
             return false;
         };
-        let Some((spec_field, mode)) = Self::selection_spec(&node.node_type) else {
+        let Some((spec_field, mode)) = Self::selection_spec_for_node(node) else {
             return false;
         };
         if spec_field != field {
@@ -4668,13 +4939,27 @@ impl NodeCraftApp {
         let selected = self.selected_nodes.iter().next()?;
         let session = self.session.as_ref()?;
         let node = session.document().nodes.iter().find(|node| &node.id == selected)?;
-        Self::selection_spec(&node.node_type)
+        Self::selection_spec_for_node(node)
             .filter(|(_, required)| *required == mode)
             .map(|(field, _)| field)
     }
 
     fn selection_spec(node_type: &str) -> Option<(&'static str, crate::viewport::SelectionMode)> {
-        let spec = nodecraft_node_contract::selection_spec(node_type)?;
+        Self::selection_spec_from_contract(nodecraft_node_contract::selection_spec(node_type)?)
+    }
+
+    fn selection_spec_for_node(
+        node: &GraphNode,
+    ) -> Option<(&'static str, crate::viewport::SelectionMode)> {
+        Self::selection_spec_from_contract(nodecraft_node_contract::selection_spec_for(
+            &node.node_type,
+            &node.values,
+        )?)
+    }
+
+    fn selection_spec_from_contract(
+        spec: nodecraft_node_contract::SelectionSpec,
+    ) -> Option<(&'static str, crate::viewport::SelectionMode)> {
         let mode = match spec.kind {
             nodecraft_node_contract::SelectionKind::Edge => crate::viewport::SelectionMode::Edge,
             nodecraft_node_contract::SelectionKind::Face => crate::viewport::SelectionMode::Face,
@@ -4764,7 +5049,7 @@ impl NodeCraftApp {
                 let document = session.document();
                 let node =
                     document.nodes.iter().find(|node| Some(&node.id) == selected.as_ref())?;
-                let pickable = Self::selection_spec(&node.node_type)
+                let pickable = Self::selection_spec_for_node(node)
                     .is_some_and(|(_, required)| required == mode);
                 pickable.then(|| {
                     document
@@ -4806,7 +5091,7 @@ impl NodeCraftApp {
         else {
             return Vec::new();
         };
-        let Some((field, mode)) = Self::selection_spec(&node.node_type) else {
+        let Some((field, mode)) = Self::selection_spec_for_node(node) else {
             return Vec::new();
         };
         if mode != crate::viewport::SelectionMode::Face {
@@ -4834,6 +5119,24 @@ impl NodeCraftApp {
         self.viewport.set_selected_faces(ids);
     }
 
+    /// Resolve the evaluated 3D construction plane wired into a `sketch` node's
+    /// `plane` input, if any.
+    fn sketch_datum_plane(&self, sketch_id: &str) -> Option<nodecraft_exact::DatumPlane> {
+        let session = self.session.as_ref()?;
+        let source = session
+            .document()
+            .connections
+            .iter()
+            .find(|link| link.to == sketch_id && link.input == "plane")
+            .map(|link| link.from.as_str())?;
+        let (_, evaluation) = self.last_exact.as_ref()?;
+        let part = evaluation.exact_parts.get(source)?;
+        part.datums.iter().find_map(|datum| match datum {
+            nodecraft_exact::Datum::Plane(plane) => Some(*plane),
+            nodecraft_exact::Datum::Axis(_) => None,
+        })
+    }
+
     fn single_geometry_input(document: &GraphDocument, node: &GraphNode) -> Option<String> {
         let geometry_inputs = ["shape", "a", "b", "profile", "bottom", "top", "sections"];
         let mut links = document
@@ -4844,7 +5147,21 @@ impl NodeCraftApp {
         links.next().is_none().then(|| link.from.clone())
     }
 
+    fn sync_visible_datums(&mut self) {
+        let datums = match (self.session.as_ref(), self.last_exact.as_ref()) {
+            (Some(session), Some((_, evaluation))) => visible_datums_for_selection(
+                session.document(),
+                &evaluation.exact_parts,
+                &self.selected_nodes,
+                self.viewer_breakpoint.as_deref(),
+            ),
+            _ => Vec::new(),
+        };
+        self.viewport.set_datums(datums);
+    }
+
     fn sync_selection_preview(&mut self) {
+        self.sync_visible_datums();
         let mut changed = false;
         let preview_ghost = if self.selected_nodes.len() == 1
             && self.face_pick_target.is_none()
@@ -4884,7 +5201,7 @@ impl NodeCraftApp {
     }
 
     fn consume_edge_picks(&mut self, node: &GraphNode, picks: Vec<crate::viewport::EdgePick>) {
-        let Some((field, mode)) = Self::selection_spec(&node.node_type) else { return };
+        let Some((field, mode)) = Self::selection_spec_for_node(node) else { return };
         if mode != crate::viewport::SelectionMode::Edge {
             return;
         }
@@ -5187,10 +5504,52 @@ impl NodeCraftApp {
             // command whose caller has already gone.
             let Some(reply) = request.claim() else { continue };
             let changes_state = request.command.changes_state();
-            if let control_server::Command::Capture(path) = request.command {
-                // Answer only when the image exists (or capture failed).
-                // The HTTP handler owns the timeout; this command must not
-                // pretend a screenshot exists before it has been painted.
+            if let control_server::Command::Capture {
+                path,
+                model_only,
+                view,
+                grid,
+                width,
+                height,
+                zoom,
+                overrides,
+            } = request.command
+            {
+                if model_only {
+                    // Render 100% offscreen on a scratch GPU target so the user's
+                    // live viewport, camera, and UI panels are never touched or flickered.
+                    let out_path = PathBuf::from(&path);
+                    let w = width.unwrap_or(1440).clamp(64, 4096);
+                    let h = height.unwrap_or(960).clamp(64, 4096);
+                    let show_grid = grid.unwrap_or(false);
+                    let zoom_factor = zoom.unwrap_or(1.0);
+                    let text = match self.viewport.capture_offscreen(
+                        &out_path,
+                        view.as_deref(),
+                        w,
+                        h,
+                        show_grid,
+                        zoom_factor,
+                        &overrides,
+                    ) {
+                        Ok((rw, rh)) => serde_json::json!({
+                            "ok": true,
+                            "path": out_path.to_string_lossy(),
+                            "width": rw,
+                            "height": rh,
+                        })
+                        .to_string(),
+                        Err(error) => serde_json::json!({
+                            "ok": false,
+                            "error": error,
+                        })
+                        .to_string(),
+                    };
+                    let _ = reply.send(text);
+                    continue 'requests;
+                }
+                // Full-UI screenshot (`model_only: false`): answer only when the
+                // painted frame is captured.
                 let id = self.next_capture_id;
                 self.next_capture_id = self.next_capture_id.wrapping_add(1);
                 self.screenshot = Some(CaptureRequest {
@@ -5198,6 +5557,10 @@ impl NodeCraftApp {
                     id,
                     reply: Some(reply),
                     exit_after: false,
+                    model_only: false,
+                    saved_chrome: None,
+                    saved_grid: None,
+                    saved_camera: None,
                     started: Instant::now(),
                     frames: 0,
                     requests: 0,
@@ -5219,7 +5582,22 @@ impl NodeCraftApp {
         match command {
             control_server::Command::ReplaceProject(value) => {
                 match serde_json::from_value::<GraphDocument>(value) {
-                    Ok(document) => {
+                    Ok(mut document) => {
+                        let mut positions: HashMap<String, (f64, f64)> = document
+                            .nodes
+                            .iter()
+                            .map(|node| (node.id.clone(), (node.x, node.y)))
+                            .collect();
+                        nodecraft_node_canvas::canvas::separate_overlapping_frames(
+                            &document,
+                            &mut positions,
+                        );
+                        for node in &mut document.nodes {
+                            if let Some(&(x, y)) = positions.get(&node.id) {
+                                node.x = x;
+                                node.y = y;
+                            }
+                        }
                         self.replace_active_session(
                             Session::new(document),
                             "MCP project".to_owned(),
@@ -5325,6 +5703,578 @@ impl NodeCraftApp {
                 }
                 serde_json::json!({ "ok": true, "changed": changed }).to_string()
             }
+            control_server::Command::AddNode { id, node_type, values, x, y } => {
+                let Some(session) = &self.session else {
+                    return serde_json::json!({ "ok": false, "error": "no active session" })
+                        .to_string();
+                };
+                let existing: HashSet<String> =
+                    session.document().nodes.iter().map(|n| n.id.clone()).collect();
+                let node_id = match id {
+                    Some(requested) if !requested.trim().is_empty() => {
+                        if existing.contains(&requested) {
+                            return serde_json::json!({
+                                "ok": false,
+                                "error": format!("node {requested:?} already exists"),
+                            })
+                            .to_string();
+                        }
+                        requested
+                    }
+                    _ => {
+                        let mut used = existing;
+                        unique_node_id(&node_type, &mut used)
+                    }
+                };
+                let seed = values.unwrap_or_else(|| serde_json::json!({}));
+                let mut defaults = nodecraft_node_contract::default_values(&node_type, &seed);
+                if let Some(overrides) = seed.as_object() {
+                    for (k, v) in overrides {
+                        defaults.insert(k.clone(), v.clone());
+                    }
+                }
+                let (nx, ny) = (x.unwrap_or(0.0), y.unwrap_or(0.0));
+                let node = nodecraft_session::GraphNode {
+                    id: node_id.clone(),
+                    node_type,
+                    values: serde_json::Value::Object(defaults),
+                    expressions: Default::default(),
+                    suppressed: false,
+                    x: nx,
+                    y: ny,
+                };
+                let changed = self.apply_commands(
+                    &[nodecraft_session::Command::AddNode { node }],
+                    Some("control:add-node"),
+                );
+                if changed {
+                    self.evaluate();
+                }
+                serde_json::json!({ "ok": changed, "id": node_id }).to_string()
+            }
+            control_server::Command::RemoveNode(id) => {
+                let changed = self.apply_commands(
+                    &[nodecraft_session::Command::RemoveNode { id: id.clone() }],
+                    Some("control:remove-node"),
+                );
+                if changed {
+                    self.selected_nodes.remove(&id);
+                    self.evaluate();
+                }
+                serde_json::json!({ "ok": changed, "id": id }).to_string()
+            }
+            control_server::Command::Connect { from, to, input, out } => {
+                let changed = self.apply_commands(
+                    &[nodecraft_session::Command::Connect { from, to, input, out }],
+                    Some("control:connect"),
+                );
+                if changed {
+                    self.evaluate();
+                }
+                serde_json::json!({ "ok": changed }).to_string()
+            }
+            control_server::Command::Disconnect { from, to, input, out: _ } => {
+                let changed = self.apply_commands(
+                    &[nodecraft_session::Command::Disconnect { from, to, input }],
+                    Some("control:disconnect"),
+                );
+                if changed {
+                    self.evaluate();
+                }
+                serde_json::json!({ "ok": changed }).to_string()
+            }
+            control_server::Command::UpsertFrame { id, name, color, nodes } => {
+                let Some(session) = &self.session else {
+                    return serde_json::json!({ "ok": false, "error": "no active session" })
+                        .to_string();
+                };
+                let doc = session.document();
+                let existing =
+                    id.as_deref().and_then(|fid| doc.groups.iter().find(|g| g.id == fid));
+                let (frame_id, command) = if let Some(prev) = existing {
+                    let mut updated = prev.clone();
+                    if let Some(n) = name {
+                        updated.name = n;
+                    }
+                    if let Some(c) = color {
+                        updated.color = c;
+                    }
+                    updated.nodes = nodes;
+                    (prev.id.clone(), nodecraft_session::Command::SetGroup { group: updated })
+                } else {
+                    let mut idx = doc.groups.len() + 1;
+                    let frame_id = id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+                        while doc.groups.iter().any(|g| g.id == format!("frame-{idx}")) {
+                            idx += 1;
+                        }
+                        format!("frame-{idx}")
+                    });
+                    let group = nodecraft_session::NodeGroup {
+                        id: frame_id.clone(),
+                        name: name.unwrap_or_else(|| format!("Frame {idx}")),
+                        color: color.unwrap_or_else(|| "#3b82f6".to_owned()),
+                        nodes,
+                        x: 0.0,
+                        y: 0.0,
+                        width: 260.0,
+                        height: 180.0,
+                    };
+                    (frame_id, nodecraft_session::Command::AddGroup { group })
+                };
+                let changed = self.apply_commands(&[command], Some("control:frame"));
+                self.egui_ctx.request_repaint();
+                serde_json::json!({ "ok": changed, "id": frame_id }).to_string()
+            }
+            control_server::Command::Inspect(target_id) => {
+                let mut parts_json = serde_json::Map::new();
+                let mut errors_json = serde_json::Map::new();
+                if let Some((_, exact)) = &self.last_exact {
+                    for (node_id, msg) in &exact.node_errors {
+                        errors_json.insert(node_id.clone(), serde_json::Value::String(msg.clone()));
+                    }
+                    let keys: Vec<String> = match target_id {
+                        Some(id) => vec![id],
+                        None => {
+                            let mut all: Vec<String> = exact.exact_parts.keys().cloned().collect();
+                            all.sort();
+                            all
+                        }
+                    };
+                    for id in keys {
+                        if let Some(part) = exact.exact_parts.get(&id) {
+                            let mut faces = 0usize;
+                            let mut edges = 0usize;
+                            let mut min = [f64::INFINITY; 3];
+                            let mut max = [f64::NEG_INFINITY; 3];
+                            let mut body_entries = Vec::new();
+                            if let Ok(realized) = part.realized_breps() {
+                                for brep in &realized {
+                                    let f = brep.faces().count();
+                                    let e = brep.edges().len();
+                                    faces += f;
+                                    edges += e;
+                                    let b = brep.bounds().map(|(lo, hi)| {
+                                        for ax in 0..3 {
+                                            min[ax] = min[ax].min(lo[ax]);
+                                            max[ax] = max[ax].max(hi[ax]);
+                                        }
+                                        serde_json::json!({
+                                            "min": lo,
+                                            "max": hi,
+                                            "size": [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+                                        })
+                                    });
+                                    body_entries.push(serde_json::json!({
+                                        "faces": f,
+                                        "edges": e,
+                                        "bounds": b,
+                                    }));
+                                }
+                            }
+                            let bounds = if min[0].is_finite() && max[0].is_finite() {
+                                Some(serde_json::json!({
+                                    "min": min,
+                                    "max": max,
+                                    "size": [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+                                    "center": [
+                                        (min[0] + max[0]) * 0.5,
+                                        (min[1] + max[1]) * 0.5,
+                                        (min[2] + max[2]) * 0.5,
+                                    ],
+                                }))
+                            } else {
+                                None
+                            };
+                            let datums: Vec<serde_json::Value> = part
+                                .datums
+                                .iter()
+                                .map(|d| match d {
+                                    nodecraft_exact::Datum::Axis(a) => serde_json::json!({
+                                        "kind": "axis",
+                                        "origin": a.origin,
+                                        "dir": a.dir,
+                                    }),
+                                    nodecraft_exact::Datum::Plane(p) => serde_json::json!({
+                                        "kind": "plane",
+                                        "origin": p.origin,
+                                        "normal": p.normal,
+                                    }),
+                                })
+                                .collect();
+                            parts_json.insert(
+                                id,
+                                serde_json::json!({
+                                    "bodyCount": body_entries.len(),
+                                    "faces": faces,
+                                    "edges": edges,
+                                    "bounds": bounds,
+                                    "bodies": body_entries,
+                                    "datums": datums,
+                                }),
+                            );
+                        }
+                    }
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "parts": parts_json,
+                    "errors": errors_json,
+                })
+                .to_string()
+            }
+            control_server::Command::CameraView(view) => {
+                if self.viewport.set_named_view(&view) {
+                    self.egui_ctx.request_repaint();
+                    serde_json::json!({ "ok": true, "view": view }).to_string()
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("unknown camera view {view:?}; expected iso|top|bottom|front|back|left|right"),
+                    })
+                    .to_string()
+                }
+            }
+            control_server::Command::SketchOps { node, ops } => {
+                let Some(session) = &self.session else {
+                    return serde_json::json!({ "ok": false, "error": "no active session" })
+                        .to_string();
+                };
+                let Some(target) = session.document().nodes.iter().find(|n| n.id == node) else {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": format!("node {node:?} not found"),
+                    })
+                    .to_string();
+                };
+                let mut sketch: nodecraft_engine::sketch::Sketch = target
+                    .values
+                    .get("sketch")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(nodecraft_engine::sketch::Sketch::new);
+                if let Err(error) = nodecraft_engine::sketch::apply_json_ops(&mut sketch, &ops) {
+                    return serde_json::json!({ "ok": false, "error": error }).to_string();
+                }
+                let value = match serde_json::to_value(&sketch) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return serde_json::json!({ "ok": false, "error": e.to_string() })
+                            .to_string();
+                    }
+                };
+                let changed = self.apply_commands(
+                    &[nodecraft_session::Command::SetValue {
+                        node: node.clone(),
+                        field: "sketch".to_owned(),
+                        value,
+                    }],
+                    Some("control:sketch-ops"),
+                );
+                if changed {
+                    self.evaluate();
+                }
+                let profiles = nodecraft_engine::sketch::find_profiles(&sketch).len();
+                serde_json::json!({
+                    "ok": true,
+                    "changed": changed,
+                    "points": sketch.points.len(),
+                    "curves": sketch.curves.len(),
+                    "profiles": profiles,
+                })
+                .to_string()
+            }
+            control_server::Command::Batch(ops) => {
+                let Some(session) = &self.session else {
+                    return serde_json::json!({ "ok": false, "error": "no active session" })
+                        .to_string();
+                };
+                let doc = session.document();
+                let mut used_ids: HashSet<String> =
+                    doc.nodes.iter().map(|n| n.id.clone()).collect();
+                let mut pending_sketches: HashMap<String, nodecraft_engine::sketch::Sketch> =
+                    HashMap::new();
+                let mut commands = Vec::with_capacity(ops.len());
+                let mut created_ids = Vec::new();
+                for (index, item) in ops.iter().enumerate() {
+                    let Some(kind) = item.get("op").and_then(serde_json::Value::as_str) else {
+                        return serde_json::json!({
+                            "ok": false,
+                            "error": format!("batch op #{index} missing \"op\""),
+                        })
+                        .to_string();
+                    };
+                    match kind {
+                        "add_node" => {
+                            let Some(node_type) =
+                                item.get("type").and_then(serde_json::Value::as_str)
+                            else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} add_node missing type"),
+                                })
+                                .to_string();
+                            };
+                            let node_id = match item
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                Some(req) => {
+                                    used_ids.insert(req.to_owned());
+                                    req.to_owned()
+                                }
+                                None => unique_node_id(node_type, &mut used_ids),
+                            };
+                            let seed = item
+                                .get("values")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            let mut defaults =
+                                nodecraft_node_contract::default_values(node_type, &seed);
+                            if let Some(overrides) = seed.as_object() {
+                                for (k, v) in overrides {
+                                    defaults.insert(k.clone(), v.clone());
+                                }
+                            }
+                            let node = nodecraft_session::GraphNode {
+                                id: node_id.clone(),
+                                node_type: node_type.to_owned(),
+                                values: serde_json::Value::Object(defaults),
+                                expressions: Default::default(),
+                                suppressed: false,
+                                x: item.get("x").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+                                y: item.get("y").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+                            };
+                            created_ids.push(node_id);
+                            commands.push(nodecraft_session::Command::AddNode { node });
+                        }
+                        "remove_node" => {
+                            let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+                            else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} remove_node missing id"),
+                                })
+                                .to_string();
+                            };
+                            commands
+                                .push(nodecraft_session::Command::RemoveNode { id: id.to_owned() });
+                        }
+                        "move_node" => {
+                            let (Some(id), Some(x), Some(y)) = (
+                                item.get("id").and_then(serde_json::Value::as_str),
+                                item.get("x").and_then(serde_json::Value::as_f64),
+                                item.get("y").and_then(serde_json::Value::as_f64),
+                            ) else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} move_node expects id/x/y"),
+                                })
+                                .to_string();
+                            };
+                            commands.push(nodecraft_session::Command::SetPosition {
+                                node: id.to_owned(),
+                                x,
+                                y,
+                            });
+                        }
+                        "set" | "set_value" => {
+                            let (Some(node), Some(field), Some(value)) = (
+                                item.get("node").and_then(serde_json::Value::as_str),
+                                item.get("field").and_then(serde_json::Value::as_str),
+                                item.get("value"),
+                            ) else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} set/set_value expects node/field/value"),
+                                })
+                                .to_string();
+                            };
+                            commands.push(nodecraft_session::Command::SetValue {
+                                node: node.to_owned(),
+                                field: field.to_owned(),
+                                value: value.clone(),
+                            });
+                        }
+                        "connect" => {
+                            let (Some(from), Some(to), Some(input)) = (
+                                item.get("from").and_then(serde_json::Value::as_str),
+                                item.get("to").and_then(serde_json::Value::as_str),
+                                item.get("in")
+                                    .or_else(|| item.get("input"))
+                                    .and_then(serde_json::Value::as_str),
+                            ) else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} connect expects from/to/in"),
+                                })
+                                .to_string();
+                            };
+                            let out = item
+                                .get("out")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("shape")
+                                .to_owned();
+                            commands.push(nodecraft_session::Command::Connect {
+                                from: from.to_owned(),
+                                to: to.to_owned(),
+                                input: input.to_owned(),
+                                out,
+                            });
+                        }
+                        "disconnect" => {
+                            let (Some(from), Some(to), Some(input)) = (
+                                item.get("from").and_then(serde_json::Value::as_str),
+                                item.get("to").and_then(serde_json::Value::as_str),
+                                item.get("in")
+                                    .or_else(|| item.get("input"))
+                                    .and_then(serde_json::Value::as_str),
+                            ) else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} disconnect expects from/to/in"),
+                                })
+                                .to_string();
+                            };
+                            commands.push(nodecraft_session::Command::Disconnect {
+                                from: from.to_owned(),
+                                to: to.to_owned(),
+                                input: input.to_owned(),
+                            });
+                        }
+                        "frame" => {
+                            let Some(nodes) =
+                                item.get("nodes").and_then(serde_json::Value::as_array).map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_owned))
+                                        .collect::<Vec<_>>()
+                                })
+                            else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} frame missing nodes"),
+                                })
+                                .to_string();
+                            };
+                            let req_id = item
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                                .map(str::to_owned);
+                            let name = item
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            let color = item
+                                .get("color")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned);
+                            if let Some(prev) = req_id
+                                .as_deref()
+                                .and_then(|fid| doc.groups.iter().find(|g| g.id == fid))
+                            {
+                                let mut updated = prev.clone();
+                                if let Some(n) = name {
+                                    updated.name = n;
+                                }
+                                if let Some(c) = color {
+                                    updated.color = c;
+                                }
+                                updated.nodes = nodes;
+                                commands
+                                    .push(nodecraft_session::Command::SetGroup { group: updated });
+                            } else {
+                                let idx = doc.groups.len() + index + 1;
+                                let frame_id = req_id.unwrap_or_else(|| format!("frame-{idx}"));
+                                commands.push(nodecraft_session::Command::AddGroup {
+                                    group: nodecraft_session::NodeGroup {
+                                        id: frame_id,
+                                        name: name.unwrap_or_else(|| format!("Frame {idx}")),
+                                        color: color.unwrap_or_else(|| "#3b82f6".to_owned()),
+                                        nodes,
+                                        x: 0.0,
+                                        y: 0.0,
+                                        width: 260.0,
+                                        height: 180.0,
+                                    },
+                                });
+                            }
+                        }
+                        "remove_frame" => {
+                            let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+                            else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} remove_frame missing id"),
+                                })
+                                .to_string();
+                            };
+                            commands.push(nodecraft_session::Command::RemoveGroup {
+                                id: id.to_owned(),
+                            });
+                        }
+                        "sketch_ops" => {
+                            let (Some(node), Some(sops)) = (
+                                item.get("node").and_then(serde_json::Value::as_str),
+                                item.get("ops").and_then(serde_json::Value::as_array),
+                            ) else {
+                                return serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("batch op #{index} sketch_ops expects node and ops"),
+                                })
+                                .to_string();
+                            };
+                            let sketch =
+                                pending_sketches.entry(node.to_owned()).or_insert_with(|| {
+                                    doc.nodes
+                                        .iter()
+                                        .find(|n| n.id == node)
+                                        .and_then(|n| n.values.get("sketch"))
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_else(nodecraft_engine::sketch::Sketch::new)
+                                });
+                            if let Err(error) =
+                                nodecraft_engine::sketch::apply_json_ops(sketch, sops)
+                            {
+                                return serde_json::json!({ "ok": false, "error": error })
+                                    .to_string();
+                            }
+                            let value = match serde_json::to_value(&*sketch) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return serde_json::json!({
+                                        "ok": false,
+                                        "error": e.to_string(),
+                                    })
+                                    .to_string();
+                                }
+                            };
+                            commands.push(nodecraft_session::Command::SetValue {
+                                node: node.to_owned(),
+                                field: "sketch".to_owned(),
+                                value,
+                            });
+                        }
+                        other => {
+                            return serde_json::json!({
+                                "ok": false,
+                                "error": format!("unknown batch op {other:?}"),
+                            })
+                            .to_string();
+                        }
+                    }
+                }
+                let changed = self.apply_commands(&commands, Some("control:batch"));
+                if changed {
+                    self.evaluate();
+                }
+                serde_json::json!({
+                    "ok": true,
+                    "changed": changed,
+                    "applied": commands.len(),
+                    "created": created_ids,
+                })
+                .to_string()
+            }
             control_server::Command::BeginSelection { node, field } => {
                 if self.begin_selection_session(&node, &field) {
                     self.egui_ctx.request_repaint();
@@ -5379,6 +6329,14 @@ impl NodeCraftApp {
                 self.egui_ctx.request_repaint();
                 "{\"ok\":true}".to_owned()
             }
+            control_server::Command::Shadows(enabled) => {
+                let mut view = self.viewport.view();
+                view.shadows = enabled;
+                self.viewport.set_view(view);
+                self.viewport.mark_dirty();
+                self.egui_ctx.request_repaint();
+                "{\"ok\":true}".to_owned()
+            }
             control_server::Command::ActivateTab(index) => {
                 if index < self.tabs.len() {
                     self.activate_tab(index);
@@ -5406,7 +6364,27 @@ impl NodeCraftApp {
                 self.control_edit_script_node(node, code, replace_range, name, params, open_editor)
             }
             control_server::Command::ScriptEditorState => self.control_script_editor_state(),
-            control_server::Command::Capture(_) => {
+            control_server::Command::Save(path) => {
+                if self.session.is_none() {
+                    return serde_json::json!({ "ok": false, "error": "no active session" })
+                        .to_string();
+                }
+                let Some(target) = path.map(PathBuf::from).or_else(|| self.path.clone()) else {
+                    return serde_json::json!({
+                        "ok": false,
+                        "error": "active tab has no path; provide {\"path\": ...}",
+                    })
+                    .to_string();
+                };
+                self.finish_save_document(target);
+                if let Some(error) = &self.error {
+                    serde_json::json!({ "ok": false, "error": error }).to_string()
+                } else {
+                    let saved = self.path.as_ref().map(|p| p.display().to_string());
+                    serde_json::json!({ "ok": true, "path": saved }).to_string()
+                }
+            }
+            control_server::Command::Capture { .. } => {
                 "{\"ok\":false,\"error\":\"capture must be handled asynchronously\"}".to_owned()
             }
             control_server::Command::State => {
@@ -5439,6 +6417,7 @@ impl NodeCraftApp {
                     serde_json::json!({
                     "nodes": session.document().nodes,
                     "connections": session.document().connections,
+                    "groups": session.document().groups,
                     "viewed": self.viewer_breakpoint,
                     "selection": self.selected_nodes,
                     "evalTarget": self.eval_target,
@@ -6176,7 +7155,20 @@ impl NodeCraftApp {
             }
         }
         if completed {
-            self.screenshot = None;
+            if let Some(capture) = self.screenshot.take() {
+                if let Some(chrome) = capture.saved_chrome {
+                    self.viewport.set_chrome_visible(chrome);
+                }
+                if let Some(grid) = capture.saved_grid {
+                    let mut v = self.viewport.view();
+                    v.grid = grid;
+                    self.viewport.set_view(v);
+                }
+                if let Some(camera) = capture.saved_camera {
+                    self.viewport.restore_camera(camera);
+                }
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -6184,7 +7176,7 @@ impl NodeCraftApp {
         // A triad click's focus request lives for the frame it was made in;
         // if the inspector did not draw then, it must not focus a later field.
         self.gizmo_focus = None;
-        if self.render_model {
+        if self.render_model || self.screenshot.as_ref().is_some_and(|c| c.model_only) {
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let rect = ui.max_rect();
                 self.viewport.show_with_backdrop_blockers(ui, rect, &[], rect);
@@ -6214,10 +7206,10 @@ impl NodeCraftApp {
         self.advance_node_position_animation(ui.ctx());
         // Shortcuts and menus both route through the application command
         // manager. Keep this ahead of the tab bar so it also works while an
-        // inspector field has focus.
+        // inspector field has focus. Never return early from `ui_inner`: an
+        // early return submits a blank frame and flickers every panel.
         if self.poll_application_commands(ui.ctx()) {
             ui.ctx().request_repaint();
-            return;
         }
         let typing = ui.ctx().egui_wants_keyboard_input();
         // Command-A selects the whole graph only while the pointer is over the
@@ -6226,6 +7218,7 @@ impl NodeCraftApp {
             self.node_editor.panel_screen_rect().is_some_and(|rect| rect.contains(pointer))
         });
         if !typing && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.editing_group = None;
             self.clear_edit_target();
         }
         if !typing
@@ -6815,9 +7808,23 @@ impl NodeCraftApp {
             .is_some_and(|node| self.editing_sketch.as_deref() == Some(node.id.as_str()));
         if let Some(node) = &sketch_node {
             self.sketch_gui.sync(&node.id, &node.values);
+            let plane = self.sketch_datum_plane(&node.id);
+            self.sketch_gui.set_plane(plane);
         }
+        let inspected_group_id = self.editing_group.as_deref().or(self.selected_group.as_deref());
+        let inspected_group = inspected_group_id.and_then(|gid| {
+            self.session
+                .as_ref()
+                .and_then(|s| s.document().groups.iter().find(|g| g.id == gid).cloned())
+        });
+        let mut group_update: Option<nodecraft_session::NodeGroup> = None;
+        let mut group_delete: Option<String> = None;
+        let mut group_convert: Option<String> = None;
+        let mut group_toggle_edit: Option<bool> = None;
         let mut inspector_output: Option<inspector::Output> = None;
-        let inspector_title =
+        let inspector_title = if let Some(group) = &inspected_group {
+            if group.name.trim().is_empty() { "Frame".to_owned() } else { group.name.clone() }
+        } else {
             selected_node.as_ref().map(inspector::node_title).unwrap_or_else(|| {
                 if self.selected_nodes.len() > 1 {
                     format!("{} nodes selected", self.selected_nodes.len())
@@ -6826,12 +7833,17 @@ impl NodeCraftApp {
                 } else {
                     "No document".to_owned()
                 }
-            });
-        let inspector_badge = selected_node
-            .as_ref()
-            .map(inspector::node_badge)
-            .filter(|badge| !inspector_title.to_lowercase().contains(&badge.to_lowercase()))
-            .unwrap_or_default();
+            })
+        };
+        let inspector_badge = if inspected_group.is_some() {
+            "Frame".to_owned()
+        } else {
+            selected_node
+                .as_ref()
+                .map(inspector::node_badge)
+                .filter(|badge| !inspector_title.to_lowercase().contains(&badge.to_lowercase()))
+                .unwrap_or_default()
+        };
         let workspace_rect = ui.available_rect_before_wrap();
         let inspector_margin = 12.0;
         let max_inspector_width = (workspace_rect.width() * 0.45).clamp(240.0, 480.0);
@@ -6918,6 +7930,8 @@ impl NodeCraftApp {
                     animation.document_at(session.document(), progress)
                 });
                 let document = animated.as_ref().unwrap_or_else(|| session.document());
+                self.node_editor.set_selected_group(self.selected_group.as_deref());
+                self.node_editor.set_editing_group(self.editing_group.as_deref());
                 editor_actions = self.node_editor.show(
                     ui.ctx(),
                     central_rect,
@@ -7013,7 +8027,7 @@ impl NodeCraftApp {
         if !face_picks.is_empty()
             && self.topology_pick_ready()
             && let Some(node) = selected_node.as_ref()
-            && let Some((field, mode)) = Self::selection_spec(&node.node_type)
+            && let Some((field, mode)) = Self::selection_spec_for_node(node)
             && mode == crate::viewport::SelectionMode::Face
         {
             self.toggle_reference_picks(node, field, face_picks, "face-pick");
@@ -7027,7 +8041,7 @@ impl NodeCraftApp {
         if !edge_picks.is_empty() {
             if self.topology_pick_ready()
                 && let Some(node) = selected_node.as_ref()
-                && Self::selection_spec(&node.node_type)
+                && Self::selection_spec_for_node(node)
                     .is_some_and(|(_, mode)| mode == crate::viewport::SelectionMode::Edge)
             {
                 self.consume_edge_picks(node, edge_picks);
@@ -7199,7 +8213,20 @@ impl NodeCraftApp {
                             ui.label(format!("{} nodes selected", self.selected_nodes.len()));
                             ui.separator();
                         }
-                        if let Some(node) = &selected_node {
+                        if let Some(group) = inspected_group.clone() {
+                            let is_editing =
+                                self.editing_group.as_deref() == Some(group.id.as_str());
+                            Self::show_group_inspector_body(
+                                ui,
+                                group,
+                                is_editing,
+                                &theme,
+                                &mut group_update,
+                                &mut group_delete,
+                                &mut group_convert,
+                                &mut group_toggle_edit,
+                            );
+                        } else if let Some(node) = &selected_node {
                             // Derive the list height from the animated panel rectangle,
                             // not the UI's cached available height. An Area being reopened
                             // can keep a stale content height for a frame and otherwise
@@ -7404,6 +8431,8 @@ impl NodeCraftApp {
                         self.editing_sketch = None;
                     } else {
                         self.sketch_gui.sync(&node.id, &node.values);
+                        let plane = self.sketch_datum_plane(&node.id);
+                        self.sketch_gui.set_plane(plane);
                         self.editing_sketch = Some(node.id.clone());
                     }
                     self.egui_ctx.request_repaint();
@@ -7597,6 +8626,24 @@ impl NodeCraftApp {
                 }
             }
         }
+        if let Some(gid) = group_convert {
+            self.convert_frame_to_graph(&gid);
+        } else if let Some(gid) = group_delete {
+            self.apply_commands(&[Command::RemoveGroup { id: gid }], Some("remove-frame"));
+            self.selected_group = None;
+            self.editing_group = None;
+            self.status = "Deleted frame".to_owned();
+        } else if let Some(group) = group_update {
+            let coalesce = format!("frame:{}", group.id);
+            self.apply_commands(&[Command::SetGroup { group }], Some(&coalesce));
+        }
+        if let Some(enable) = group_toggle_edit {
+            if enable {
+                self.editing_group = inspected_group.as_ref().map(|g| g.id.clone());
+            } else {
+                self.editing_group = None;
+            }
+        }
 
         if reset_inspector && let Some(node) = selected_node.clone() {
             self.reset_inspector_node(&node);
@@ -7605,6 +8652,9 @@ impl NodeCraftApp {
         for action in editor_actions {
             match action {
                 NodeEditorAction::SelectNode { id, additive } => {
+                    self.selected_group = None;
+                    // Keep `editing_group` active while selecting/dragging nodes so
+                    // moving member nodes disconnects them from the edited group.
                     // Selection is independent of the viewer breakpoint. Only the
                     // eye control changes what the engine/viewport evaluates.
                     self.clear_edit_target();
@@ -7766,8 +8816,11 @@ impl NodeCraftApp {
                             .iter()
                             .map(|node| (node.id.clone(), (node.x, node.y)))
                             .collect();
-                        let end: HashMap<String, (f64, f64)> =
+                        let mut end: HashMap<String, (f64, f64)> =
                             positions.into_iter().map(|(id, x, y)| (id, (x, y))).collect();
+                        nodecraft_node_canvas::canvas::separate_overlapping_frames(
+                            document, &mut end,
+                        );
                         if let Some(roi) = layout_roi(document, &end) {
                             self.node_position_animation = None;
                             self.node_editor.animate_to_roi(roi, LAYOUT_ANIMATION);
@@ -7796,7 +8849,83 @@ impl NodeCraftApp {
                         .collect();
                     self.apply_commands(&commands, Some("move:nodes"));
                 }
+                NodeEditorAction::SelectGroup { id } => {
+                    self.selected_nodes.clear();
+                    self.selected_connections.clear();
+                    if self.editing_group.as_deref() != Some(id.as_str()) {
+                        self.editing_group = None;
+                    }
+                    self.selected_group = Some(id);
+                }
+                NodeEditorAction::EditGroup { id } => {
+                    self.selected_nodes.clear();
+                    self.selected_connections.clear();
+                    self.selected_group = Some(id.clone());
+                    if self.editing_group.as_deref() == Some(id.as_str()) {
+                        self.editing_group = None;
+                    } else {
+                        self.editing_group = Some(id);
+                    }
+                }
+                NodeEditorAction::MoveGroup { id, x, y } => {
+                    if let Some(mut group) = self
+                        .session
+                        .as_ref()
+                        .and_then(|s| s.document().groups.iter().find(|g| g.id == id).cloned())
+                    {
+                        group.x = x;
+                        group.y = y;
+                        self.apply_commands(&[Command::SetGroup { group }], Some("move:group"));
+                    }
+                }
+                NodeEditorAction::AddNodesToGroup { group_id, nodes } => {
+                    if let Some(session) = self.session.as_ref()
+                        && let Some(mut target) =
+                            session.document().groups.iter().find(|g| g.id == group_id).cloned()
+                    {
+                        let mut commands = Vec::new();
+                        let mut added: Vec<String> = Vec::new();
+                        for id in nodes {
+                            if !target.nodes.iter().any(|m| m == &id) {
+                                target.nodes.push(id.clone());
+                                added.push(id);
+                            }
+                        }
+                        if !added.is_empty() {
+                            // Pop transferred nodes out of any other group even if that
+                            // other group is not currently in edit mode.
+                            for other in &session.document().groups {
+                                if other.id == group_id {
+                                    continue;
+                                }
+                                if other.nodes.iter().any(|m| added.iter().any(|a| a == m)) {
+                                    let mut updated = other.clone();
+                                    updated.nodes.retain(|m| !added.iter().any(|a| a == m));
+                                    commands.push(Command::SetGroup { group: updated });
+                                }
+                            }
+                            commands.push(Command::SetGroup { group: target });
+                            self.apply_commands(&commands, Some("add-nodes-to-group"));
+                        }
+                    }
+                }
+                NodeEditorAction::RemoveNodesFromGroup { group_id, nodes } => {
+                    if let Some(mut group) = self.session.as_ref().and_then(|s| {
+                        s.document().groups.iter().find(|g| g.id == group_id).cloned()
+                    }) {
+                        let before = group.nodes.len();
+                        group.nodes.retain(|m| !nodes.iter().any(|r| r == m));
+                        if group.nodes.len() != before {
+                            self.apply_commands(
+                                &[Command::SetGroup { group }],
+                                Some("remove-nodes-from-frame"),
+                            );
+                        }
+                    }
+                }
                 NodeEditorAction::Deselect => {
+                    self.selected_group = None;
+                    self.editing_group = None;
                     self.clear_edit_target();
                     // The floating tool dock sits over the canvas; clicking it is
                     // not a click-away from the current selection.
@@ -8018,11 +9147,367 @@ fn configure_style(ctx: &egui::Context) {
     });
 }
 
+/// Encapsulate a visual Frame's member nodes into a reusable `GraphDefinition`
+/// and `graph` node, auto-wiring boundary cables through `groupinput`/`groupoutput`
+/// in one atomic undoable transaction.
+fn convert_frame_to_graph_commands(
+    document: &GraphDocument,
+    frame: &nodecraft_session::NodeGroup,
+    definition_ids: &BTreeSet<String>,
+    definition_names: &BTreeSet<String>,
+) -> Result<(String, Vec<Command>), String> {
+    let member_set: HashSet<&str> = frame.nodes.iter().map(String::as_str).collect();
+    let members: Vec<&GraphNode> =
+        document.nodes.iter().filter(|n| member_set.contains(n.id.as_str())).collect();
+    if members.is_empty() {
+        return Err("Frame has no nodes to convert.".to_owned());
+    }
+    let mut used_node_ids: HashSet<String> = document.nodes.iter().map(|n| n.id.clone()).collect();
+    let graph_id = unique_node_id("graph", &mut used_node_ids);
+    let def_id = unique_graph_definition_id(&format!("{graph_id}_definition"), definition_ids);
+    let desired_name = frame.name.trim();
+    let def_name = if !desired_name.is_empty() && !definition_names.contains(desired_name) {
+        desired_name.to_owned()
+    } else {
+        unique_graph_definition_name(definition_names)
+    };
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let (mut sum_x, mut sum_y) = (0.0, 0.0);
+    for m in &members {
+        min_x = min_x.min(m.x);
+        min_y = min_y.min(m.y);
+        max_y = max_y.max(m.y);
+        sum_x += m.x;
+        sum_y += m.y;
+    }
+    let avg_x = sum_x / members.len() as f64;
+    let avg_y = sum_y / members.len() as f64;
+
+    let mut internal_connections = Vec::new();
+    let mut inputs: Vec<String> = Vec::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let mut input_map: HashMap<(String, String), String> = HashMap::new();
+    let mut output_map: HashMap<(String, String), String> = HashMap::new();
+    let mut external_connects: Vec<Command> = Vec::new();
+
+    let alloc_port = |ports: &mut Vec<String>, hint: &str| -> String {
+        let base = if hint.trim().is_empty() { "shape" } else { hint.trim() };
+        if !ports.iter().any(|p| p == base) {
+            ports.push(base.to_owned());
+            return base.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}{n}");
+            if !ports.iter().any(|p| p == &candidate) {
+                ports.push(candidate.clone());
+                return candidate;
+            }
+            n += 1;
+        }
+    };
+
+    for link in &document.connections {
+        let from_in = member_set.contains(link.from.as_str());
+        let to_in = member_set.contains(link.to.as_str());
+        match (from_in, to_in) {
+            (true, true) => internal_connections.push(link.clone()),
+            (false, true) => {
+                let key = (link.from.clone(), link.out.clone());
+                let port = match input_map.get(&key) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        if inputs.len() >= nodecraft_session::groups::MAX_GRAPH_PORTS {
+                            return Err(format!(
+                                "Frame has more than {} incoming boundary connections.",
+                                nodecraft_session::groups::MAX_GRAPH_PORTS
+                            ));
+                        }
+                        let name = alloc_port(&mut inputs, &link.input);
+                        input_map.insert(key, name.clone());
+                        external_connects.push(Command::Connect {
+                            from: link.from.clone(),
+                            to: graph_id.clone(),
+                            input: name.clone(),
+                            out: link.out.clone(),
+                        });
+                        name
+                    }
+                };
+                internal_connections.push(GraphConnection {
+                    from: "in".into(),
+                    to: link.to.clone(),
+                    input: link.input.clone(),
+                    out: port,
+                });
+            }
+            (true, false) => {
+                let key = (link.from.clone(), link.out.clone());
+                let port = match output_map.get(&key) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        if outputs.len() >= nodecraft_session::groups::MAX_GRAPH_PORTS {
+                            return Err(format!(
+                                "Frame has more than {} outgoing boundary connections.",
+                                nodecraft_session::groups::MAX_GRAPH_PORTS
+                            ));
+                        }
+                        let name = alloc_port(&mut outputs, &link.out);
+                        output_map.insert(key, name.clone());
+                        internal_connections.push(GraphConnection {
+                            from: link.from.clone(),
+                            to: "out".into(),
+                            input: name.clone(),
+                            out: link.out.clone(),
+                        });
+                        name
+                    }
+                };
+                external_connects.push(Command::Connect {
+                    from: graph_id.clone(),
+                    to: link.to.clone(),
+                    input: link.input.clone(),
+                    out: port,
+                });
+            }
+            (false, false) => {}
+        }
+    }
+
+    // If no outgoing boundary cables exist, expose a leaf member's output so the Graph has an output port.
+    if outputs.is_empty() {
+        let internal_sources: HashSet<&str> =
+            internal_connections.iter().map(|c| c.from.as_str()).collect();
+        let leaf = members
+            .iter()
+            .rev()
+            .find(|m| !internal_sources.contains(m.id.as_str()))
+            .or_else(|| members.last())
+            .copied();
+        if let Some(leaf) = leaf {
+            let port = alloc_port(&mut outputs, "shape");
+            internal_connections.push(GraphConnection {
+                from: leaf.id.clone(),
+                to: "out".into(),
+                input: port,
+                out: "shape".into(),
+            });
+        }
+    }
+
+    let mut def_nodes: Vec<GraphNode> = members.iter().map(|m| (*m).clone()).collect();
+    def_nodes.push(GraphNode {
+        expressions: Default::default(),
+        id: "in".into(),
+        node_type: "groupinput".into(),
+        values: serde_json::json!({ "ports": inputs }),
+        suppressed: false,
+        x: min_x,
+        y: min_y - 140.0,
+    });
+    def_nodes.push(GraphNode {
+        expressions: Default::default(),
+        id: "out".into(),
+        node_type: "groupoutput".into(),
+        values: serde_json::json!({ "ports": outputs }),
+        suppressed: false,
+        x: min_x,
+        y: max_y + 140.0,
+    });
+
+    let definition = nodecraft_session::GraphDefinition {
+        id: def_id.clone(),
+        name: def_name.clone(),
+        kind: "graph".to_owned(),
+        interface: nodecraft_session::GraphInterface {
+            inputs: inputs.clone(),
+            outputs: outputs.clone(),
+        },
+        nodes: def_nodes,
+        connections: internal_connections,
+        groups: Vec::new(),
+    };
+    let graph_node = GraphNode {
+        expressions: Default::default(),
+        id: graph_id.clone(),
+        node_type: "graph".into(),
+        values: serde_json::json!({
+            "definition": def_id,
+            "name": def_name,
+            "inputs": inputs,
+            "outputs": outputs,
+        }),
+        suppressed: false,
+        x: avg_x,
+        y: avg_y,
+    };
+
+    let mut commands = Vec::new();
+    commands.push(Command::AddDefinition { definition });
+    commands.push(Command::AddNode { node: graph_node });
+    for m in &members {
+        commands.push(Command::RemoveNode { id: m.id.clone() });
+    }
+    commands.extend(external_connects);
+    commands.push(Command::RemoveGroup { id: frame.id.clone() });
+    Ok((graph_id, commands))
+}
+
 #[cfg(test)]
 mod tests {
     use super::settings::{AppSettings, ConfigPlatform, config_dir_for};
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn convert_frame_to_graph_rewires_boundaries_and_is_undoable() {
+        let mut doc = GraphDocument::new("frame-to-graph");
+        for (id, node_type, x, y) in [
+            ("src", "solid", 0.0, 0.0),
+            ("a", "translate", 100.0, 100.0),
+            ("b", "scale", 100.0, 220.0),
+            ("dst", "combine", 100.0, 360.0),
+        ] {
+            doc.nodes.push(GraphNode {
+                expressions: Default::default(),
+                id: id.into(),
+                node_type: node_type.into(),
+                values: json!({}),
+                suppressed: false,
+                x,
+                y,
+            });
+        }
+        doc.connections.push(GraphConnection {
+            from: "src".into(),
+            to: "a".into(),
+            input: "shape".into(),
+            out: "shape".into(),
+        });
+        doc.connections.push(GraphConnection {
+            from: "a".into(),
+            to: "b".into(),
+            input: "shape".into(),
+            out: "shape".into(),
+        });
+        doc.connections.push(GraphConnection {
+            from: "b".into(),
+            to: "dst".into(),
+            input: "shape".into(),
+            out: "shape".into(),
+        });
+        let frame = nodecraft_session::NodeGroup {
+            id: "frame-1".into(),
+            name: "Transform Stage".into(),
+            color: "#3b82f6".into(),
+            nodes: vec!["a".into(), "b".into()],
+            x: 0.0,
+            y: 0.0,
+            width: 260.0,
+            height: 180.0,
+        };
+        doc.groups.push(frame.clone());
+
+        let mut session = Session::new(doc);
+        let (graph_id, commands) = convert_frame_to_graph_commands(
+            session.document(),
+            &frame,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .expect("convert frame");
+        session.apply_commands(&commands).expect("apply convert");
+
+        // Member nodes and frame replaced by one Graph node + one GraphDefinition.
+        assert!(session.document().groups.is_empty());
+        assert_eq!(session.document().definitions.len(), 1);
+        assert_eq!(session.document().definitions[0].name, "Transform Stage");
+        assert!(
+            session.document().nodes.iter().any(|n| n.id == graph_id && n.node_type == "graph")
+        );
+        assert!(!session.document().nodes.iter().any(|n| n.id == "a" || n.id == "b"));
+        // External boundary wires reconnected through the new Graph node.
+        assert!(session.document().connections.iter().any(|c| c.from == "src" && c.to == graph_id));
+        assert!(session.document().connections.iter().any(|c| c.from == graph_id && c.to == "dst"));
+
+        // Undo restores the exact Frame and original nodes/cables.
+        session.undo().expect("undo convert");
+        assert_eq!(session.document().groups.len(), 1);
+        assert!(session.document().definitions.is_empty());
+        assert!(session.document().nodes.iter().any(|n| n.id == "a"));
+        assert!(session.document().nodes.iter().any(|n| n.id == "b"));
+    }
+
+    #[test]
+    fn visible_datums_show_only_for_selected_or_downstream_nodes() {
+        let mut document = GraphDocument::new("test");
+        for (id, node_type) in
+            [("p1", "plane"), ("p2", "plane"), ("s1", "sketch"), ("e1", "extrude")]
+        {
+            document.nodes.push(GraphNode {
+                expressions: Default::default(),
+                id: id.to_owned(),
+                node_type: node_type.to_owned(),
+                values: json!({}),
+                suppressed: false,
+                x: 0.0,
+                y: 0.0,
+            });
+        }
+        document.connections.push(nodecraft_session::GraphConnection {
+            from: "p1".into(),
+            out: "plane".into(),
+            to: "s1".into(),
+            input: "plane".into(),
+        });
+        document.connections.push(nodecraft_session::GraphConnection {
+            from: "s1".into(),
+            out: "sketch".into(),
+            to: "e1".into(),
+            input: "profile".into(),
+        });
+
+        let datum1 =
+            nodecraft_exact::Datum::Plane(nodecraft_exact::DatumPlane::world("xy", 10.0).unwrap());
+        let datum2 =
+            nodecraft_exact::Datum::Plane(nodecraft_exact::DatumPlane::world("xy", 20.0).unwrap());
+        let mut parts = std::collections::BTreeMap::new();
+        parts.insert(
+            "p1".to_owned(),
+            nodecraft_exact::ExactPart { bodies: Vec::new(), datums: vec![datum1] },
+        );
+        parts.insert(
+            "p2".to_owned(),
+            nodecraft_exact::ExactPart { bodies: Vec::new(), datums: vec![datum2] },
+        );
+
+        // Nothing selected, unrelated breakpoint -> no datums shown.
+        let none = HashSet::new();
+        assert!(visible_datums_for_selection(&document, &parts, &none, Some("e1")).is_empty());
+
+        // Selecting p1 shows only p1.
+        let sel_p1 = HashSet::from(["p1".to_owned()]);
+        assert_eq!(
+            visible_datums_for_selection(&document, &parts, &sel_p1, Some("e1")),
+            vec![datum1]
+        );
+
+        // Selecting direct downstream consumer s1 shows p1, not p2.
+        let sel_s1 = HashSet::from(["s1".to_owned()]);
+        assert_eq!(
+            visible_datums_for_selection(&document, &parts, &sel_s1, Some("e1")),
+            vec![datum1]
+        );
+
+        // Breakpointing p2 directly shows p2.
+        assert_eq!(
+            visible_datums_for_selection(&document, &parts, &none, Some("p2")),
+            vec![datum2]
+        );
+    }
 
     #[test]
     fn tab_drag_reorders_and_preserves_active_tab() {
@@ -8085,6 +9570,7 @@ mod tests {
             interface: nodecraft_session::GraphInterface::default(),
             nodes: body,
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         let mut document = GraphDocument::new("cascade");
         document.nodes.push(node("g1", "graph", Some("g1")));
@@ -8128,6 +9614,7 @@ mod tests {
                     node("out", "groupoutput"),
                 ],
                 connections: Vec::new(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -8307,6 +9794,7 @@ mod tests {
                 input: "shape".into(),
                 out: "shape".into(),
             }],
+            groups: Vec::new(),
         };
         let mut document = GraphDocument::new("definition-ports");
         document.definitions.push(definition.clone());
@@ -8341,6 +9829,7 @@ mod tests {
                 input: "shape2".into(),
                 out: "shape".into(),
             }],
+            groups: Vec::new(),
         });
         let (commands, refreshed) =
             definition_port_commands(&document, "feature", 1, 1).expect("commands");
@@ -9334,6 +10823,7 @@ mod tests {
                 nodes,
                 connections,
                 interface: Default::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -9431,6 +10921,7 @@ mod tests {
                 },
             ],
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         let mut source = GraphDocument::new("source");
         source.definitions.push(definition);
@@ -10686,6 +12177,10 @@ mod tests {
             id: 3,
             reply: None,
             exit_after: false,
+            model_only: true,
+            saved_chrome: None,
+            saved_grid: None,
+            saved_camera: None,
             started: Instant::now(),
             frames: 0,
             requests: 0,
@@ -11235,5 +12730,137 @@ mod tests {
             !doc.connections.iter().any(|link| link.from == node_id && link.out == "shape"),
             "stale outgoing `shape` connection must be removed"
         );
+    }
+
+    #[test]
+    fn control_graph_mutations_are_undoable() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        app.open_session(
+            Session::new(GraphDocument::new("mcp-edit-test")),
+            None,
+            "mcp edit test".to_owned(),
+        );
+
+        let added_a: Value =
+            serde_json::from_str(&app.execute_control_command(control_server::Command::AddNode {
+                id: Some("box_1".to_owned()),
+                node_type: "solid".to_owned(),
+                values: Some(json!({"primitiveType": "box", "length": 12.0})),
+                x: Some(0.0),
+                y: Some(0.0),
+            }))
+            .expect("add box_1");
+        assert_eq!(added_a["ok"], Value::Bool(true));
+
+        let added_b: Value =
+            serde_json::from_str(&app.execute_control_command(control_server::Command::AddNode {
+                id: Some("move_1".to_owned()),
+                node_type: "translate".to_owned(),
+                values: Some(json!({"z": 5.0})),
+                x: Some(0.0),
+                y: Some(160.0),
+            }))
+            .expect("add move_1");
+        assert_eq!(added_b["ok"], Value::Bool(true));
+
+        let wired: Value =
+            serde_json::from_str(&app.execute_control_command(control_server::Command::Connect {
+                from: "box_1".to_owned(),
+                to: "move_1".to_owned(),
+                input: "shape".to_owned(),
+                out: "shape".to_owned(),
+            }))
+            .expect("connect");
+        assert_eq!(wired["ok"], Value::Bool(true));
+
+        let framed: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::UpsertFrame {
+                id: Some("f1".to_owned()),
+                name: Some("Stage".to_owned()),
+                color: Some("#3b82f6".to_owned()),
+                nodes: vec!["box_1".to_owned(), "move_1".to_owned()],
+            },
+        ))
+        .expect("frame");
+        assert_eq!(framed["ok"], Value::Bool(true));
+
+        let doc = app.session.as_ref().unwrap().document();
+        assert_eq!(doc.nodes.len(), 2);
+        assert_eq!(doc.connections.len(), 1);
+        assert_eq!(doc.groups.len(), 1);
+
+        // Undo the frame, then undo the connection.
+        app.session.as_mut().unwrap().undo().expect("undo frame");
+        assert!(app.session.as_ref().unwrap().document().groups.is_empty());
+        app.session.as_mut().unwrap().undo().expect("undo connect");
+        assert!(app.session.as_ref().unwrap().document().connections.is_empty());
+
+        // Batch creates a sketch + builds an airfoil + wires extrude in ONE undoable transaction.
+        let batch: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::Batch(vec![
+                json!({"op": "add_node", "id": "sk1", "type": "sketch", "x": 0.0, "y": 300.0}),
+                json!({
+                    "op": "sketch_ops",
+                    "node": "sk1",
+                    "ops": [
+                        {"op": "arc_sagitta", "a": [16.0, 0.7], "b": [35.5, 0.35], "sagitta": 3.8},
+                        {"op": "line", "a": [35.5, 0.35], "b": [35.5, -0.35]},
+                        {"op": "arc_sagitta", "a": [16.0, -0.7], "b": [35.5, -0.35], "sagitta": 2.0},
+                        {"op": "line", "a": [16.0, -0.7], "b": [16.0, 0.7]}
+                    ]
+                }),
+                json!({"op": "add_node", "id": "ex1", "type": "extrude", "values": {"amount": 10.0}, "x": 0.0, "y": 460.0}),
+                json!({"op": "connect", "from": "sk1", "to": "ex1", "in": "profile", "out": "sketch"}),
+            ]),
+        ))
+        .expect("batch");
+        assert_eq!(batch["ok"], Value::Bool(true));
+        assert!(app.session.as_ref().unwrap().document().nodes.iter().any(|n| n.id == "ex1"));
+        // One undo reverts the entire batch atomically.
+        app.session.as_mut().unwrap().undo().expect("undo batch");
+        assert!(!app.session.as_ref().unwrap().document().nodes.iter().any(|n| n.id == "sk1"));
+        assert!(!app.session.as_ref().unwrap().document().nodes.iter().any(|n| n.id == "ex1"));
+
+        // Re-create frame f1, confirm /state exposes groups, then move_node and remove_frame
+        // together in one undoable batch.
+        let framed: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::UpsertFrame {
+                id: Some("f1".to_owned()),
+                name: Some("Stage".to_owned()),
+                color: Some("#3b82f6".to_owned()),
+                nodes: vec!["box_1".to_owned()],
+            },
+        ))
+        .expect("re-frame");
+        assert_eq!(framed["ok"], Value::Bool(true));
+
+        let state: Value =
+            serde_json::from_str(&app.execute_control_command(control_server::Command::State))
+                .expect("state");
+        assert_eq!(state["groups"].as_array().map(Vec::len), Some(1));
+        assert_eq!(state["groups"][0]["id"], Value::String("f1".to_owned()));
+
+        let batch2: Value = serde_json::from_str(&app.execute_control_command(
+            control_server::Command::Batch(vec![
+                json!({"op": "move_node", "id": "box_1", "x": 120.0, "y": 240.0}),
+                json!({"op": "remove_frame", "id": "f1"}),
+            ]),
+        ))
+        .expect("batch move_node + remove_frame");
+        assert_eq!(batch2["ok"], Value::Bool(true));
+        let doc = app.session.as_ref().unwrap().document();
+        let box_node = doc.nodes.iter().find(|n| n.id == "box_1").unwrap();
+        assert_eq!((box_node.x, box_node.y), (120.0, 240.0));
+        assert!(doc.groups.is_empty());
+
+        app.session.as_mut().unwrap().undo().expect("undo move_node + remove_frame batch");
+        let doc = app.session.as_ref().unwrap().document();
+        let box_node = doc.nodes.iter().find(|n| n.id == "box_1").unwrap();
+        assert_eq!((box_node.x, box_node.y), (0.0, 0.0));
+        assert_eq!(doc.groups.len(), 1);
+        assert_eq!(doc.groups[0].id, "f1");
     }
 }

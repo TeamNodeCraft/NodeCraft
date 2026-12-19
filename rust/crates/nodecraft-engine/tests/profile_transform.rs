@@ -26,6 +26,7 @@ fn node(
         id: id.into(),
         node_type: node_type.into(),
         values: values.clone(),
+        expressions: Default::default(),
         suppressed,
         cache: Some(CacheState { key: Some(key.into()), state: Some("cached".into()) }),
     }

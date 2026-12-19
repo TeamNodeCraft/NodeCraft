@@ -22,6 +22,7 @@ impl BuiltinNode for Look {
             return Err("Look has no shape input".into());
         };
         let color = crate::look::parse_look_color(node.values)?;
+        let material = crate::look::parse_look_material(node.values);
         let breps: Vec<std::sync::Arc<_>> =
             source.bodies.iter().map(|body| body.body.shared()).collect();
         let looked = crate::node_task::execute_exact(
@@ -48,9 +49,10 @@ impl BuiltinNode for Look {
                 source_body: body.source_body,
                 name: body.name.clone(),
                 color: Some(color),
+                material: material.or(body.material),
             })
             .collect();
-        Ok(Part { bodies, sketches: source.sketches.clone() })
+        Ok(Part { bodies, sketches: source.sketches.clone(), datums: source.datums.clone() })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -136,5 +138,138 @@ mod tests {
                 assert!((channel - expected).abs() < 1.0e-6, "{color:?}");
             }
         }
+    }
+
+    #[test]
+    fn parse_look_material_maps_presets() {
+        for (preset, expected) in [
+            ("plastic", [0.32, 0.0]),
+            ("matte", [0.78, 0.0]),
+            ("painted", [0.22, 0.08]),
+            ("anodized", [0.28, 0.82]),
+            ("brushed_metal", [0.30, 0.92]),
+            ("chrome", [0.07, 0.98]),
+            ("rubber", [0.88, 0.0]),
+        ] {
+            let values = serde_json::json!({ "color": "#888888", "material": preset });
+            assert_eq!(
+                crate::look::parse_look_material(&values),
+                Some(expected),
+                "preset {preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_look_material_handles_custom_and_clamping() {
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({
+                "material": "custom",
+                "roughness": 0.6,
+                "metallic": 0.25,
+            })),
+            Some([0.6, 0.25])
+        );
+        // Only one field set falls back to contract defaults for the other.
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({ "roughness": 0.15 })),
+            Some([0.15, 0.0])
+        );
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({ "metallic": 1.0 })),
+            Some([0.42, 1.0])
+        );
+        // Out-of-range values clamp cleanly.
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({
+                "roughness": 0.0,
+                "metallic": 2.5,
+            })),
+            Some([0.045, 1.0])
+        );
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({
+                "roughness": 1.5,
+                "metallic": -0.5,
+            })),
+            Some([1.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn legacy_look_with_only_color_has_none_material() {
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({ "color": "#ff0000" })),
+            None
+        );
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({
+                "color": "#ff0000",
+                "material": "custom"
+            })),
+            None
+        );
+
+        let output = crate::evaluate_exact(request(), crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let look_part = output.exact_parts.get("look").expect("look exact part");
+        assert_eq!(look_part.bodies[0].material, None);
+    }
+
+    #[test]
+    fn material_propagates_through_translate_and_display_plan() {
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["move"], "meshTargets": [], "binaryMesh": false,
+            "nodes": [
+                {"id": "box", "type": "primitive", "cache": {"key": "box"},
+                 "values": {"primitiveType": "box", "length": 10, "width": 10, "height": 10}},
+                {"id": "look", "type": "look", "cache": {"key": "look"},
+                 "values": {"color": "#336699", "material": "anodized"}},
+                {"id": "move", "type": "translate", "cache": {"key": "move"},
+                 "values": {"x": 25.0}}
+            ],
+            "connections": [
+                {"from": "box", "to": "look", "in": "shape", "out": "shape"},
+                {"from": "look", "to": "move", "in": "shape", "out": "shape"}
+            ]
+        }))
+        .expect("look material request");
+
+        let output = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("move").expect("moved exact part");
+        assert_eq!(part.bodies[0].material, Some([0.28, 0.82]));
+
+        let mut cache = nodecraft_display::PlanCache::new(4);
+        let planned =
+            nodecraft_display::plan_part(part, nodecraft_display::default_quality(), &mut cache)
+                .expect("plan part");
+        assert_eq!(planned.plans.len(), 1);
+        assert_eq!(planned.plans[0].material, Some([0.28, 0.82]));
+    }
+
+    #[test]
+    fn color_only_look_preserves_upstream_material() {
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["tint"], "meshTargets": [], "binaryMesh": false,
+            "nodes": [
+                {"id": "box", "type": "primitive", "cache": {"key": "box"},
+                 "values": {"primitiveType": "box", "length": 10, "width": 10, "height": 10}},
+                {"id": "mat", "type": "look", "cache": {"key": "mat"},
+                 "values": {"color": "#888888", "material": "chrome"}},
+                {"id": "tint", "type": "look", "cache": {"key": "tint"},
+                 "values": {"color": "#ff4400"}}
+            ],
+            "connections": [
+                {"from": "box", "to": "mat", "in": "shape", "out": "shape"},
+                {"from": "mat", "to": "tint", "in": "shape", "out": "shape"}
+            ]
+        }))
+        .expect("chained look request");
+
+        let output = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("tint").expect("tinted exact part");
+        assert_eq!(part.bodies[0].material, Some([0.07, 0.98]));
     }
 }

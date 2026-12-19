@@ -412,6 +412,7 @@ mod tests {
             target: "x".into(),
             plan,
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_exact::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),

@@ -77,6 +77,8 @@ pub(super) struct ToolItem {
     pub(super) label: &'static str,
     pub(super) node_type: &'static str,
     pub(super) primitive: Option<&'static str>,
+    /// Optional initial `mode` field value for mode-driven nodes (e.g. `axis`, `plane`).
+    pub(super) mode: Option<&'static str>,
     /// A split item's secondary menu. The primary click adds this item; the
     /// chevron opens the listed variants.
     pub(super) submenu: Option<&'static [ToolItem]>,
@@ -193,6 +195,7 @@ struct MenuGroup {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolSection {
     Create,
+    Axis,
     Modify,
     Boolean,
     Pattern,
@@ -203,8 +206,9 @@ pub(super) enum ToolSection {
 }
 
 impl ToolSection {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Create,
+        Self::Axis,
         Self::Modify,
         Self::Boolean,
         Self::Pattern,
@@ -217,6 +221,7 @@ impl ToolSection {
     fn label(self) -> &'static str {
         match self {
             Self::Create => "Create",
+            Self::Axis => "Axis",
             Self::Modify => "Modify",
             Self::Boolean => "Boolean",
             Self::Pattern => "Pattern",
@@ -233,6 +238,9 @@ impl ToolSection {
                 "iconify-create",
                 include_bytes!("../../../../../vendor/iconify-design/create.svg"),
             ),
+            Self::Axis => {
+                ("iconify-axis", include_bytes!("../../../../../vendor/iconify-design/axis.svg"))
+            }
             Self::Modify => (
                 "iconify-modify",
                 include_bytes!("../../../../../vendor/iconify-design/modify.svg"),
@@ -266,6 +274,7 @@ impl ToolSection {
     fn groups(self) -> &'static [ToolGroup] {
         let section = match self {
             Self::Create => DockSection::Create,
+            Self::Axis => DockSection::Axis,
             Self::Modify => DockSection::Modify,
             Self::Boolean => DockSection::Boolean,
             Self::Pattern => DockSection::Pattern,
@@ -294,8 +303,9 @@ fn section_groups(section: DockSection) -> &'static [ToolGroup] {
 }
 
 fn build_sections() -> Vec<BuiltSection> {
-    const SECTIONS: [DockSection; 8] = [
+    const SECTIONS: [DockSection; 9] = [
         DockSection::Create,
+        DockSection::Axis,
         DockSection::Modify,
         DockSection::Boolean,
         DockSection::Pattern,
@@ -345,12 +355,40 @@ fn build_sections() -> Vec<BuiltSection> {
 
 fn tool_item(metadata: &'static NodeMetadata) -> ToolItem {
     let dock = metadata.dock.expect("tool_item is called for dock rows only");
+    let submenu = if dock.split {
+        if dock.primitive.is_some() {
+            Some(solid_variants())
+        } else {
+            mode_variants(metadata.node_type)
+        }
+    } else {
+        None
+    };
     ToolItem {
         label: metadata.dock_label,
         node_type: metadata.node_type,
         primitive: dock.primitive,
-        submenu: dock.split.then(solid_variants),
+        mode: None,
+        submenu,
     }
+}
+
+fn mode_variants(node_type: &'static str) -> Option<&'static [ToolItem]> {
+    let field = nodecraft_node_contract::fields(node_type)?.iter().find(|f| f.key == "mode")?;
+    let nodecraft_node_contract::FieldKind::Choice(choices) = field.kind else {
+        return None;
+    };
+    let variants: Vec<ToolItem> = choices
+        .iter()
+        .map(|&(mode, label)| ToolItem {
+            label,
+            node_type,
+            primitive: None,
+            mode: Some(mode),
+            submenu: None,
+        })
+        .collect();
+    Some(Box::leak(variants.into_boxed_slice()))
 }
 
 fn solid_variants() -> &'static [ToolItem] {
@@ -365,6 +403,7 @@ fn solid_variants() -> &'static [ToolItem] {
                 label: primitive.dock_label,
                 node_type: "solid",
                 primitive: Some(primitive.kind),
+                mode: None,
                 submenu: None,
             })
             .collect();
@@ -1249,7 +1288,20 @@ mod tests {
         let groups = ToolSection::Create.groups();
         let top_level: Vec<&str> =
             groups.iter().flat_map(|group| group.tools.iter()).map(|tool| tool.label).collect();
-        assert_eq!(top_level, vec!["Sketch", "Spline", "Solid", "Extrude", "Loft", "Surface Loft"]);
+        assert_eq!(
+            top_level,
+            vec![
+                "Sketch",
+                "Spline",
+                "Helix",
+                "Solid",
+                "Extrude",
+                "Loft",
+                "Surface Loft",
+                "Revolve",
+                "Sweep"
+            ]
+        );
         let solid = groups
             .iter()
             .flat_map(|group| group.tools.iter())
@@ -1281,6 +1333,7 @@ mod tests {
             section_labels,
             vec![
                 "Create",
+                "Axis",
                 "Modify",
                 "Boolean",
                 "Pattern",
@@ -1294,23 +1347,61 @@ mod tests {
         assert_eq!(
             shape(ToolSection::Create),
             vec![
-                (Some("Sketch"), vec!["Sketch", "Spline"]),
+                (Some("Sketch"), vec!["Sketch", "Spline", "Helix"]),
                 (None, vec!["Solid"]),
-                (Some("Features"), vec!["Extrude", "Loft", "Surface Loft"]),
+                (Some("Features"), vec!["Extrude", "Loft", "Surface Loft", "Revolve", "Sweep"]),
             ],
         );
         assert_eq!(
-            shape(ToolSection::Modify),
-            vec![(None, vec!["Transform", "Chamfer", "Fillet", "Shell", "Offset Faces"])],
+            shape(ToolSection::Axis),
+            vec![(Some("Axes"), vec!["Axis"]), (Some("Planes"), vec!["Plane"])],
         );
-        assert_eq!(shape(ToolSection::Boolean), vec![(None, vec!["Boolean"])]);
+        let axis_tool = ToolSection::Axis
+            .groups()
+            .iter()
+            .flat_map(|group| group.tools.iter())
+            .find(|tool| tool.label == "Axis")
+            .expect("Axis item");
+        assert!(axis_tool.submenu.is_none());
+        let plane_tool = ToolSection::Axis
+            .groups()
+            .iter()
+            .flat_map(|group| group.tools.iter())
+            .find(|tool| tool.label == "Plane")
+            .expect("Plane split item");
+        assert!(
+            plane_tool
+                .submenu
+                .expect("Plane submenu")
+                .iter()
+                .any(|tool| tool.mode == Some("tangent"))
+        );
+        assert_eq!(
+            shape(ToolSection::Modify),
+            vec![(
+                None,
+                vec![
+                    "Transform",
+                    "Chamfer",
+                    "Fillet",
+                    "Shell",
+                    "Offset Faces",
+                    "Scale",
+                    "Draft",
+                    "Hole",
+                    "Thicken",
+                    "Sheet to Solid",
+                ]
+            )],
+        );
+        assert_eq!(shape(ToolSection::Boolean), vec![(None, vec!["Boolean", "Split"])]);
         assert_eq!(
             shape(ToolSection::Pattern),
-            vec![(None, vec!["Mirror", "Circular Pattern", "Scatter"])],
+            vec![(None, vec!["Mirror", "Circular Pattern", "Scatter", "Linear Pattern"])],
         );
         assert_eq!(
             shape(ToolSection::Organise),
-            vec![(None, vec!["Combine to Part", "Graph", "Look"])],
+            vec![(None, vec!["Combine to Part", "Graph", "Look", "Frame"])],
         );
         assert_eq!(shape(ToolSection::Animate), vec![(None, vec![])]);
         assert_eq!(
@@ -1418,6 +1509,7 @@ mod tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         });
 
         let scripts = document_scripts(&document);

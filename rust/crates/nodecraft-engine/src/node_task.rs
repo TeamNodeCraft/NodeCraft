@@ -188,9 +188,23 @@ pub(crate) enum ExactNodeTask {
         params: serde_json::Map<String, serde_json::Value>,
         named_inputs: Vec<(String, Vec<SolidBody>)>,
     },
+    /// Self-contained exact work owned by a built-in node module.
+    ///
+    /// Runs on the shared kernel pool under the same `EachNode` validation
+    /// scope and warning pipeline as named task variants, so new node modules
+    /// do not need to edit this enum.
+    #[allow(dead_code)] // Used by self-contained built-in node modules.
+    Custom(Box<dyn FnOnce(&mut Kernel) -> Result<TaskResult, String> + Send>),
 }
 
 impl ExactNodeTask {
+    /// Wrap a self-contained kernel closure as an [`ExactNodeTask`].
+    #[allow(dead_code)] // Used by self-contained built-in node modules.
+    pub(crate) fn custom(
+        task: impl FnOnce(&mut Kernel) -> Result<TaskResult, String> + Send + 'static,
+    ) -> Self {
+        Self::Custom(Box::new(task))
+    }
     /// Node types this task layer can dispatch today. The descriptor table
     /// remains the long-term capability source; this is the implemented subset.
     #[allow(dead_code)] // Implemented subset; descriptor table remains the authority.
@@ -330,6 +344,7 @@ impl ExactNodeTask {
                     run_script_task(kernel, &language, &code, &params, named_inputs)?;
                 Ok(NodeOutput::Shapes(bodies))
             }
+            Self::Custom(task) => task(kernel).map(|result| result.output),
         }
     }
 }
@@ -500,6 +515,7 @@ impl ExactNodeTask {
                     run_script_task(kernel, &language, &code, &params, named_inputs)?;
                 Ok(TaskResult { output: NodeOutput::Shapes(bodies), warnings })
             }
+            Self::Custom(task) => task(kernel),
             other => other.run(kernel).map(TaskResult::from),
         }
     }
@@ -555,6 +571,7 @@ mod tests {
             id: "p".into(),
             node_type: "solid".into(),
             values: json!({"primitiveType": "box", "length": length, "width": 10.0, "height": 10.0}),
+            expressions: Default::default(),
             suppressed: false,
             cache: None,
         }
@@ -694,5 +711,34 @@ mod tests {
         assert_eq!(body.proof_attempts(), 0, "evaluation did not touch the proof");
         body.prove().expect("the deferred proof holds");
         assert!(body.is_proved());
+    }
+
+    #[test]
+    fn custom_task_runs_on_kernel_pool_and_propagates_warnings_and_errors() {
+        let node = primitive(12.0);
+        let result = execute_exact_warned(
+            ExactNodeTask::custom(move |kernel| {
+                let brep = crate::nodes::primitive_brep_with_kernel(kernel, &node)?;
+                Ok(TaskResult {
+                    output: NodeOutput::Shape(SolidBody::new(brep)),
+                    warnings: vec!["custom warning".to_owned()],
+                })
+            }),
+            "custom",
+            11,
+        )
+        .expect("custom task succeeds");
+        assert_eq!(result.warnings, vec!["custom warning".to_owned()]);
+        let body = result.output.into_shape().expect("shape output");
+        assert_eq!(body.brep().faces().len(), 6);
+
+        let error = execute_exact_warned(
+            ExactNodeTask::custom(|_kernel| Err("custom failure".to_owned())),
+            "custom-err",
+            13,
+        )
+        .err()
+        .expect("custom task error propagates");
+        assert_eq!(error, "custom failure");
     }
 }

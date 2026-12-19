@@ -44,6 +44,7 @@ impl BuiltinNode for OffsetFaces {
                     source_body: 0,
                     name: None,
                     color: None,
+                    material: None,
                 });
                 continue;
             }
@@ -62,9 +63,10 @@ impl BuiltinNode for OffsetFaces {
                 source_body: 0,
                 name: None,
                 color: None,
+                material: None,
             });
         }
-        Ok(Part { bodies, sketches: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

@@ -597,6 +597,160 @@ pub struct ExactBody {
     pub key: BodyKey,
     pub brep: Arc<nodecraft_solidcore::Brep>,
     pub placement: Placement,
+    /// Optional per-body PBR material override (`[roughness, metallic]`).
+    pub material: Option<[f32; 2]>,
+}
+
+/// An exact construction axis (origin + unit direction) in world coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DatumAxis {
+    pub origin: [f64; 3],
+    pub dir: [f64; 3],
+}
+
+impl DatumAxis {
+    /// Construct an axis, normalizing `dir`. Returns `None` if `dir` is degenerate.
+    #[must_use]
+    pub fn new(origin: [f64; 3], dir: [f64; 3]) -> Option<Self> {
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !(len > 1.0e-12) || !len.is_finite() || !origin.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(Self { origin, dir: [dir[0] / len, dir[1] / len, dir[2] / len] })
+    }
+
+    /// Transform this axis by an affine matrix.
+    #[must_use]
+    pub fn transformed(self, affine: &Affine3) -> Option<Self> {
+        let origin = affine.apply_point(self.origin);
+        let dir = affine.apply_vector(self.dir);
+        Self::new(origin, dir)
+    }
+}
+
+/// An exact construction plane (origin + right-handed orthonormal x/y/normal frame).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DatumPlane {
+    pub origin: [f64; 3],
+    pub x: [f64; 3],
+    pub y: [f64; 3],
+    pub normal: [f64; 3],
+}
+
+impl DatumPlane {
+    /// Construct a plane from `origin`, `normal`, and an optional reference `x` hint.
+    #[must_use]
+    pub fn from_normal_and_x(
+        origin: [f64; 3],
+        normal: [f64; 3],
+        x_hint: Option<[f64; 3]>,
+    ) -> Option<Self> {
+        if !origin.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let n = normalize3(normal)?;
+        let raw_x = match x_hint {
+            Some(hint) => {
+                let d = dot3(hint, n);
+                let proj = [hint[0] - d * n[0], hint[1] - d * n[1], hint[2] - d * n[2]];
+                normalize3(proj)
+            }
+            None => None,
+        };
+        let x = match raw_x {
+            Some(x) => x,
+            None => {
+                let fallback = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                normalize3(cross3(fallback, n))?
+            }
+        };
+        let y = normalize3(cross3(n, x))?;
+        Some(Self { origin, x, y, normal: n })
+    }
+
+    /// World XY, XZ, or YZ plane offset along its normal.
+    #[must_use]
+    pub fn world(name: &str, offset: f64) -> Option<Self> {
+        if !offset.is_finite() {
+            return None;
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "xy" => Some(Self {
+                origin: [0.0, 0.0, offset],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+            }),
+            "xz" => Some(Self {
+                origin: [0.0, offset, 0.0],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 0.0, 1.0],
+                normal: [0.0, -1.0, 0.0],
+            }),
+            "yz" => Some(Self {
+                origin: [offset, 0.0, 0.0],
+                x: [0.0, 1.0, 0.0],
+                y: [0.0, 0.0, 1.0],
+                normal: [1.0, 0.0, 0.0],
+            }),
+            _ => None,
+        }
+    }
+
+    /// Return a plane flipped to face the opposite normal (keeping right-handed frame).
+    #[must_use]
+    pub fn flipped(self) -> Self {
+        Self {
+            origin: self.origin,
+            x: self.x,
+            y: [-self.y[0], -self.y[1], -self.y[2]],
+            normal: [-self.normal[0], -self.normal[1], -self.normal[2]],
+        }
+    }
+
+    /// Transform this plane by an affine matrix.
+    #[must_use]
+    pub fn transformed(self, affine: &Affine3) -> Option<Self> {
+        let origin = affine.apply_point(self.origin);
+        let x = affine.apply_vector(self.x);
+        let y = affine.apply_vector(self.y);
+        let normal = cross3(x, y);
+        Self::from_normal_and_x(origin, normal, Some(x))
+    }
+}
+
+/// One construction datum carried alongside solids in an [`ExactPart`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Datum {
+    Axis(DatumAxis),
+    Plane(DatumPlane),
+}
+
+impl Datum {
+    /// Transform this datum by an affine matrix.
+    #[must_use]
+    pub fn transformed(self, affine: &Affine3) -> Option<Self> {
+        match self {
+            Self::Axis(a) => a.transformed(affine).map(Self::Axis),
+            Self::Plane(p) => p.transformed(affine).map(Self::Plane),
+        }
+    }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = dot3(v, v).sqrt();
+    if !(len > 1.0e-12) || !len.is_finite() {
+        return None;
+    }
+    Some([v[0] / len, v[1] / len, v[2] / len])
 }
 
 /// Exact display input for one Part. The exact engine returns these handles; it
@@ -604,12 +758,13 @@ pub struct ExactBody {
 #[derive(Clone, Debug, Default)]
 pub struct ExactPart {
     pub bodies: Vec<ExactBody>,
+    pub datums: Vec<Datum>,
 }
 
 impl ExactBody {
     #[must_use]
     pub fn new(key: BodyKey, brep: Arc<nodecraft_solidcore::Brep>) -> Self {
-        Self { key, brep, placement: Placement::identity() }
+        Self { key, brep, placement: Placement::identity(), material: None }
     }
 
     #[must_use]
@@ -622,7 +777,12 @@ impl ExactBody {
 impl ExactPart {
     #[must_use]
     pub fn singleton(key: BodyKey, brep: Arc<nodecraft_solidcore::Brep>) -> Self {
-        Self { bodies: vec![ExactBody::new(key, brep)] }
+        Self { bodies: vec![ExactBody::new(key, brep)], datums: Vec::new() }
+    }
+
+    #[must_use]
+    pub fn from_datum(datum: Datum) -> Self {
+        Self { bodies: Vec::new(), datums: vec![datum] }
     }
 
     /// Bake each body's placement into standalone B-reps for export and exact

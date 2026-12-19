@@ -23,7 +23,19 @@ impl BuiltinNode for Translate {
             return Err("Part translate has no input".into());
         };
         let (offset, rotation) = crate::translate_placement(node.values);
-        Ok(source.as_ref().translated(offset, rotation))
+        let pivot_mode = crate::contract_text("translate", node.values, "pivot");
+        let axis_origin = ctx.input_part(&["axis"])?.and_then(|part| {
+            part.datums.iter().find_map(|d| match d {
+                nodecraft_exact::Datum::Axis(a) => Some(a.origin),
+                _ => None,
+            })
+        });
+        let pivot = match pivot_mode.as_ref() {
+            "center" => part_bounds_center(source.as_ref()).unwrap_or([0.0; 3]),
+            "axis" => axis_origin.unwrap_or([0.0; 3]),
+            _ => axis_origin.unwrap_or([0.0; 3]),
+        };
+        Ok(source.as_ref().translated_around_pivot(offset, rotation, pivot))
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -45,6 +57,23 @@ impl BuiltinNode for Translate {
     fn transform_role(&self) -> Option<TransformRole> {
         Some(TransformRole::Translate)
     }
+}
+
+fn part_bounds_center(part: &Part) -> Option<[f64; 3]> {
+    let bodies = part.realized_bodies().ok()?;
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut found = false;
+    for body in &bodies {
+        if let Some((lo, hi)) = body.brep().bounds() {
+            found = true;
+            for axis in 0..3 {
+                min[axis] = min[axis].min(lo[axis]);
+                max[axis] = max[axis].max(hi[axis]);
+            }
+        }
+    }
+    found.then(|| [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5])
 }
 
 #[cfg(test)]
@@ -129,5 +158,58 @@ mod tests {
             builtin.body_layout(view, &[("shape", vec!["box".to_owned(), "cap".to_owned()])]),
             Some(vec!["box".to_owned(), "cap".to_owned()]),
         );
+    }
+
+    #[test]
+    fn pivot_modes_rotate_around_origin_body_center_and_axis() {
+        // A 4x2x2 box moved to x=10 (so bounds are [8..12, -1..1, -1..1], center = (10, 0, 0)).
+        let make_req = |pivot: &str, with_axis: bool| -> Request {
+            let mut nodes = vec![
+                serde_json::json!({"id": "b", "type": "solid", "cache": {"key": "b"},
+                    "values": {"primitiveType": "box", "length": 4.0, "width": 2.0, "height": 2.0}}),
+                serde_json::json!({"id": "m", "type": "translate", "cache": {"key": "m"},
+                    "values": {"x": 10.0}}),
+                serde_json::json!({"id": "rot", "type": "translate", "cache": {"key": "rot"},
+                    "values": {"pivot": pivot, "rz": 90.0}}),
+            ];
+            let mut conns = vec![
+                serde_json::json!({"from": "b", "to": "m", "in": "shape", "out": "shape"}),
+                serde_json::json!({"from": "m", "to": "rot", "in": "shape", "out": "shape"}),
+            ];
+            if with_axis {
+                nodes.push(serde_json::json!({"id": "ax", "type": "axis", "cache": {"key": "ax"},
+                    "values": {"mode": "offset", "axis": "z", "originX": 6.0, "originY": 0.0, "originZ": 0.0}}));
+                conns.push(
+                    serde_json::json!({"from": "ax", "to": "rot", "in": "axis", "out": "axis"}),
+                );
+            }
+            serde_json::from_value(serde_json::json!({
+                "requestId": 1, "targets": ["rot"], "meshTargets": [], "binaryMesh": false,
+                "nodes": nodes, "connections": conns,
+            }))
+            .expect("pivot request")
+        };
+
+        // 1. Origin pivot: (10, 0, 0) rotated 90 deg about Z -> centered at (0, 10, 0).
+        let out_origin =
+            crate::evaluate_exact(make_req("origin", false), crate::EngineCache::new(), None);
+        let (lo, hi) = bounds(out_origin.exact_parts.get("rot").unwrap());
+        let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+        assert!(c[0].abs() < 1e-3 && (c[1] - 10.0).abs() < 1e-3, "origin pivot center={c:?}");
+
+        // 2. Body center pivot: stays centered at (10, 0, 0), dimensions swap X/Y (2x4x2).
+        let out_center =
+            crate::evaluate_exact(make_req("center", false), crate::EngineCache::new(), None);
+        let (lo, hi) = bounds(out_center.exact_parts.get("rot").unwrap());
+        let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+        assert!((c[0] - 10.0).abs() < 1e-3 && c[1].abs() < 1e-3, "center pivot center={c:?}");
+        assert!(((hi[0] - lo[0]) - 2.0).abs() < 1e-3 && ((hi[1] - lo[1]) - 4.0).abs() < 1e-3);
+
+        // 3. Axis pivot at (6, 0, 0): (10, 0, 0) rotated 90 deg about (6, 0, 0) -> (6, 4, 0).
+        let out_axis =
+            crate::evaluate_exact(make_req("axis", true), crate::EngineCache::new(), None);
+        let (lo, hi) = bounds(out_axis.exact_parts.get("rot").unwrap());
+        let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+        assert!((c[0] - 6.0).abs() < 1e-3 && (c[1] - 4.0).abs() < 1e-3, "axis pivot center={c:?}");
     }
 }

@@ -16,7 +16,7 @@ nodecraft-exact = { path = "../nodecraft-exact" }
 nodecraft-node-contract = { path = "../nodecraft-node-contract" }
 nodecraft-layers = { path = "../nodecraft-layers" }
 nodecraft-display = { path = "../nodecraft-display" }
-solidcore-record = { workspace = true }
+nodecraft-sketch = { path = "../nodecraft-sketch" }
 nodecraft-mesh = { path = "../nodecraft-mesh" }
 nodecraft-kernel = { path = "../nodecraft-kernel" }
 nodecraft-solidcore = { path = "../nodecraft-solidcore" }
@@ -26,13 +26,14 @@ nodecraft-extrude = { path = "../nodecraft-extrude" }
 scx-blend = { workspace = true }
 scx-boolean = { workspace = true }
 scx-brep = { workspace = true }
+scx-curve = { workspace = true }
 scx-make = { workspace = true }
 scx-num = { workspace = true }
 scx-offset = { workspace = true }
 scx-planar = { workspace = true }
+scx-profile = { workspace = true }
+scx-stitch = { workspace = true }
 scx-surface = { workspace = true }
-solidcraft-sketch.workspace = true
-solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 serde_json.workspace = true
 rhai.workspace = true
 base64 = "0.22"

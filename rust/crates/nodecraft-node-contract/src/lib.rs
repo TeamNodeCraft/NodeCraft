@@ -18,6 +18,10 @@ pub enum ValueKind {
     /// A solid/Part value, but not a sketch.
     Geometry,
     Sketch,
+    /// A construction axis (origin + unit direction).
+    Axis,
+    /// A construction plane (origin + orthonormal frame).
+    Plane,
     /// Accepts any geometry kind; used by ports that support both sketch and
     /// solid inputs (Extrude is the current example).
     Any,
@@ -93,8 +97,26 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!("primitive", NO_PORTS, ValueKind::Shape, true, true),
     descriptor!("solid", NO_PORTS, ValueKind::Shape, true, true),
     descriptor!("stepimporter", NO_PORTS, ValueKind::Shape, true, true),
-    descriptor!("translate", GEOMETRY, ValueKind::Geometry, true, true),
-    descriptor!("mirror", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!(
+        "translate",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Any, required: true },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+        ],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "mirror",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
     descriptor!("combine", GEOMETRY, ValueKind::Geometry, true, true),
     descriptor!(
         "boolean",
@@ -130,11 +152,69 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!("shell", GEOMETRY, ValueKind::Geometry, true, true),
     descriptor!("offsetfaces", GEOMETRY, ValueKind::Geometry, true, true),
     descriptor!(
+        "draft",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "hole",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+            PortSpec { name: "points", kind: ValueKind::Sketch, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!("scale", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!("thicken", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!("sheettosolid", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!(
+        "split",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "tool", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
         "extrude",
         &[
             PortSpec { name: "profile", kind: ValueKind::Any, required: true },
             // Older documents connected Extrude through a generic shape port.
             PortSpec { name: "shape", kind: ValueKind::Any, required: false },
+        ],
+        ValueKind::Shape,
+        true,
+        true
+    ),
+    descriptor!(
+        "revolve",
+        &[
+            PortSpec { name: "profile", kind: ValueKind::Any, required: true },
+            PortSpec { name: "shape", kind: ValueKind::Any, required: false },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+        ],
+        ValueKind::Shape,
+        true,
+        true
+    ),
+    descriptor!(
+        "sweep",
+        &[
+            PortSpec { name: "profile", kind: ValueKind::Sketch, required: true },
+            PortSpec { name: "path", kind: ValueKind::Sketch, required: true },
         ],
         ValueKind::Shape,
         true,
@@ -157,10 +237,77 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true,
         true
     ),
-    descriptor!("scatter", GEOMETRY, ValueKind::Geometry, true, true),
-    descriptor!("circularpattern", GEOMETRY, ValueKind::Geometry, true, true),
-    descriptor!("sketch", NO_PORTS, ValueKind::Sketch, true, true),
+    descriptor!(
+        "scatter",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "points", kind: ValueKind::Sketch, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "circularpattern",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Any, required: true },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+        ],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "linearpattern",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Any, required: true },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+        ],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "sketch",
+        &[PortSpec { name: "plane", kind: ValueKind::Plane, required: false }],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
     descriptor!("spline", NO_PORTS, ValueKind::Sketch, true, true),
+    descriptor!(
+        "helix",
+        &[PortSpec { name: "axis", kind: ValueKind::Axis, required: false }],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    NodeDescriptor {
+        node_type: "axis",
+        inputs: &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "planeA", kind: ValueKind::Plane, required: false },
+            PortSpec { name: "planeB", kind: ValueKind::Plane, required: false },
+        ],
+        output: ValueKind::Axis,
+        exact: true,
+        mesh: true,
+        preview_input: Some("shape"),
+        preview_requires_value: None,
+    },
+    NodeDescriptor {
+        node_type: "plane",
+        inputs: &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "base", kind: ValueKind::Plane, required: false },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+        ],
+        output: ValueKind::Plane,
+        exact: true,
+        mesh: true,
+        preview_input: Some("shape"),
+        preview_requires_value: None,
+    },
     descriptor!("exporter", GEOMETRY, ValueKind::Empty, true, false),
     descriptor!("linkedpart", NO_PORTS, ValueKind::Empty, false, false),
     descriptor!("graph", GEOMETRY, ValueKind::Geometry, true, true),
@@ -283,6 +430,12 @@ const fn field_choice(
 
 const TRANSLATE_FIELDS: &[NodeFieldSpec] = &[
     field_choice("space", "Space", "world", &[("world", "World"), ("local", "Local")]),
+    field_choice(
+        "pivot",
+        "Pivot",
+        "origin",
+        &[("origin", "Origin"), ("center", "Body Center"), ("axis", "Axis")],
+    ),
     field_number("x", "Position X", 0.0, None, None, 0.01),
     field_number("y", "Position Y", 0.0, None, None, 0.01),
     field_number("z", "Position Z", 0.0, None, None, 0.01),
@@ -397,6 +550,14 @@ const SPLINE_FIELDS: &[NodeFieldSpec] = &[
     field_switch("periodic", "Closed", false),
 ];
 
+const HELIX_FIELDS: &[NodeFieldSpec] = &[
+    field_number("radius", "Radius", 20.0, Some(0.1), None, 0.5),
+    field_number("topRadius", "Top radius", 20.0, Some(0.1), None, 0.5),
+    field_number("height", "Height", 20.0, Some(0.1), None, 0.5),
+    field_unitless("turns", "Turns", 1.0, Some(0.05), Some(50.0), 0.1),
+    field_switch("clockwise", "Clockwise", false),
+];
+
 /// CAD import source policy. `path` itself is a selector key, not a field: it
 /// is an asset reference, not a setting with a default.
 const STEP_IMPORTER_FIELDS: &[NodeFieldSpec] = &[
@@ -427,29 +588,36 @@ pub const PRIMITIVE_TYPES: &[(&str, &str)] = &[
     ("partialTorus", "Partial torus"),
 ];
 
+const ANCHOR_FIELD: NodeFieldSpec =
+    field_choice("anchor", "Anchor", "center", &[("center", "Center"), ("base", "Base (Z = 0)")]);
+
 const BOX_FIELDS: &[NodeFieldSpec] = &[
     field_number("length", "Length", 40.0, Some(0.0), None, 0.1),
     field_number("width", "Width", 40.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
+    ANCHOR_FIELD,
 ];
 
 const CYLINDER_FIELDS: &[NodeFieldSpec] = &[
     field_number("radius", "Radius", 20.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
+    ANCHOR_FIELD,
 ];
 
 const CONE_FIELDS: &[NodeFieldSpec] = &[
     field_number("bottomRadius", "Bottom radius", 20.0, Some(0.0), None, 0.1),
     field_number("topRadius", "Top radius", 0.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
+    ANCHOR_FIELD,
 ];
 
 const SPHERE_FIELDS: &[NodeFieldSpec] =
-    &[field_number("radius", "Radius", 20.0, Some(0.0), None, 0.1)];
+    &[field_number("radius", "Radius", 20.0, Some(0.0), None, 0.1), ANCHOR_FIELD];
 
 const TORUS_FIELDS: &[NodeFieldSpec] = &[
     field_number("majorRadius", "Major radius", 15.0, Some(0.0), None, 0.1),
     field_number("minorRadius", "Minor radius", 5.0, Some(0.0), None, 0.1),
+    ANCHOR_FIELD,
 ];
 
 const WEDGE_FIELDS: &[NodeFieldSpec] = &[
@@ -457,17 +625,20 @@ const WEDGE_FIELDS: &[NodeFieldSpec] = &[
     field_number("width", "Width", 30.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 25.0, Some(0.0), None, 0.1),
     field_number("topLength", "Top length", 0.0, Some(0.0), None, 0.1),
+    ANCHOR_FIELD,
 ];
 
 const PYRAMID_FIELDS: &[NodeFieldSpec] = &[
     field_number("length", "Base length", 40.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
+    ANCHOR_FIELD,
 ];
 
 const PARTIAL_SPHERE_FIELDS: &[NodeFieldSpec] = &[
     field_number("radius", "Radius", 20.0, Some(0.0), None, 0.1),
     field_angle("startAngle", "Start angle°", 0.0, Some(-180.0), Some(180.0), 1.0),
     field_angle("endAngle", "End angle°", 90.0, Some(-180.0), Some(180.0), 1.0),
+    ANCHOR_FIELD,
 ];
 
 const PARTIAL_TORUS_FIELDS: &[NodeFieldSpec] = &[
@@ -475,6 +646,7 @@ const PARTIAL_TORUS_FIELDS: &[NodeFieldSpec] = &[
     field_number("minorRadius", "Minor radius", 5.0, Some(0.0), None, 0.1),
     field_angle("startAngle", "Start angle°", 0.0, Some(-180.0), Some(180.0), 1.0),
     field_angle("endAngle", "End angle°", 90.0, Some(-180.0), Some(180.0), 1.0),
+    ANCHOR_FIELD,
 ];
 
 /// Fields for a primitive kind. Unknown kinds fall back to the box so editing a
@@ -497,22 +669,229 @@ pub fn primitive_fields(kind: &str) -> &'static [NodeFieldSpec] {
 /// Node types with a static contract field table. The table is the one list
 /// [`fields`], the inspector, and the contract-defaults lint read; adding a
 /// field table here makes it visible to all three.
+const REVOLVE_FIELDS: &[NodeFieldSpec] = &[
+    field_angle("angle", "Angle°", 360.0, Some(-360.0), Some(360.0), 1.0),
+    field_choice("axis", "Axis", "y", &[("x", "X"), ("y", "Y"), ("z", "Z")]),
+    field_number("originX", "Origin X", 0.0, None, None, 0.1),
+    field_number("originY", "Origin Y", 0.0, None, None, 0.1),
+    field_number("originZ", "Origin Z", 0.0, None, None, 0.1),
+];
+
+const SWEEP_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "orientation",
+        "Orientation",
+        "perpendicular",
+        &[("perpendicular", "Perpendicular"), ("parallel", "Parallel")],
+    ),
+    field_angle("twist", "Twist°", 0.0, Some(-3600.0), Some(3600.0), 1.0),
+    field_unitless("endScale", "End scale", 1.0, Some(0.01), Some(100.0), 0.05),
+];
+
+const LINEAR_PATTERN_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("countX", "Count X", 3.0, Some(1.0), Some(5000.0), 1.0),
+    field_number("spacingX", "Spacing X", 20.0, None, None, 0.5),
+    field_unitless("countY", "Count Y", 1.0, Some(1.0), Some(5000.0), 1.0),
+    field_number("spacingY", "Spacing Y", 20.0, None, None, 0.5),
+    field_unitless("countZ", "Count Z", 1.0, Some(1.0), Some(5000.0), 1.0),
+    field_number("spacingZ", "Spacing Z", 20.0, None, None, 0.5),
+];
+
+const SCALE_FIELDS: &[NodeFieldSpec] = &[
+    field_switch("uniform", "Uniform", true),
+    field_unitless("factor", "Factor", 1.0, Some(0.001), None, 0.05),
+    field_unitless("scaleX", "Scale X", 1.0, Some(0.001), None, 0.05),
+    field_unitless("scaleY", "Scale Y", 1.0, Some(0.001), None, 0.05),
+    field_unitless("scaleZ", "Scale Z", 1.0, Some(0.001), None, 0.05),
+    field_number("centerX", "Center X", 0.0, None, None, 0.1),
+    field_number("centerY", "Center Y", 0.0, None, None, 0.1),
+    field_number("centerZ", "Center Z", 0.0, None, None, 0.1),
+];
+
+const SPLIT_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "mode",
+        "Mode",
+        "both",
+        &[
+            ("both", "Keep Both"),
+            ("positive", "Keep Positive"),
+            ("negative", "Keep Negative"),
+            ("imprint", "Imprint Only"),
+        ],
+    ),
+    field_choice("plane", "Plane", "xy", &[("xy", "XY"), ("yz", "YZ"), ("xz", "XZ")]),
+    field_number("offset", "Offset", 0.0, None, None, 0.1),
+];
+
+const THICKEN_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "mode",
+        "Mode",
+        "thicken",
+        &[("thicken", "Thicken to Solid"), ("offset", "Offset Surface")],
+    ),
+    field_number("thickness", "Thickness", 2.0, None, None, 0.1),
+    field_switch("bothSides", "Both sides", false),
+];
+
+const SHEET_TO_SOLID_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("method", "Method", "sew", &[("sew", "Sew / Stitch"), ("thicken", "Thicken")]),
+    field_number("tolerance", "Tolerance", 0.01, Some(0.0001), None, 0.005),
+    field_number("thickness", "Thickness", 2.0, Some(0.001), None, 0.1),
+];
+
+const DRAFT_FIELDS: &[NodeFieldSpec] = &[
+    field_angle("angle", "Angle°", 5.0, Some(-85.0), Some(85.0), 0.5),
+    field_choice("pullAxis", "Pull axis", "z", &[("x", "X"), ("y", "Y"), ("z", "Z")]),
+    field_number("neutralOffset", "Neutral offset", 0.0, None, None, 0.1),
+];
+
+const AXIS_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "mode",
+        "Mode",
+        "offset",
+        &[
+            ("offset", "World / Offset"),
+            ("through-face", "Through Cylinder / Face"),
+            ("normal-to-face", "Normal to Face"),
+            ("edge", "Through Edge"),
+            ("two-planes", "Two Planes"),
+            ("two-points", "Two Points"),
+        ],
+    ),
+    field_choice("axis", "Axis", "z", &[("x", "X"), ("y", "Y"), ("z", "Z")]),
+    field_number("originX", "Origin X", 0.0, None, None, 0.5),
+    field_number("originY", "Origin Y", 0.0, None, None, 0.5),
+    field_number("originZ", "Origin Z", 0.0, None, None, 0.5),
+    field_number("pointBX", "Point B X", 0.0, None, None, 0.5),
+    field_number("pointBY", "Point B Y", 0.0, None, None, 0.5),
+    field_number("pointBZ", "Point B Z", 10.0, None, None, 0.5),
+    field_angle("angle", "Angle°", 0.0, Some(-360.0), Some(360.0), 5.0),
+    field_number("axialOffset", "Axial offset", 0.0, None, None, 0.5),
+    field_switch("flip", "Flip", false),
+];
+
+const PLANE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "mode",
+        "Mode",
+        "offset",
+        &[
+            ("offset", "Offset Plane"),
+            ("tangent", "Tangent to Face"),
+            ("angle", "Plane at Angle"),
+            ("midplane", "Midplane"),
+        ],
+    ),
+    field_choice("plane", "Plane", "xy", &[("xy", "XY"), ("xz", "XZ"), ("yz", "YZ")]),
+    field_number("offset", "Offset", 0.0, None, None, 0.5),
+    field_angle("angle", "Angle°", 45.0, Some(-360.0), Some(360.0), 5.0),
+    field_number("axialOffset", "Axial offset", 0.0, None, None, 0.5),
+    field_switch("flip", "Flip", false),
+];
+
+const HOLE_SIMPLE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "holeType",
+        "Type",
+        "simple",
+        &[("simple", "Simple"), ("counterbore", "Counterbore"), ("countersink", "Countersink")],
+    ),
+    field_number("diameter", "Diameter", 4.0, Some(0.2), None, 0.5),
+    field_switch("throughAll", "Through all", true),
+    field_number("depth", "Depth", 10.0, Some(0.2), None, 0.5),
+    field_switch("flip", "Flip", false),
+];
+
+const HOLE_COUNTERBORE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "holeType",
+        "Type",
+        "simple",
+        &[("simple", "Simple"), ("counterbore", "Counterbore"), ("countersink", "Countersink")],
+    ),
+    field_number("diameter", "Diameter", 4.0, Some(0.2), None, 0.5),
+    field_number("cbDiameter", "Head diameter", 7.5, Some(0.4), None, 0.5),
+    field_number("cbDepth", "Head depth", 3.0, Some(0.1), None, 0.5),
+    field_switch("throughAll", "Through all", true),
+    field_number("depth", "Depth", 10.0, Some(0.2), None, 0.5),
+    field_switch("flip", "Flip", false),
+];
+
+const HOLE_COUNTERSINK_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "holeType",
+        "Type",
+        "simple",
+        &[("simple", "Simple"), ("counterbore", "Counterbore"), ("countersink", "Countersink")],
+    ),
+    field_number("diameter", "Diameter", 4.0, Some(0.2), None, 0.5),
+    field_number("cbDiameter", "Head diameter", 7.5, Some(0.4), None, 0.5),
+    field_angle("csAngle", "Countersink°", 90.0, Some(30.0), Some(160.0), 5.0),
+    field_switch("throughAll", "Through all", true),
+    field_number("depth", "Depth", 10.0, Some(0.2), None, 0.5),
+    field_switch("flip", "Flip", false),
+];
+
+fn hole_fields(hole_type: &str) -> &'static [NodeFieldSpec] {
+    match hole_type.to_ascii_lowercase().as_str() {
+        "counterbore" => HOLE_COUNTERBORE_FIELDS,
+        "countersink" => HOLE_COUNTERSINK_FIELDS,
+        _ => HOLE_SIMPLE_FIELDS,
+    }
+}
+
+const LOOK_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "material",
+        "Material",
+        "custom",
+        &[
+            ("custom", "Custom"),
+            ("plastic", "Plastic"),
+            ("matte", "Matte"),
+            ("painted", "Painted"),
+            ("anodized", "Anodized"),
+            ("brushed_metal", "Brushed Metal"),
+            ("chrome", "Chrome"),
+            ("rubber", "Rubber"),
+        ],
+    ),
+    field_unitless("roughness", "Roughness", 0.42, Some(0.045), Some(1.0), 0.01),
+    field_unitless("metallic", "Metallic", 0.0, Some(0.0), Some(1.0), 0.01),
+];
+
 const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("translate", TRANSLATE_FIELDS),
+    ("scale", SCALE_FIELDS),
     ("boolean", BOOLEAN_FIELDS),
     ("fuse", BOOLEAN_FIELDS),
+    ("split", SPLIT_FIELDS),
     ("extrude", EXTRUDE_FIELDS),
+    ("revolve", REVOLVE_FIELDS),
+    ("sweep", SWEEP_FIELDS),
     ("loft", LOFT_FIELDS),
     ("surfaceloft", LOFT_FIELDS),
     ("chamfer", CHAMFER_FIELDS),
     ("fillet", FILLET_FIELDS),
     ("offsetfaces", OFFSET_FIELDS),
+    ("draft", DRAFT_FIELDS),
+    ("hole", HOLE_SIMPLE_FIELDS),
     ("shell", SHELL_FIELDS),
+    ("thicken", THICKEN_FIELDS),
+    ("sheettosolid", SHEET_TO_SOLID_FIELDS),
     ("mirror", MIRROR_FIELDS),
     ("scatter", SCATTER_FIELDS),
     ("circularpattern", CIRCULAR_PATTERN_FIELDS),
+    ("linearpattern", LINEAR_PATTERN_FIELDS),
     ("spline", SPLINE_FIELDS),
+    ("helix", HELIX_FIELDS),
     ("stepimporter", STEP_IMPORTER_FIELDS),
+    ("axis", AXIS_FIELDS),
+    ("plane", PLANE_FIELDS),
+    ("look", LOOK_FIELDS),
 ];
 
 /// Neutral field metadata for node types with static inspector fields.
@@ -532,6 +911,8 @@ pub fn field_specs() -> impl Iterator<Item = &'static NodeFieldSpec> {
         .iter()
         .flat_map(|(_, fields)| fields.iter())
         .chain(PRIMITIVE_TYPES.iter().flat_map(|(kind, _)| primitive_fields(kind).iter()))
+        .chain(HOLE_COUNTERBORE_FIELDS.iter())
+        .chain(HOLE_COUNTERSINK_FIELDS.iter())
 }
 
 /// Every distinct field key the contract defines, sorted. The
@@ -591,6 +972,10 @@ pub fn fields_for(node_type: &str, values: &serde_json::Value) -> &'static [Node
             let kind =
                 values.get("primitiveType").and_then(serde_json::Value::as_str).unwrap_or("");
             primitive_fields(kind)
+        }
+        "hole" => {
+            let kind = values.get("holeType").and_then(serde_json::Value::as_str).unwrap_or("");
+            hole_fields(kind)
         }
         _ => fields(node_type).unwrap_or(&[]),
     }
@@ -831,12 +1216,24 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "extrude",
     "sketch",
     "spline",
+    "helix",
+    "axis",
+    "plane",
     "loft",
     "surfaceloft",
     "shell",
     "offsetfaces",
+    "draft",
+    "hole",
+    "scale",
+    "thicken",
+    "sheettosolid",
+    "split",
+    "revolve",
+    "sweep",
     "scatter",
     "circularpattern",
+    "linearpattern",
     "chamfer",
     "fillet",
     "look",
@@ -994,25 +1391,160 @@ pub enum SelectionKind {
     Face,
 }
 
+/// Inspector copy for a node's topology-reference picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionUi {
+    pub title: &'static str,
+    pub empty_hint: &'static str,
+    pub remove_hint: &'static str,
+    pub clear_label: &'static str,
+    pub clear_hint: &'static str,
+}
+
+/// Default inspector copy for edge-picking nodes.
+pub const EDGE_SELECTION_UI: SelectionUi = SelectionUi {
+    title: "EDGES",
+    empty_hint: "No edges. Click the edit icon, then click edges in the viewport to apply the treatment.",
+    remove_hint: "Remove edge",
+    clear_label: "Clear edges",
+    clear_hint: "Remove all edge selections",
+};
+
+/// Default inspector copy for face-picking nodes.
+pub const FACE_SELECTION_UI: SelectionUi = SelectionUi {
+    title: "FACES",
+    empty_hint: "No faces selected. Select the Face filter in the viewport, then click faces.",
+    remove_hint: "Remove face",
+    clear_label: "Clear faces",
+    clear_hint: "Clear faces",
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectionSpec {
     pub node_type: &'static str,
     pub field: &'static str,
     pub kind: SelectionKind,
+    /// Inspector picker section copy. `None` keeps viewport picking without an
+    /// inspector list (for example `extrude`, which primarily takes a sketch).
+    pub ui: Option<SelectionUi>,
 }
 
 const SELECTION_SPECS: &[SelectionSpec] = &[
-    SelectionSpec { node_type: "chamfer", field: "edges", kind: SelectionKind::Edge },
-    SelectionSpec { node_type: "fillet", field: "edges", kind: SelectionKind::Edge },
-    SelectionSpec { node_type: "shell", field: "faces", kind: SelectionKind::Face },
-    SelectionSpec { node_type: "extrude", field: "faces", kind: SelectionKind::Face },
-    SelectionSpec { node_type: "offsetfaces", field: "faces", kind: SelectionKind::Face },
+    SelectionSpec {
+        node_type: "chamfer",
+        field: "edges",
+        kind: SelectionKind::Edge,
+        ui: Some(EDGE_SELECTION_UI),
+    },
+    SelectionSpec {
+        node_type: "fillet",
+        field: "edges",
+        kind: SelectionKind::Edge,
+        ui: Some(EDGE_SELECTION_UI),
+    },
+    SelectionSpec {
+        node_type: "shell",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: Some(SelectionUi {
+            title: "OPENING FACES",
+            empty_hint: "No openings. Select the Face filter in the viewport, then click faces to open the shell.",
+            remove_hint: "Remove opening",
+            clear_label: "Clear openings",
+            clear_hint: "Close the shell",
+        }),
+    },
+    SelectionSpec { node_type: "extrude", field: "faces", kind: SelectionKind::Face, ui: None },
+    SelectionSpec {
+        node_type: "offsetfaces",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: Some(SelectionUi {
+            title: "OFFSET FACES",
+            empty_hint: "No faces selected. Select the Face filter in the viewport, then click faces to offset.",
+            remove_hint: "Remove face",
+            clear_label: "Clear faces",
+            clear_hint: "Clear faces",
+        }),
+    },
+    SelectionSpec {
+        node_type: "draft",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: Some(SelectionUi {
+            title: "DRAFT FACES",
+            empty_hint: "No faces selected. Select the Face filter in the viewport, then click faces to draft.",
+            remove_hint: "Remove face",
+            clear_label: "Clear faces",
+            clear_hint: "Clear faces",
+        }),
+    },
+    SelectionSpec {
+        node_type: "hole",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: Some(SelectionUi {
+            title: "HOLE FACES",
+            empty_hint: "Optional: click planar faces to drill at their centers, or wire a Plane / Axis.",
+            remove_hint: "Remove face",
+            clear_label: "Clear faces",
+            clear_hint: "Clear faces",
+        }),
+    },
+    SelectionSpec {
+        node_type: "axis",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: Some(SelectionUi {
+            title: "REFERENCE FACES",
+            empty_hint: "No faces selected. Wire a shape and click a planar or curved face in the viewport.",
+            remove_hint: "Remove face",
+            clear_label: "Clear faces",
+            clear_hint: "Clear faces",
+        }),
+    },
+    SelectionSpec {
+        node_type: "plane",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: Some(SelectionUi {
+            title: "REFERENCE FACES",
+            empty_hint: "No faces selected. Wire a shape and click a planar or curved face in the viewport.",
+            remove_hint: "Remove face",
+            clear_label: "Clear faces",
+            clear_hint: "Clear faces",
+        }),
+    },
 ];
+
+const AXIS_EDGE_SELECTION: SelectionSpec = SelectionSpec {
+    node_type: "axis",
+    field: "edges",
+    kind: SelectionKind::Edge,
+    ui: Some(SelectionUi {
+        title: "REFERENCE EDGE",
+        empty_hint: "No edge selected. Wire a shape, select the Edge filter, and click a straight or circular edge.",
+        remove_hint: "Remove edge",
+        clear_label: "Clear edges",
+        clear_hint: "Clear edges",
+    }),
+};
 
 /// The topology selection a node opts into, if any.
 #[must_use]
 pub fn selection_spec(node_type: &str) -> Option<SelectionSpec> {
     SELECTION_SPECS.iter().copied().find(|spec| spec.node_type == node_type)
+}
+
+/// Mode-aware topology selection for nodes whose picker switches between faces
+/// and edges (currently `axis` in `edge` mode).
+#[must_use]
+pub fn selection_spec_for(node_type: &str, values: &serde_json::Value) -> Option<SelectionSpec> {
+    if node_type == "axis" && values.get("mode").and_then(serde_json::Value::as_str) == Some("edge")
+    {
+        return Some(AXIS_EDGE_SELECTION);
+    }
+    selection_spec(node_type)
 }
 
 pub fn descriptors() -> impl Iterator<Item = &'static NodeDescriptor> {
@@ -1078,6 +1610,9 @@ pub fn validate_connections(
 }
 
 fn accepts(port: ValueKind, output: ValueKind) -> bool {
+    if output == ValueKind::Any && port != ValueKind::Empty {
+        return true;
+    }
     match port {
         ValueKind::Any => output != ValueKind::Empty,
         ValueKind::Geometry => {
@@ -1158,6 +1693,7 @@ mod tests {
             "circularpattern",
             "sketch",
             "spline",
+            "helix",
             "exporter",
             "linkedpart",
             "time",
@@ -1173,6 +1709,7 @@ mod tests {
             id: id.into(),
             node_type: node_type.into(),
             values: serde_json::json!({}),
+            expressions: Default::default(),
             suppressed: false,
             cache: None,
         }
@@ -1230,12 +1767,25 @@ mod tests {
 
     #[test]
     fn sketch_cannot_connect_to_shape_port() {
-        let nodes = vec![node("s", "sketch"), node("t", "translate")];
-        let connections = vec![link("s", "t", "shape")];
+        let nodes = vec![node("s", "sketch"), node("f", "fillet")];
+        let connections = vec![link("s", "f", "shape")];
         assert!(matches!(
             validate_connections(&nodes, &connections),
             Err(ContractError::WrongKind { .. })
         ));
+    }
+
+    #[test]
+    fn plane_sketch_translate_extrude_validates() {
+        let nodes = vec![
+            node("p", "plane"),
+            node("s", "sketch"),
+            node("t", "translate"),
+            node("e", "extrude"),
+        ];
+        let connections =
+            vec![link("p", "s", "plane"), link("s", "t", "shape"), link("t", "e", "profile")];
+        assert_eq!(validate_connections(&nodes, &connections), Ok(()));
     }
 
     #[test]
@@ -1315,12 +1865,48 @@ mod capability_tests {
         assert!(overlay_only("sketch"));
         assert!(!overlay_only("spline"));
         assert_eq!(selection_spec("fillet").map(|spec| spec.field), Some("edges"));
+        assert_eq!(
+            selection_spec("fillet").and_then(|spec| spec.ui).map(|ui| ui.title),
+            Some("EDGES")
+        );
         assert_eq!(selection_spec("shell").map(|spec| spec.field), Some("faces"));
+        assert_eq!(
+            selection_spec("shell").and_then(|spec| spec.ui).map(|ui| ui.title),
+            Some("OPENING FACES")
+        );
         assert_eq!(selection_spec("extrude").map(|spec| spec.field), Some("faces"));
+        assert_eq!(selection_spec("extrude").and_then(|spec| spec.ui), None);
         assert_eq!(selection_spec("offsetfaces").map(|spec| spec.field), Some("faces"));
+        assert_eq!(
+            selection_spec("offsetfaces").and_then(|spec| spec.ui).map(|ui| ui.title),
+            Some("OFFSET FACES")
+        );
         assert!(selection_spec("primitive").is_none());
         for spec in SELECTION_SPECS {
             assert!(descriptor(spec.node_type).is_some(), "selection type has no descriptor");
+            if let Some(ui) = spec.ui {
+                assert!(!ui.title.is_empty(), "{} selection UI has empty title", spec.node_type);
+                assert!(
+                    !ui.empty_hint.is_empty(),
+                    "{} selection UI has empty hint",
+                    spec.node_type
+                );
+                assert!(
+                    !ui.remove_hint.is_empty(),
+                    "{} selection UI has empty remove hint",
+                    spec.node_type
+                );
+                assert!(
+                    !ui.clear_label.is_empty(),
+                    "{} selection UI has empty clear label",
+                    spec.node_type
+                );
+                assert!(
+                    !ui.clear_hint.is_empty(),
+                    "{} selection UI has empty clear hint",
+                    spec.node_type
+                );
+            }
         }
         for node_type in [
             "translate",
@@ -1334,6 +1920,7 @@ mod capability_tests {
             "scatter",
             "circularpattern",
             "spline",
+            "helix",
             "stepimporter",
         ] {
             let fields =
@@ -1414,6 +2001,7 @@ mod capability_tests {
             "scatter",
             "circularpattern",
             "spline",
+            "helix",
             "stepimporter",
         ] {
             let base = serde_json::json!({});

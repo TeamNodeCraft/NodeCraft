@@ -22,6 +22,40 @@ impl BuiltinNode for Scatter {
         if source.bodies.is_empty() && source.sketches.is_empty() {
             return Err("Scatter source Part is empty".into());
         }
+        // When a `points` sketch (e.g. from `Bolt Circle` or a `Sketch`) is wired,
+        // place one exact copy at each point in 3D world space — no random jitter.
+        if let Some(points_part) = ctx.input_part(&["points"])? {
+            let mut world_points: Vec<[f64; 3]> = Vec::new();
+            for inst in &points_part.sketches {
+                let realized = inst.realized();
+                let matrix = realized.matrix();
+                for point in &realized.sketch.points {
+                    if point.id == "origin" {
+                        continue;
+                    }
+                    world_points.push(matrix.apply_point([point.pos.x, point.pos.y, 0.0]));
+                }
+            }
+            if world_points.is_empty() {
+                return Err("Scatter points input contains no points".into());
+            }
+            let mut bodies = Vec::with_capacity(source.bodies.len() * world_points.len());
+            let mut sketches = Vec::with_capacity(source.sketches.len() * world_points.len());
+            for offset in world_points {
+                let mut instance_bodies = source.bodies.clone();
+                for body in &mut instance_bodies {
+                    body.push_transform(BodyTransform::Place { offset, rotation: [0.0; 3] });
+                }
+                bodies.extend(instance_bodies);
+                let mut instance_sketches = source.sketches.clone();
+                for sketch in &mut instance_sketches {
+                    sketch.placement =
+                        sketch.placement.then(BodyTransform::Place { offset, rotation: [0.0; 3] });
+                }
+                sketches.extend(instance_sketches);
+            }
+            return Ok(Part { bodies, sketches, datums: Vec::new() });
+        }
         let count = count_values(node.values);
         let span_x = crate::contract_number("scatter", node.values, "spanX").max(1.0);
         let span_y = crate::contract_number("scatter", node.values, "spanY").max(1.0);
@@ -76,7 +110,7 @@ impl BuiltinNode for Scatter {
             }
             sketches.extend(instance_sketches);
         }
-        Ok(Part { bodies, sketches })
+        Ok(Part { bodies, sketches, datums: Vec::new() })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

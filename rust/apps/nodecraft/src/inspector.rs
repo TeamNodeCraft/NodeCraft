@@ -504,17 +504,11 @@ pub fn reset_values(node: &GraphNode) -> Vec<Change> {
     for spec in known_specs(node) {
         values.insert(spec.key, spec.default);
     }
-    match node.node_type.as_str() {
-        "look" => {
-            values.insert("color".to_owned(), Value::String("#7fa0cf".to_owned()));
-        }
-        "shell" | "offsetfaces" => {
-            values.insert("faces".to_owned(), Value::Array(Vec::new()));
-        }
-        "chamfer" | "fillet" => {
-            values.insert("edges".to_owned(), Value::Array(Vec::new()));
-        }
-        _ => {}
+    if node.node_type == "look" {
+        values.insert("color".to_owned(), Value::String("#7fa0cf".to_owned()));
+    }
+    if let Some(spec) = nodecraft_node_contract::selection_spec_for(&node.node_type, &node.values) {
+        values.insert(spec.field.to_owned(), Value::Array(Vec::new()));
     }
     for key in
         ["path", "sketch", "points", "code", "language", "controls", "inputs", "outputs", "name"]
@@ -894,8 +888,9 @@ pub fn node_badge(node: &GraphNode) -> String {
         .to_owned()
 }
 
-fn section_title(node: &GraphNode) -> &'static str {
-    nodecraft_node_contract::metadata(&node.node_type).map_or("VALUES", |metadata| metadata.section)
+fn section_title(node: &GraphNode) -> std::borrow::Cow<'static, str> {
+    nodecraft_node_contract::metadata(&node.node_type)
+        .map_or(std::borrow::Cow::Borrowed("VALUES"), |metadata| metadata.section_title())
 }
 
 fn node_description(node: &GraphNode) -> Option<String> {
@@ -1621,7 +1616,7 @@ pub fn show(
                     .color(theme.color(theme.text)),
             );
         }
-        section_label(ui, section_title(node));
+        section_label(ui, &section_title(node));
         step_import_fields(
             ui,
             node,
@@ -1631,23 +1626,23 @@ pub fn show(
             import_status,
         );
     } else if node.node_type == "linkedpart" {
-        section_label(ui, section_title(node));
+        section_label(ui, &section_title(node));
         linked_part_fields(ui, node, &mut output);
     } else if node.node_type == "exporter" {
-        section_label(ui, section_title(node));
+        section_label(ui, &section_title(node));
         export_fields(ui, node, &mut output);
     } else if node.node_type == "group" {
-        section_label(ui, section_title(node));
+        section_label(ui, &section_title(node));
         graph_fields(ui, node, &mut output, editable_ports);
     } else if node.node_type == "graph" {
-        section_label(ui, section_title(node));
+        section_label(ui, &section_title(node));
         graph_instance_fields(ui, node, &mut output);
     } else if matches!(node.node_type.as_str(), "groupinput" | "groupoutput") {
-        section_label(ui, section_title(node));
+        section_label(ui, &section_title(node));
         marker_interface_fields(ui, node, &mut output, editable_root_ports);
     } else {
         let specs = known_specs(node);
-        section_label(ui, section_title(node));
+        section_label(ui, &section_title(node));
         if node.node_type == "sketch" {
             let theme = crate::theme::get();
             ui.add_space(6.0);
@@ -1683,48 +1678,21 @@ pub fn show(
             look_color(ui, node, &mut output);
             ui.add_space(6.0);
         }
-        if node.node_type == "offsetfaces" {
+        if let Some(selection) =
+            nodecraft_node_contract::selection_spec_for(&node.node_type, &node.values)
+            && let Some(selection_ui) = selection.ui
+        {
             topology_references(
                 ui,
                 node,
                 &mut output,
-                "faces",
-                "OFFSET FACES",
-                "No faces selected. Select the Face filter in the viewport, then click faces to offset.",
-                "Remove face",
-                "Clear faces",
-                "Clear faces",
-                active_selection == Some("faces"),
-            );
-            ui.add_space(6.0);
-        }
-        if node.node_type == "shell" {
-            topology_references(
-                ui,
-                node,
-                &mut output,
-                "faces",
-                "OPENING FACES",
-                "No openings. Select the Face filter in the viewport, then click faces to open the shell.",
-                "Remove opening",
-                "Clear openings",
-                "Close the shell",
-                active_selection == Some("faces"),
-            );
-            ui.add_space(6.0);
-        }
-        if node.node_type == "chamfer" || node.node_type == "fillet" {
-            topology_references(
-                ui,
-                node,
-                &mut output,
-                "edges",
-                "EDGES",
-                "No edges. Click the edit icon, then click edges in the viewport to apply the treatment.",
-                "Remove edge",
-                "Clear edges",
-                "Remove all edge selections",
-                active_selection == Some("edges"),
+                selection.field,
+                selection_ui.title,
+                selection_ui.empty_hint,
+                selection_ui.remove_hint,
+                selection_ui.clear_label,
+                selection_ui.clear_hint,
+                active_selection == Some(selection.field),
             );
             ui.add_space(6.0);
         }
@@ -2276,7 +2244,7 @@ mod tests {
 
         let box_specs =
             known_specs(&node("primitive", serde_json::json!({"primitiveType": "box"})));
-        assert_eq!(box_specs.len(), 4);
+        assert_eq!(box_specs.len(), 5);
         let length = box_specs.iter().find(|spec| spec.key == "length").expect("length");
         assert_eq!(length.default, serde_json::json!(40.0));
         assert!(matches!(length.widget, Widget::Number { min: Some(0.0), .. }));
@@ -2311,8 +2279,8 @@ mod tests {
     fn generate_translate_widgets() {
         let specs = known_specs(&node("translate", Value::Null));
         let keys: Vec<&str> = specs.iter().map(|spec| spec.key.as_str()).collect();
-        assert_eq!(keys, ["space", "x", "y", "z", "rx", "ry", "rz"]);
-        assert!(matches!(specs[1].widget, Widget::Number { .. }));
+        assert_eq!(keys, ["space", "pivot", "x", "y", "z", "rx", "ry", "rz"]);
+        assert!(matches!(specs[2].widget, Widget::Number { .. }));
     }
 
     #[test]
@@ -2320,7 +2288,7 @@ mod tests {
         let cylinder = node("primitive", serde_json::json!({ "primitiveType": "cylinder" }));
         let specs = known_specs(&cylinder);
         let keys: Vec<&str> = specs.iter().map(|spec| spec.key.as_str()).collect();
-        assert_eq!(keys, ["primitiveType", "radius", "height"]);
+        assert_eq!(keys, ["primitiveType", "radius", "height", "anchor"]);
     }
 
     #[test]
@@ -2432,6 +2400,22 @@ mod tests {
                 .iter()
                 .any(|change| change.field == "edges" && change.value == serde_json::json!([]))
         );
+
+        for (node_type, field) in [
+            ("shell", "faces"),
+            ("offsetfaces", "faces"),
+            ("extrude", "faces"),
+            ("chamfer", "edges"),
+        ] {
+            let candidate = node(node_type, serde_json::json!({ field: [{"id": "ref:0"}] }));
+            let reset = reset_values(&candidate);
+            assert!(
+                reset
+                    .iter()
+                    .any(|change| change.field == field && change.value == serde_json::json!([])),
+                "reset_values must clear {field} on {node_type} via selection_spec"
+            );
+        }
     }
 
     /// Pin the inspector metadata map before it moves into the contract table.

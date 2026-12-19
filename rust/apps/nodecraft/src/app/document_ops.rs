@@ -203,6 +203,7 @@ fn stub_graph_definition(id: &str, node: &GraphNode) -> nodecraft_session::Graph
         interface: nodecraft_session::GraphInterface { inputs, outputs },
         nodes,
         connections,
+        groups: Vec::new(),
     }
 }
 

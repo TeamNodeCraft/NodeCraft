@@ -116,6 +116,7 @@ pub struct NodeDraw {
     /// per-frame animation or camera state: those travel in the uniform.
     pub glow_key: u64,
     pub geometry: Option<Arc<NodeGeometry>>,
+    pub backdrop_shapes: Vec<ShapeInstance>,
     pub shapes: Option<Arc<Vec<ShapeInstance>>>,
     pub glows: Vec<ShapeInstance>,
     pub cables: Option<Arc<Vec<CableVertex>>>,
@@ -486,6 +487,16 @@ fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
   return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// Continuous-curvature squircle box matching `inside_rounded` (|x|^4 + |y|^4 <= 1).
+fn sd_squircle_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+  let cr = max(min(r, min(b.x, b.y)), 0.001);
+  let q = abs(p) - b + vec2<f32>(cr);
+  let k = max(q, vec2<f32>(0.0));
+  let k2 = k * k;
+  let outside = pow(dot(k2, k2), 0.25);
+  return outside + min(max(q.x, q.y), 0.0) - cr;
+}
+
 // Glow activity fades are evaluated here, from immutable start/end timestamps
 // and the uniform clock, so the per-node glow bytes only change when an
 // activity event or graph/selection change does.
@@ -520,7 +531,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, inst: In
   // The glow radius lives in the uniform (stroke.b is its per-kind scale), so
   // zooming does not rewrite the instance buffer.
   let glow_radius = globals.glow.y * max(inst.stroke.b, 0.0);
-  let stroke_pad = select(inst.stroke_width * 0.5, glow_radius, inst.kind > 1.5);
+  var stroke_pad = inst.stroke_width * 0.5;
+  if (inst.kind > 5.5) {
+    stroke_pad = max(inst.stroke_width, 0.0);
+  } else if (inst.kind > 1.5) {
+    stroke_pad = glow_radius;
+  }
   let pad = 2.5 / scale + stroke_pad;
   let local = half_size + vec2<f32>(pad);
   let graph = inst.center + corners[vi] * local;
@@ -547,6 +563,25 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, inst: In
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
   if (!inside_rounded(in.screen)) { discard; }
+  // kind == 6 (rounded box) / kind == 7 (outer-only squircle): soft analytic
+  // drop shadow. `stroke_width` carries the blur radius in graph units.
+  if (in.kind > 5.5) {
+    let blur = max(in.stroke_width, 0.001);
+    let inner_half = max(in.half_size, vec2<f32>(0.5));
+    let inner_radius = max(in.radius, 0.0);
+    var d: f32;
+    var mask = 1.0;
+    if (in.kind > 6.5) {
+      d = sd_squircle_box(in.local, inner_half, inner_radius);
+      // Mask out the interior so translucent Frames are not darkened inside.
+      let aa = max(fwidth(d), 0.0001);
+      mask = smoothstep(-aa, aa, d);
+    } else {
+      d = sd_round_box(in.local, inner_half, inner_radius);
+    }
+    let t = clamp(1.0 - max(d, 0.0) / blur, 0.0, 1.0);
+    return vec4<f32>(in.fill.rgb, in.fill.a * t * t * t * mask);
+  }
   // kind == 2: analytic glow behind a card. The instance is the card rect;
   // the glow radius comes from the uniform, with stroke.b carrying its
   // per-kind scale (1.25 for errors) and stroke.rg the activity timestamps.
@@ -570,6 +605,8 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
   var distance: f32;
   if (in.kind > 0.5) {
     distance = length(in.local) - in.half_size.x;
+  } else if (in.kind < -0.5 || in.stroke_width <= 0.0) {
+    distance = sd_squircle_box(in.local, in.half_size, in.radius);
   } else {
     distance = sd_round_box(in.local, in.half_size, in.radius);
   }
@@ -591,8 +628,20 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
     // crisp instead of feathering them with a smoothstep.
     let diagonal = (in.local.x + in.local.y) / 36.0;
     let hatch = select(0.0, 1.0, fract(diagonal) < 0.5);
-    colour = mix(colour, in.stroke.rgb, hatch * 0.9);
-    alpha = max(alpha, hatch * 0.7 * fill_alpha);
+    if (in.kind < -0.5) {
+      // Faint thick stripes for frame edit mode: lift both brightness and alpha
+      // subtly inside the translucent frame fill without washing out a selection border.
+      let interior = fill_alpha * (1.0 - stroke_mix);
+      let stripe_rgb = mix(in.fill.rgb, vec3<f32>(1.0), 0.45);
+      colour = mix(colour, stripe_rgb, hatch * 0.25 * interior);
+      alpha = clamp(alpha + hatch * 0.055 * interior, 0.0, 1.0);
+    } else if (in.stroke_width > 0.0) {
+      colour = mix(colour, in.stroke.rgb, hatch * 0.9);
+      alpha = max(alpha, hatch * 0.7 * fill_alpha);
+    } else {
+      colour = mix(colour, in.stroke.rgb, hatch * 0.25);
+      alpha = clamp(alpha + hatch * in.stroke.a * fill_alpha, 0.0, 1.0);
+    }
   }
   return vec4<f32>(colour, alpha);
 }
@@ -635,6 +684,9 @@ struct NodeRenderer {
     cable_count: u32,
     cable_vertex_budget: u32,
     cable_key: Option<u64>,
+    backdrop_buffer: Option<wgpu::Buffer>,
+    backdrop_capacity: u64,
+    backdrop_count: u32,
     shape_buffer: Option<wgpu::Buffer>,
     shape_capacity: u64,
     shape_count: u32,
@@ -875,6 +927,9 @@ pub fn install(rs: &RenderState, msaa_samples: u32, depth: wgpu::TextureFormat) 
             cable_count: 0,
             cable_vertex_budget: 6,
             cable_key: None,
+            backdrop_buffer: None,
+            backdrop_capacity: 0,
+            backdrop_count: 0,
             shape_buffer: None,
             shape_capacity: 0,
             shape_count: 0,
@@ -1006,6 +1061,26 @@ impl NodeCallback {
                     }
                     renderer.geometry_key = Some(draw.geometry_key);
                 }
+            }
+            let backdrop_bytes: &[u8] = bytemuck::cast_slice(&draw.backdrop_shapes);
+            if !backdrop_bytes.is_empty() {
+                if renderer.backdrop_buffer.is_none()
+                    || renderer.backdrop_capacity < backdrop_bytes.len() as u64
+                {
+                    let capacity = (backdrop_bytes.len() as u64).next_power_of_two().max(4096);
+                    renderer.backdrop_buffer =
+                        Some(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("node-group-backdrops"),
+                            size: capacity,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                    renderer.backdrop_capacity = capacity;
+                }
+                queue.write_buffer(renderer.backdrop_buffer.as_ref().unwrap(), 0, backdrop_bytes);
+                renderer.backdrop_count = draw.backdrop_shapes.len() as u32;
+            } else {
+                renderer.backdrop_count = 0;
             }
             let glow_bytes = bytemuck::cast_slice(draw.glows.as_slice());
             if glow_should_upload(renderer.glow_key, draw.glow_key) {
@@ -1169,6 +1244,14 @@ impl NodeCallback {
         );
         if let Some(renderer) = resources.get::<Arc<Mutex<NodeRenderer>>>() {
             if let Ok(renderer) = renderer.lock() {
+                if let Some(bb) = &renderer.backdrop_buffer {
+                    if renderer.backdrop_count > 0 {
+                        pass.set_pipeline(&renderer.shape_pipeline);
+                        pass.set_bind_group(0, &renderer.bind, &[]);
+                        pass.set_vertex_buffer(0, bb.slice(..));
+                        pass.draw(0..6, 0..renderer.backdrop_count);
+                    }
+                }
                 if let Some(gb) = &renderer.glow_buffer {
                     if renderer.glow_count > 0 {
                         pass.set_pipeline(&renderer.shape_pipeline);

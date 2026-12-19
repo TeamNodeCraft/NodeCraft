@@ -38,25 +38,37 @@ use nodecraft_solidcore::Brep;
 use crate::node_task::{ExactNodeTask, TaskResult};
 use crate::{Eval, Part, RequestIndex, SketchOutput};
 
+mod axis;
 mod boolean;
 mod chamfer;
 mod circularpattern;
 mod combine;
+mod draft;
 mod exporter;
 mod extrude;
 mod fillet;
+mod helix;
+mod hole;
+mod linearpattern;
 mod loft;
 mod look;
 mod mirror;
 mod offsetfaces;
+mod plane;
 mod primitive;
+mod revolve;
+mod scale;
 mod scatter;
 mod script;
+mod sheettosolid;
 mod shell;
 mod sketch;
 mod spline;
+mod split;
 mod stepimporter;
 mod surfaceloft;
+mod sweep;
+mod thicken;
 mod translate;
 
 pub(crate) use primitive::{primitive_brep, primitive_brep_with_kernel};
@@ -913,12 +925,24 @@ static NODES: &[&dyn BuiltinNode] = &[
     &shell::Shell,
     &sketch::SketchNode,
     &spline::Spline,
+    &helix::Helix,
+    &axis::Axis,
+    &plane::Plane,
     &stepimporter::StepImporter,
     &combine::Combine,
     &extrude::Extrude,
     &exporter::Exporter,
     &loft::Loft,
     &surfaceloft::SurfaceLoft,
+    &revolve::Revolve,
+    &sweep::Sweep,
+    &linearpattern::LinearPattern,
+    &scale::Scale,
+    &split::Split,
+    &thicken::Thicken,
+    &sheettosolid::SheetToSolid,
+    &draft::Draft,
+    &hole::Hole,
 ];
 
 fn registry() -> &'static HashMap<&'static str, &'static dyn BuiltinNode> {
@@ -1020,7 +1044,7 @@ mod tests {
 
     fn sketch() -> crate::sketch::Sketch {
         let mut sketch = crate::sketch::Sketch::new();
-        sketch.add_circle(solidcore_record::Vec2::new(0.0, 0.0), 10.0, None, None).expect("circle");
+        sketch.add_circle(crate::sketch::Vec2::new(0.0, 0.0), 10.0, None, None).expect("circle");
         sketch
     }
 
@@ -1033,6 +1057,7 @@ mod tests {
             id: "box".into(),
             node_type: "primitive".into(),
             values: json!({"primitiveType": "box", "length": 10.0, "width": 10.0, "height": 10.0}),
+            expressions: Default::default(),
             suppressed: false,
             cache: None,
         };
@@ -1046,7 +1071,14 @@ mod tests {
     }
 
     fn node(id: &str, node_type: &str, values: serde_json::Value) -> Node {
-        Node { id: id.into(), node_type: node_type.into(), values, suppressed: false, cache: None }
+        Node {
+            id: id.into(),
+            node_type: node_type.into(),
+            values,
+            expressions: Default::default(),
+            suppressed: false,
+            cache: None,
+        }
     }
 
     /// `step_import` is the engine-owned import route: it returns every body,

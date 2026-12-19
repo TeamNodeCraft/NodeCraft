@@ -162,6 +162,7 @@ mod tests {
             id: id.to_owned(),
             node_type: node_type.to_owned(),
             values: serde_json::json!({ "label": value }),
+            expressions: Default::default(),
             suppressed: false,
             cache: Some(CacheState { key: Some(id.to_owned()), state: None }),
         }

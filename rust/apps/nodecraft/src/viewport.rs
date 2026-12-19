@@ -22,8 +22,10 @@ use solidcraft_geom::prelude::*;
 const VIEW_ORIGIN: solidcore_record::Vec3 = solidcore_record::Vec3::ZERO;
 
 /// The colour every path uses when a body has no authored Look colour, and the
-/// ignore-look override. The plan table's missing-face fill uses this too.
-pub(crate) const DEFAULT_FACE_COLOUR: [f32; 3] = [0.17, 0.18, 0.195];
+/// ignore-look override. Stored in sRGB to match Look/STEP/palette colours so
+/// every source goes through the same sRGB->linear decode in the fragment shader.
+/// `decode_srgb([0.45, 0.465, 0.485]) ≈ [0.171, 0.184, 0.202]`.
+pub(crate) const DEFAULT_FACE_COLOUR: [f32; 3] = [0.45, 0.465, 0.485];
 
 /// The plan path's enablement and override colour. Face-colours deliberately
 /// does not appear in the enable decision: it is a table fill on the same plan
@@ -44,8 +46,112 @@ fn lens_shift_for_visible(full: egui::Rect, visible: egui::Rect) -> [f32; 2] {
     ]
 }
 
+fn parse_standard_view(name: &str) -> Option<StandardView> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "iso" | "isometric" | "home" => Some(StandardView::Iso),
+        "front" => Some(StandardView::Front),
+        "back" => Some(StandardView::Back),
+        "left" => Some(StandardView::Left),
+        "right" => Some(StandardView::Right),
+        "top" => Some(StandardView::Top),
+        "bottom" => Some(StandardView::Bottom),
+        _ => None,
+    }
+}
+
+fn apply_standard_orientation_to(camera: &mut Camera, view: StandardView) {
+    let (yaw, pitch) = view.angles();
+    // SolidCraft's yaw sign is opposite the Swift viewer's projection convention.
+    // Iso is the view that exposes the mirror; front/back are unchanged by yaw 0/pi.
+    camera.yaw = if matches!(view, StandardView::Iso) { -yaw } else { yaw };
+    camera.pitch = pitch;
+    camera.roll = 0.0;
+}
+
+#[cfg(feature = "gpu-viewport")]
+fn fit_camera_to_bounds(
+    camera: &mut Camera,
+    bounds: &solidcraft_geom::Aabb3,
+    aspect: f64,
+    margin: f64,
+) {
+    let min = bounds.min;
+    let max = bounds.max;
+    let valid = [min.x, min.y, min.z, max.x, max.y, max.z].iter().all(|v| v.is_finite())
+        && min.x <= max.x
+        && min.y <= max.y
+        && min.z <= max.z;
+    if !valid {
+        camera.distance = camera.distance.max(1.0);
+        return;
+    }
+    let center = Vec3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, (min.z + max.z) * 0.5);
+    camera.target = center;
+    let (right, up, _) = camera.basis();
+    let back = camera.back();
+    let safe_aspect = aspect.max(1.0e-3);
+    let mut required = 1.0_f64;
+    if camera.fov > 0.0 {
+        let tan_y = (camera.fov * 0.5).tan().max(1.0e-4);
+        let tan_x = tan_y * safe_aspect;
+        for x in [min.x, max.x] {
+            for y in [min.y, max.y] {
+                for z in [min.z, max.z] {
+                    let offset = Vec3::new(x, y, z) - center;
+                    let half_x = offset.dot(right).abs();
+                    let half_y = offset.dot(up).abs();
+                    let depth = offset.dot(back);
+                    required = required
+                        .max(half_y * margin / tan_y + depth)
+                        .max(half_x * margin / tan_x + depth);
+                }
+            }
+        }
+    } else {
+        let ortho_scale = if camera.distance > 1.0e-6 {
+            (camera.half_height() / camera.distance).max(1.0e-4)
+        } else {
+            0.4
+        };
+        let mut max_x = 0.0_f64;
+        let mut max_y = 0.0_f64;
+        for x in [min.x, max.x] {
+            for y in [min.y, max.y] {
+                for z in [min.z, max.z] {
+                    let offset = Vec3::new(x, y, z) - center;
+                    max_x = max_x.max(offset.dot(right).abs());
+                    max_y = max_y.max(offset.dot(up).abs());
+                }
+            }
+        }
+        required = required
+            .max(max_y * margin / ortho_scale)
+            .max(max_x * margin / (ortho_scale * safe_aspect));
+    }
+    camera.distance = required.max(1.0);
+}
+
 fn center_distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// Rendering style for B-rep edges in the 3D viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum EdgeStyle {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+    Subtle,
+}
+
+/// World axis perpendicular to the interactive section / clipping plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ClipAxis {
+    X,
+    Y,
+    #[default]
+    Z,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -53,6 +159,12 @@ fn center_distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 pub struct ViewSettings {
     /// Draw the shaded solid with alpha blending.
     pub translucent: bool,
+    /// Cast soft directional shadows from the key light.
+    #[serde(default = "default_shadows")]
+    pub shadows: bool,
+    /// Screen-space ambient occlusion darkening crevices and contact edges.
+    #[serde(default = "default_ssao")]
+    pub ssao: bool,
     /// Opacity of the transform edit ghost layer, 0 = fully transparent,
     /// 1 = fully opaque.
     pub ghost_opacity: f32,
@@ -96,12 +208,138 @@ pub struct ViewSettings {
     /// rebuilds a plan or re-uploads an edge.
     #[serde(default)]
     pub show_seam_edges: bool,
+    /// Direct key/fill/rim light intensity multiplier.
+    #[serde(default = "default_light_intensity")]
+    pub direct_intensity: f32,
+    /// Ambient / image-based lighting (IBL) intensity multiplier.
+    #[serde(default = "default_light_intensity")]
+    pub ambient_intensity: f32,
+    /// Style preset for B-rep edges.
+    #[serde(default)]
+    pub edge_style: EdgeStyle,
+    /// Enable the interactive section / clipping plane.
+    #[serde(default)]
+    pub clip_enabled: bool,
+    /// Normal axis of the section / clipping plane.
+    #[serde(default)]
+    pub clip_axis: ClipAxis,
+    /// Normalized position along the clipped axis bounds (0..=1).
+    #[serde(default = "default_clip_position")]
+    pub clip_position: f32,
+    /// Flip which half-space is removed by the section plane.
+    #[serde(default)]
+    pub clip_flip: bool,
+    /// Fill the cross-section opening with a solid cap.
+    #[serde(default = "default_clip_cap")]
+    pub clip_cap: bool,
+}
+
+/// Default multiplier for direct and ambient/IBL lighting intensity.
+#[must_use]
+pub fn default_light_intensity() -> f32 {
+    1.0
+}
+
+/// Default normalized section / clipping plane position along the active axis.
+#[must_use]
+pub fn default_clip_position() -> f32 {
+    0.5
+}
+
+/// Section / clipping planes render a solid cap by default.
+#[must_use]
+pub fn default_clip_cap() -> bool {
+    true
+}
+
+/// Soft directional shadows are enabled by default in the 3D viewer.
+#[must_use]
+pub fn default_shadows() -> bool {
+    true
+}
+
+/// Screen-space ambient occlusion is enabled by default in the 3D viewer.
+#[must_use]
+pub fn default_ssao() -> bool {
+    true
+}
+
+/// Independent per-request overrides for offscreen scratch 3D captures.
+///
+/// Every unset field resolves from [`ViewSettings::default()`] (clean shaded
+/// studio view, opaque, no section cut, no grid) so user toggles in the live
+/// viewport (X-ray, section plane, edges, shadows, projection) never leak into
+/// automated/MCP offscreen captures.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OffscreenViewOverrides {
+    pub translucent: Option<bool>,
+    pub shadows: Option<bool>,
+    pub ssao: Option<bool>,
+    pub edges: Option<bool>,
+    pub triangles: Option<bool>,
+    pub zebra: Option<bool>,
+    pub clip_enabled: Option<bool>,
+    pub clip_axis: Option<ClipAxis>,
+    pub clip_position: Option<f32>,
+    pub clip_flip: Option<bool>,
+    pub clip_cap: Option<bool>,
+    pub direct_intensity: Option<f32>,
+    pub ambient_intensity: Option<f32>,
+    pub projection: Option<String>,
+}
+
+impl OffscreenViewOverrides {
+    /// Build a standalone [`ViewSettings`] for the scratch offscreen pass.
+    #[must_use]
+    pub fn resolve(&self, grid: bool) -> ViewSettings {
+        let mut view = ViewSettings { grid, ..ViewSettings::default() };
+        if let Some(v) = self.translucent {
+            view.translucent = v;
+        }
+        if let Some(v) = self.shadows {
+            view.shadows = v;
+        }
+        if let Some(v) = self.ssao {
+            view.ssao = v;
+        }
+        if let Some(v) = self.edges {
+            view.edges = v;
+        }
+        if let Some(v) = self.triangles {
+            view.triangles = v;
+        }
+        if let Some(v) = self.zebra {
+            view.zebra = v;
+        }
+        if let Some(v) = self.clip_enabled {
+            view.clip_enabled = v;
+        }
+        if let Some(v) = self.clip_axis {
+            view.clip_axis = v;
+        }
+        if let Some(v) = self.clip_position {
+            view.clip_position = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.clip_flip {
+            view.clip_flip = v;
+        }
+        if let Some(v) = self.clip_cap {
+            view.clip_cap = v;
+        }
+        if let Some(v) = self.direct_intensity {
+            view.direct_intensity = v.clamp(0.0, 3.0);
+        }
+        if let Some(v) = self.ambient_intensity {
+            view.ambient_intensity = v.clamp(0.0, 3.0);
+        }
+        view
+    }
 }
 
 /// Default screen-space display error budget, in logical (on-screen) pixels.
 #[must_use]
 pub fn default_display_error_px() -> f64 {
-    0.75
+    nodecraft_display::LodParams::DEFAULT_ERROR_PX
 }
 
 /// The standard B-rep edge width in screen pixels. 1.0 is the width the
@@ -115,6 +353,8 @@ impl Default for ViewSettings {
     fn default() -> Self {
         Self {
             translucent: false,
+            shadows: default_shadows(),
+            ssao: default_ssao(),
             ghost_opacity: 0.45,
             ignore_look_colors: false,
             edges: true,
@@ -131,6 +371,14 @@ impl Default for ViewSettings {
             display_error_px: default_display_error_px(),
             edge_width_px: default_edge_width_px(),
             show_seam_edges: false,
+            direct_intensity: default_light_intensity(),
+            ambient_intensity: default_light_intensity(),
+            edge_style: EdgeStyle::Auto,
+            clip_enabled: false,
+            clip_axis: ClipAxis::Z,
+            clip_position: default_clip_position(),
+            clip_flip: false,
+            clip_cap: default_clip_cap(),
         }
     }
 }
@@ -145,6 +393,8 @@ pub(crate) fn draws_grid(view: &ViewSettings) -> bool {
 impl ViewSettings {
     fn any_extra(self) -> bool {
         self.translucent
+            || !self.shadows
+            || !self.ssao
             || !self.edges
             || !self.grid
             || self.triangles
@@ -153,7 +403,11 @@ impl ViewSettings {
             || self.zebra
             || self.ignore_look_colors
             || self.show_seam_edges
+            || self.edge_style != EdgeStyle::Auto
+            || self.clip_enabled
             || (self.ghost_opacity - 0.45).abs() > f32::EPSILON
+            || (self.direct_intensity - default_light_intensity()).abs() > f32::EPSILON
+            || (self.ambient_intensity - default_light_intensity()).abs() > f32::EPSILON
             || (self.display_error_px - default_display_error_px()).abs() > f64::EPSILON
             || (self.edge_width_px - default_edge_width_px()).abs() > f32::EPSILON
     }
@@ -285,6 +539,12 @@ pub struct ViewSnapshot {
     pub visible: [f32; 2],
 }
 
+enum PendingFit {
+    None,
+    Iso,
+    KeepOrientation,
+}
+
 pub struct Viewport {
     pub camera: Camera,
     chrome_visible: bool,
@@ -315,7 +575,7 @@ pub struct Viewport {
     display_generation: u64,
     pending_display: bool,
     display_prep_started: Option<std::time::Instant>,
-    fit_when_display_ready: bool,
+    fit_when_display_ready: PendingFit,
     /// Background LOD generation for the current source mesh.
     lod_rx: Option<std::sync::mpsc::Receiver<(u64, Vec<adapter::DisplayLod>)>>,
     lod_generation: u64,
@@ -392,6 +652,9 @@ pub struct Viewport {
     /// plan set and edges activate. Overlays staged in the same display update
     /// use the same decision.
     display_retires_preview: bool,
+    /// Construction axes and planes from the latest exact evaluation, rendered
+    /// as 3D viewport guides.
+    datums: Vec<nodecraft_exact::Datum>,
     /// Current standalone edit-ghost transform, retained so display-setting
     /// changes can update the ghost renderer without re-evaluating.
     edit_ghost_transform: Option<[[f32; 4]; 4]>,
@@ -550,7 +813,7 @@ impl Default for Viewport {
             display_generation: 0,
             pending_display: false,
             display_prep_started: None,
-            fit_when_display_ready: false,
+            fit_when_display_ready: PendingFit::None,
             lod_index: 0,
             lod_rx: None,
             lod_generation: 0,
@@ -591,6 +854,7 @@ impl Default for Viewport {
             preview_transform: None,
             preview_alpha: 1.0,
             display_retires_preview: true,
+            datums: Vec::new(),
             edit_ghost_transform: None,
             edit_ghost_edges: Vec::new(),
             edit_ghost_plans: Vec::new(),
@@ -655,12 +919,25 @@ impl Viewport {
         self.dirty = true;
     }
 
+    pub fn chrome_visible(&self) -> bool {
+        self.chrome_visible
+    }
+
     pub fn set_chrome_visible(&mut self, visible: bool) {
         self.chrome_visible = visible;
         #[cfg(feature = "gpu-viewport")]
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.set_chrome_visible(visible);
         }
+        self.dirty = true;
+    }
+
+    pub fn camera_snapshot(&self) -> Camera {
+        self.camera.clone()
+    }
+
+    pub fn restore_camera(&mut self, camera: Camera) {
+        self.camera = camera;
         self.dirty = true;
     }
 
@@ -1184,9 +1461,10 @@ impl Viewport {
             gpu.set_view(self.view, self.display.as_ref());
             gpu.set_prepared_mesh(self.display.as_ref(), prepared, true);
         }
-        if self.fit_when_display_ready {
-            self.fit_when_display_ready = false;
-            self.fit();
+        match std::mem::replace(&mut self.fit_when_display_ready, PendingFit::None) {
+            PendingFit::None => {}
+            PendingFit::Iso => self.fit(),
+            PendingFit::KeepOrientation => self.fit_preserving_orientation(),
         }
         self.dirty = true;
     }
@@ -1211,7 +1489,7 @@ impl Viewport {
         self.lod_attempted = false;
         self.display_generation = self.display_generation.wrapping_add(1);
         self.pending_display = false;
-        self.fit_when_display_ready = false;
+        self.fit_when_display_ready = PendingFit::None;
     }
 
     fn poll_lods(&mut self) {
@@ -1547,41 +1825,56 @@ impl Viewport {
             .unwrap_or_default()
     }
 
-    pub fn fit(&mut self) {
-        if self.pending_display {
-            self.fit_when_display_ready = true;
-            return;
-        }
+    fn display_bounds(&self) -> Option<(solidcore_record::Vec3, f64)> {
         #[cfg(feature = "gpu-viewport")]
         if self.plan_set_staged
             && let Some((radius, center)) =
                 self.gpu.as_ref().and_then(crate::gpu_viewport::GpuViewport::pending_display_bounds)
         {
-            let (yaw, pitch) = StandardView::Iso.angles();
-            self.camera.target = center;
-            self.camera.yaw = -yaw;
-            self.camera.pitch = pitch;
-            self.camera.distance = (radius * 3.0).max(1.0);
-            self.lens_shift = [0.0, 0.0];
-            self.camera_fit = true;
-            self.dirty = true;
+            return Some((center, radius));
+        }
+        self.display
+            .as_ref()
+            .filter(|display| display.has_geometry())
+            .map(|display| (display.center, display.radius))
+    }
+
+    fn apply_standard_orientation(&mut self, view: StandardView) {
+        apply_standard_orientation_to(&mut self.camera, view);
+    }
+
+    fn frame_bounds(&mut self, center: solidcore_record::Vec3, radius: f64) {
+        self.camera.target = center;
+        self.camera.distance = (radius * 3.0).max(1.0);
+        self.lens_shift = [0.0, 0.0];
+        self.camera_fit = true;
+        self.dirty = true;
+    }
+
+    pub fn fit(&mut self) {
+        if self.pending_display {
+            self.fit_when_display_ready = PendingFit::Iso;
             return;
         }
-        let Some(display) = self.display.as_ref().filter(|display| display.has_geometry()) else {
+        let Some((center, radius)) = self.display_bounds() else {
             self.camera = Camera::default();
             self.dirty = true;
             return;
         };
-        let (yaw, pitch) = StandardView::Iso.angles();
-        self.camera.target = display.center;
-        // SolidCraft's yaw sign is opposite the Swift viewer's projection convention.
-        // Iso is the view that exposes the mirror; front/back are unchanged by yaw 0/pi.
-        self.camera.yaw = -yaw;
-        self.camera.pitch = pitch;
-        self.camera.distance = (display.radius * 3.0).max(1.0);
-        self.lens_shift = [0.0, 0.0];
-        self.camera_fit = true;
-        self.dirty = true;
+        self.apply_standard_orientation(StandardView::Iso);
+        self.frame_bounds(center, radius);
+    }
+
+    /// Frame the active model bounds without changing camera orientation.
+    fn fit_preserving_orientation(&mut self) {
+        if self.pending_display {
+            self.fit_when_display_ready = PendingFit::KeepOrientation;
+            return;
+        }
+        let Some((center, radius)) = self.display_bounds() else {
+            return;
+        };
+        self.frame_bounds(center, radius);
     }
 
     /// Fit distance for a bounding radius and viewport aspect ratio.
@@ -1596,10 +1889,7 @@ impl Viewport {
     /// unobstructed 3D viewport and frame the whole model around it. The orbit
     /// pivot stays at the origin; composition uses the projection lens shift.
     fn frame_origin(&mut self, radius: f64, aspect: f64, lens_shift: [f32; 2]) {
-        let (yaw, pitch) = StandardView::Iso.angles();
-        self.camera.yaw = -yaw;
-        self.camera.pitch = pitch;
-        self.camera.roll = 0.0;
+        self.apply_standard_orientation(StandardView::Iso);
         self.camera.target = VIEW_ORIGIN;
         self.camera.distance = self.fit_distance(radius, aspect);
         self.lens_shift = lens_shift;
@@ -1767,10 +2057,68 @@ impl Viewport {
     }
 
     pub fn set_standard_view(&mut self, view: StandardView) {
-        let (yaw, pitch) = view.angles();
-        self.camera.yaw = if matches!(view, StandardView::Iso) { -yaw } else { yaw };
-        self.camera.pitch = pitch;
+        self.apply_standard_orientation(view);
         self.dirty = true;
+    }
+
+    pub fn set_named_view(&mut self, name: &str) -> bool {
+        let Some(view) = parse_standard_view(name) else {
+            return false;
+        };
+        self.set_standard_view(view);
+        self.fit_preserving_orientation();
+        true
+    }
+
+    /// Render the active 3D scene into an offscreen scratch target and save it
+    /// as a PNG without mutating or inheriting from the live camera, UI, or
+    /// viewport style toggles.
+    pub fn capture_offscreen(
+        &self,
+        path: &std::path::Path,
+        view: Option<&str>,
+        width: u32,
+        height: u32,
+        grid: bool,
+        zoom: f32,
+        overrides: &OffscreenViewOverrides,
+    ) -> Result<(u32, u32), String> {
+        #[cfg(feature = "gpu-viewport")]
+        {
+            let Some(gpu) = self.gpu.as_ref() else {
+                return Err("GPU viewport is not initialized".to_owned());
+            };
+            let mut scratch = if view.is_some() { Camera::default() } else { self.camera.clone() };
+            if let Some(name) = view {
+                let Some(standard) = parse_standard_view(name) else {
+                    return Err(format!("unknown view '{name}'"));
+                };
+                apply_standard_orientation_to(&mut scratch, standard);
+            }
+            if let Some(proj) = overrides.projection.as_deref() {
+                match proj.to_ascii_lowercase().as_str() {
+                    "ortho" | "orthographic" => scratch.fov = 0.0,
+                    "perspective" => scratch.fov = std::f64::consts::PI * 32.0 / 180.0,
+                    other => return Err(format!("unknown projection '{other}'")),
+                }
+            }
+            let aspect = f64::from(width.max(1)) / f64::from(height.max(1));
+            fit_camera_to_bounds(&mut scratch, gpu.bounds(), aspect, 1.25);
+            let scratch_view = overrides.resolve(grid);
+            gpu.capture_offscreen(&crate::gpu_viewport::OffscreenCaptureRequest {
+                path: path.to_path_buf(),
+                camera: scratch,
+                width: width.max(1),
+                height: height.max(1),
+                zoom,
+                view: scratch_view,
+            })
+        }
+        #[cfg(not(feature = "gpu-viewport"))]
+        {
+            let _ = (path, view, width, height, grid, zoom, overrides);
+            Err("offscreen capture requires the gpu-viewport feature".to_owned())
+        }
     }
 
     /// Switch projection while keeping the pivot, orientation and apparent
@@ -2191,14 +2539,14 @@ impl Viewport {
     }
 
     fn draw_transform_gizmo(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let Some(display) = self.display.as_ref() else { return };
         let Some(gizmo) = self.transform_gizmo.as_mut() else { return };
+        let radius = self.display.as_ref().map_or(50.0, |d| d.radius.max(10.0));
         let update = viewer_gizmo::show(
             ui,
             rect,
             &self.camera,
             self.lens_shift,
-            display.radius,
+            radius,
             gizmo,
             &mut self.gizmo_state,
         );
@@ -2378,12 +2726,13 @@ impl Viewport {
                 },
                 {
                     let theme = crate::theme::get();
-                    let radius = (theme.backdrop_blur * 0.5).clamp(0.0, 64.0);
+                    let panel_w_px = (backdrop_rect.width() * pixels_per_point).round().max(2.0);
+                    let panel_h_px = (backdrop_rect.height() * pixels_per_point).round().max(2.0);
                     [
-                        radius,
-                        radius,
-                        crate::gpu_backdrop::BLUR_WIDTH as f32,
-                        crate::gpu_backdrop::BLUR_HEIGHT as f32,
+                        theme.backdrop_blur.clamp(0.0, 128.0),
+                        pixels_per_point.max(1.0),
+                        panel_w_px,
+                        panel_h_px,
                     ]
                 },
             );
@@ -2397,6 +2746,7 @@ impl Viewport {
                 self.draw_face_selection(ui, rect);
                 self.draw_face_hover(ui, rect);
                 self.draw_comparison_overlay(ui, rect);
+                self.draw_datum_overlay(ui, rect);
                 // The feature-input edge field is a quiet guide; selected edges
                 // are part of the GPU ribbon pass.
                 if !self.gpu_active() {
@@ -2432,6 +2782,7 @@ impl Viewport {
             self.draw_face_selection(ui, rect);
             self.draw_face_hover(ui, rect);
             self.draw_comparison_overlay(ui, rect);
+            self.draw_datum_overlay(ui, rect);
             self.draw_edge_highlights(ui, rect);
             self.draw_comparison_edges(ui, rect);
             self.draw_transform_gizmo(ui, rect);
@@ -2756,8 +3107,45 @@ impl Viewport {
         colour: egui::Color32,
         matches: impl Fn(&str) -> bool,
     ) {
-        let Some(display) = self.display.as_ref() else { return };
         let painter = ui.painter().with_clip_rect(viewport);
+        if !self.plans.is_empty() {
+            let multiple = self.plans.len() > 1;
+            for (body_idx, instance) in self.plans.iter().enumerate() {
+                let matrix = instance.placement.matrix();
+                for face in &instance.plan.faces {
+                    let id = if multiple {
+                        format!("body:{body_idx}:face:{}", face.face)
+                    } else {
+                        format!("face:{}", face.face)
+                    };
+                    if !matches(&id) {
+                        continue;
+                    }
+                    for triangle in &face.triangles {
+                        let points: Vec<egui::Pos2> = triangle
+                            .iter()
+                            .filter_map(|&corner| {
+                                let p = *face.positions.get(corner as usize)?;
+                                let w = matrix.apply_point([p.x, p.y, p.z]);
+                                let world = solidcore_record::Vec3::new(w[0], w[1], w[2]);
+                                self.project_to_viewport(world, viewport)
+                            })
+                            .collect();
+                        if points.len() != 3 {
+                            continue;
+                        }
+                        let mut mesh = egui::Mesh::default();
+                        for point in points {
+                            mesh.colored_vertex(point, colour);
+                        }
+                        mesh.add_triangle(0, 1, 2);
+                        painter.add(egui::Shape::mesh(mesh));
+                    }
+                }
+            }
+            return;
+        }
+        let Some(display) = self.display.as_ref() else { return };
         for (index, triangle) in display.mesh.triangles.iter().enumerate() {
             let face = display.mesh.tri_face.get(index).copied().unwrap_or(u32::MAX) as usize;
             let Some(id) = display.face_ids.get(face).map(String::as_str) else {
@@ -2809,6 +3197,113 @@ impl Viewport {
             90,
         );
         self.draw_face_ids(ui, viewport, colour, |id| id == hovered);
+    }
+
+    pub fn set_datums(&mut self, datums: Vec<nodecraft_exact::Datum>) {
+        self.datums = datums;
+    }
+
+    fn project_world_datum(&self, point: [f64; 3], viewport: egui::Rect) -> Option<egui::Pos2> {
+        let radius = self.display.as_ref().map_or(50.0, |d| d.radius.max(10.0));
+        let width = f64::from(viewport.width()).max(1.0);
+        let height = f64::from(viewport.height()).max(1.0);
+        let v = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        let (x, y, _) = self.camera.to_screen(v, width, height, radius)?;
+        Some(egui::pos2(
+            viewport.min.x + x as f32 + self.lens_shift[0] * viewport.width() * 0.5,
+            viewport.min.y + y as f32 - self.lens_shift[1] * viewport.height() * 0.5,
+        ))
+    }
+
+    /// Draw construction axes and planes in the 3D viewport using the same
+    /// camera projection as solid overlays.
+    fn draw_datum_overlay(&self, ui: &mut egui::Ui, viewport: egui::Rect) {
+        if self.datums.is_empty() {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(viewport);
+        let extent = self.display.as_ref().map_or(30.0, |d| (d.radius * 0.9).clamp(12.0, 200.0));
+        let axis_color = egui::Color32::from_rgb(245, 166, 35);
+        let plane_fill = egui::Color32::from_rgba_unmultiplied(245, 166, 35, 36);
+        let plane_stroke = egui::Color32::from_rgba_unmultiplied(245, 166, 35, 210);
+
+        for datum in &self.datums {
+            match *datum {
+                nodecraft_exact::Datum::Axis(axis) => {
+                    let p0 = [
+                        axis.origin[0] - axis.dir[0] * extent,
+                        axis.origin[1] - axis.dir[1] * extent,
+                        axis.origin[2] - axis.dir[2] * extent,
+                    ];
+                    let p1 = [
+                        axis.origin[0] + axis.dir[0] * extent,
+                        axis.origin[1] + axis.dir[1] * extent,
+                        axis.origin[2] + axis.dir[2] * extent,
+                    ];
+                    if let (Some(a), Some(b)) = (
+                        self.project_world_datum(p0, viewport),
+                        self.project_world_datum(p1, viewport),
+                    ) {
+                        painter.line_segment([a, b], egui::Stroke::new(2.0, axis_color));
+                        let delta = b - a;
+                        let len = delta.length();
+                        if len > 12.0 {
+                            let u = delta / len;
+                            let perp = egui::vec2(-u.y, u.x);
+                            let tip = b;
+                            let base = tip - u * 9.0;
+                            painter.add(egui::Shape::convex_polygon(
+                                vec![tip, base + perp * 4.5, base - perp * 4.5],
+                                axis_color,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                    }
+                    if let Some(o) = self.project_world_datum(axis.origin, viewport) {
+                        painter.circle_filled(o, 4.0, axis_color);
+                    }
+                }
+                nodecraft_exact::Datum::Plane(plane) => {
+                    let half = extent * 0.65;
+                    let corner = |sx: f64, sy: f64| {
+                        [
+                            plane.origin[0] + plane.x[0] * sx * half + plane.y[0] * sy * half,
+                            plane.origin[1] + plane.x[1] * sx * half + plane.y[1] * sy * half,
+                            plane.origin[2] + plane.x[2] * sx * half + plane.y[2] * sy * half,
+                        ]
+                    };
+                    let corners = [
+                        corner(-1.0, -1.0),
+                        corner(1.0, -1.0),
+                        corner(1.0, 1.0),
+                        corner(-1.0, 1.0),
+                    ];
+                    let projected: Vec<egui::Pos2> = corners
+                        .iter()
+                        .filter_map(|&c| self.project_world_datum(c, viewport))
+                        .collect();
+                    if projected.len() == 4 {
+                        painter.add(egui::Shape::convex_polygon(
+                            projected,
+                            plane_fill,
+                            egui::Stroke::new(1.5, plane_stroke),
+                        ));
+                    }
+                    let normal_tip = [
+                        plane.origin[0] + plane.normal[0] * (half * 0.45),
+                        plane.origin[1] + plane.normal[1] * (half * 0.45),
+                        plane.origin[2] + plane.normal[2] * (half * 0.45),
+                    ];
+                    if let (Some(o), Some(t)) = (
+                        self.project_world_datum(plane.origin, viewport),
+                        self.project_world_datum(normal_tip, viewport),
+                    ) {
+                        painter.line_segment([o, t], egui::Stroke::new(1.75, axis_color));
+                        painter.circle_filled(o, 3.5, axis_color);
+                    }
+                }
+            }
+        }
     }
 
     fn draw_comparison_overlay(&self, ui: &mut egui::Ui, viewport: egui::Rect) {
@@ -3377,6 +3872,61 @@ impl Viewport {
         changed
     }
 
+    fn settings_segmented<T: Copy + PartialEq>(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &mut T,
+        options: &[(T, &str)],
+    ) -> bool {
+        let theme = crate::theme::get();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.add_space(Self::SETTINGS_LABEL_INSET);
+            ui.label(egui::RichText::new(label).size(12.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                const CONTROL_WIDTH: f32 = 160.0;
+                const GAP: f32 = 3.0;
+                const HEIGHT: f32 = 20.0;
+                let count = options.len().max(1) as f32;
+                let pill_width = (CONTROL_WIDTH - GAP * (count - 1.0)) / count;
+                ui.spacing_mut().item_spacing.x = GAP;
+                for &(option, text) in options.iter().rev() {
+                    let selected = *value == option;
+                    let (rect, response) = ui
+                        .allocate_exact_size(egui::vec2(pill_width, HEIGHT), egui::Sense::click());
+                    if response.hovered() || response.clicked() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fill = if selected {
+                        theme.color(theme.accent)
+                    } else if response.hovered() {
+                        theme.with_alpha(theme.accent, 140)
+                    } else {
+                        theme.color(theme.control)
+                    };
+                    let text_colour = if selected || response.hovered() {
+                        egui::Color32::WHITE
+                    } else {
+                        theme.color(theme.text)
+                    };
+                    ui.painter().rect_filled(rect, egui::CornerRadius::same(4), fill);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        egui::FontId::proportional(10.5),
+                        text_colour,
+                    );
+                    if response.clicked() && !selected {
+                        *value = option;
+                        changed = true;
+                    }
+                }
+            });
+        });
+        changed
+    }
+
     /// Shared display-settings popup, used by the viewport cog and the top bar.
     pub fn show_view_settings_menu(&mut self, _ui: &mut egui::Ui, response: &egui::Response) {
         let mut edited = self.view;
@@ -3400,8 +3950,30 @@ impl Viewport {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
 
                 Self::settings_section(ui, "Display");
+                changed |= crate::theme::menu_toggle(ui, &mut edited.shadows, "Shadows");
+                changed |= crate::theme::menu_toggle(ui, &mut edited.ssao, "Ambient occlusion");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.translucent, "Translucent");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.edges, "Edges");
+                if edited.edges {
+                    changed |= Self::settings_segmented(
+                        ui,
+                        "Edge style",
+                        &mut edited.edge_style,
+                        &[
+                            (EdgeStyle::Auto, "Auto"),
+                            (EdgeStyle::Dark, "Dark"),
+                            (EdgeStyle::Light, "Light"),
+                            (EdgeStyle::Subtle, "Subtle"),
+                        ],
+                    );
+                    changed |= Self::settings_slider(
+                        ui,
+                        "Edge width",
+                        &mut edited.edge_width_px,
+                        0.5..=3.0,
+                        1,
+                    );
+                }
                 // Temporary tick row: to be replaced by the icon grid toggle (user-approved).
                 changed |= crate::theme::menu_toggle(ui, &mut edited.grid, "XY grid");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.triangles, "Triangles");
@@ -3421,11 +3993,47 @@ impl Viewport {
                     2,
                 );
 
+                Self::settings_section(ui, "Lighting");
+                changed |= Self::settings_slider(
+                    ui,
+                    "Direct light",
+                    &mut edited.direct_intensity,
+                    0.0..=2.0,
+                    2,
+                );
+                changed |= Self::settings_slider(
+                    ui,
+                    "Ambient / IBL",
+                    &mut edited.ambient_intensity,
+                    0.0..=2.0,
+                    2,
+                );
+
                 Self::settings_section(ui, "Material");
                 changed |=
                     Self::settings_slider(ui, "Roughness", &mut edited.roughness, 0.045..=1.0, 2);
                 changed |=
                     Self::settings_slider(ui, "Metallic", &mut edited.metallic, 0.0..=1.0, 2);
+
+                Self::settings_section(ui, "Section");
+                changed |= crate::theme::menu_toggle(ui, &mut edited.clip_enabled, "Section cut");
+                if edited.clip_enabled {
+                    changed |= Self::settings_segmented(
+                        ui,
+                        "Axis",
+                        &mut edited.clip_axis,
+                        &[(ClipAxis::X, "X"), (ClipAxis::Y, "Y"), (ClipAxis::Z, "Z")],
+                    );
+                    changed |= Self::settings_slider(
+                        ui,
+                        "Position",
+                        &mut edited.clip_position,
+                        0.0..=1.0,
+                        2,
+                    );
+                    changed |= crate::theme::menu_toggle(ui, &mut edited.clip_flip, "Flip");
+                    changed |= crate::theme::menu_toggle(ui, &mut edited.clip_cap, "Solid cap");
+                }
                 ui.add_space(6.0);
             });
         if changed {
@@ -4788,6 +5396,7 @@ mod tests {
             target: "old-project".into(),
             plan: std::sync::Arc::new(nodecraft_layers::tess::TessPlan::default()),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -4797,6 +5406,7 @@ mod tests {
             target: "old-ghost".into(),
             plan: std::sync::Arc::new(nodecraft_layers::tess::TessPlan::default()),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -4855,6 +5465,7 @@ mod tests {
             target: "input".into(),
             plan: std::sync::Arc::new(plan),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
@@ -4874,6 +5485,7 @@ mod tests {
             target: "input".into(),
             plan: std::sync::Arc::new(plan),
             face_colors: Vec::new(),
+            material: None,
             body: 0,
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(vec![Some("edge:0".to_owned())]),
@@ -5037,5 +5649,72 @@ mod tests {
             serde_json::from_str(r#"{"show_seam_edges":true}"#).expect("seam setting parses");
         assert!(explicit.show_seam_edges);
         assert!(explicit.any_extra(), "showing seams is an active display override");
+    }
+
+    #[test]
+    fn old_settings_without_lighting_section_or_edge_style_get_defaults() {
+        let view: ViewSettings =
+            serde_json::from_value(serde_json::json!({})).expect("old settings");
+        assert_eq!(view.direct_intensity, 1.0);
+        assert_eq!(view.ambient_intensity, 1.0);
+        assert_eq!(view.edge_style, EdgeStyle::Auto);
+        assert!(!view.clip_enabled);
+        assert_eq!(view.clip_axis, ClipAxis::Z);
+        assert_eq!(view.clip_position, 0.5);
+        assert!(!view.clip_flip);
+        assert!(view.clip_cap);
+        assert!(!view.any_extra());
+    }
+
+    #[test]
+    fn view_settings_any_extra_tracks_new_controls() {
+        assert!(!ViewSettings::default().any_extra());
+
+        let mut view = ViewSettings::default();
+        view.edge_style = EdgeStyle::Light;
+        assert!(view.any_extra());
+
+        let mut view = ViewSettings::default();
+        view.direct_intensity = 1.25;
+        assert!(view.any_extra());
+
+        let mut view = ViewSettings::default();
+        view.ambient_intensity = 0.5;
+        assert!(view.any_extra());
+
+        let mut view = ViewSettings::default();
+        view.clip_enabled = true;
+        assert!(view.any_extra());
+    }
+
+    #[test]
+    fn set_named_view_orients_camera_distinctly_without_resetting_to_iso() {
+        let mut viewport = Viewport::default();
+        viewport.set_mesh(Some(&test_quad_mesh()));
+        assert!(viewport.set_named_view("iso"));
+        let iso = (viewport.camera.yaw, viewport.camera.pitch);
+        let fitted_distance = viewport.camera.distance;
+
+        viewport.camera.distance = fitted_distance * 2.5;
+        viewport.camera.roll = 0.25;
+        assert!(viewport.set_named_view("top"));
+        let top = (viewport.camera.yaw, viewport.camera.pitch);
+        assert_eq!(viewport.camera.roll, 0.0);
+        assert_eq!(viewport.camera.distance, fitted_distance);
+
+        assert!(viewport.set_named_view("front"));
+        let front = (viewport.camera.yaw, viewport.camera.pitch);
+        assert_ne!(top, iso, "top view must not reset back to isometric");
+        assert_ne!(top, front, "top view must differ from front view");
+        assert_ne!(front, iso, "front view must differ from isometric");
+        assert!(!viewport.set_named_view("unknown-view"));
+
+        // With no geometry, set_named_view still applies orientation instead of
+        // resetting to Camera::default().
+        let mut empty = Viewport::default();
+        assert!(empty.set_named_view("top"));
+        assert_eq!((empty.camera.yaw, empty.camera.pitch), top);
+        assert!(empty.set_named_view("front"));
+        assert_eq!((empty.camera.yaw, empty.camera.pitch), front);
     }
 }

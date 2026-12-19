@@ -58,6 +58,7 @@ fn renaming_a_graph_card_does_not_dirty_geometry() {
         interface: Default::default(),
         nodes: vec![node("box", "primitive", json!({"primitiveType": "box"}))],
         connections: Vec::new(),
+        groups: Vec::new(),
     });
     document.root.nodes.push(node(
         "g",

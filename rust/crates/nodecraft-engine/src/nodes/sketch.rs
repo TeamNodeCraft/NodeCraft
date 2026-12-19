@@ -20,7 +20,19 @@ impl BuiltinNode for SketchNode {
             node.values.get("sketch").cloned().unwrap_or(serde_json::Value::Null),
         )
         .map_err(|error| format!("Sketch values: {error}"))?;
-        let output = std::sync::Arc::new(SketchOutput::new(sketch));
+        let mut output = SketchOutput::new(sketch);
+        if let Some(plane) = ctx.input_part(&["plane"])?.as_deref().and_then(Part::datum_plane) {
+            let matrix = nodecraft_exact::Affine3::from_linear_translation(
+                [
+                    [plane.x[0], plane.y[0], plane.normal[0]],
+                    [plane.x[1], plane.y[1], plane.normal[1]],
+                    [plane.x[2], plane.y[2], plane.normal[2]],
+                ],
+                plane.origin,
+            );
+            output = output.with_affine(matrix);
+        }
+        let output = std::sync::Arc::new(output);
         ctx.publish_sketch(node, output.clone());
         Ok(Part::from_sketch(output))
     }
@@ -55,10 +67,10 @@ mod tests {
 
     fn sketch_request() -> Request {
         let mut sketch = crate::sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(-10.0, -10.0), None).expect("point a");
-        let b = sketch.add_point(solidcore_record::Vec2::new(10.0, -10.0), None).expect("point b");
-        let c = sketch.add_point(solidcore_record::Vec2::new(10.0, 10.0), None).expect("point c");
-        let d = sketch.add_point(solidcore_record::Vec2::new(-10.0, 10.0), None).expect("point d");
+        let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).expect("point a");
+        let b = sketch.add_point(crate::sketch::Vec2::new(10.0, -10.0), None).expect("point b");
+        let c = sketch.add_point(crate::sketch::Vec2::new(10.0, 10.0), None).expect("point c");
+        let d = sketch.add_point(crate::sketch::Vec2::new(-10.0, 10.0), None).expect("point d");
         sketch.add_line_pts(a, b, None).expect("line ab");
         sketch.add_line_pts(b, c, None).expect("line bc");
         sketch.add_line_pts(c, d, None).expect("line cd");

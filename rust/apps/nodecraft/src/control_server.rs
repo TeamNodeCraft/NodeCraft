@@ -24,6 +24,39 @@ pub enum Command {
         field: String,
         value: serde_json::Value,
     },
+    AddNode {
+        id: Option<String>,
+        node_type: String,
+        values: Option<serde_json::Value>,
+        x: Option<f64>,
+        y: Option<f64>,
+    },
+    RemoveNode(String),
+    Connect {
+        from: String,
+        to: String,
+        input: String,
+        out: String,
+    },
+    Disconnect {
+        from: String,
+        to: String,
+        input: String,
+        out: Option<String>,
+    },
+    UpsertFrame {
+        id: Option<String>,
+        name: Option<String>,
+        color: Option<String>,
+        nodes: Vec<String>,
+    },
+    Inspect(Option<String>),
+    CameraView(String),
+    SketchOps {
+        node: String,
+        ops: Vec<serde_json::Value>,
+    },
+    Batch(Vec<serde_json::Value>),
     BeginSelection {
         node: String,
         field: String,
@@ -40,7 +73,18 @@ pub enum Command {
     Zoom(f64),
     Triangles(bool),
     Translucent(bool),
-    Capture(String),
+    Shadows(bool),
+    Capture {
+        path: String,
+        model_only: bool,
+        view: Option<String>,
+        grid: Option<bool>,
+        width: Option<u32>,
+        height: Option<u32>,
+        zoom: Option<f32>,
+        overrides: crate::viewport::OffscreenViewOverrides,
+    },
+    Save(Option<String>),
     ActivateTab(usize),
     CreateScriptNode {
         name: Option<String>,
@@ -64,7 +108,7 @@ pub enum Command {
 impl Command {
     /// Read-only commands do not need another frame after they reply.
     pub fn changes_state(&self) -> bool {
-        !matches!(self, Command::State | Command::ScriptEditorState)
+        !matches!(self, Command::State | Command::ScriptEditorState | Command::Inspect(_))
     }
 }
 
@@ -338,20 +382,97 @@ fn handle(mut stream: TcpStream, tx: Sender<Request>, ctx: egui::Context) {
                 return;
             }
         },
-        "/capture" => match serde_json::from_str::<serde_json::Value>(&body)
+        "/shadows" => match serde_json::from_str::<serde_json::Value>(&body)
             .ok()
-            .and_then(|value| value.get("path").and_then(|path| path.as_str()).map(str::to_owned))
+            .and_then(|value| value.get("enabled").and_then(serde_json::Value::as_bool))
         {
-            Some(path) => Command::Capture(path),
+            Some(enabled) => Command::Shadows(enabled),
             None => {
                 let _ = respond(
                     &mut stream,
                     400,
-                    "{\"ok\":false,\"error\":\"expected {\\\"path\\\": ...}\"}",
+                    "{\"ok\":false,\"error\":\"expected {\\\"enabled\\\": true|false}\"}",
                 );
                 return;
             }
         },
+        "/capture" => {
+            match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|value| {
+                let path = value.get("path").and_then(|path| path.as_str()).map(str::to_owned)?;
+                let model_only = value.get("model_only").and_then(|v| v.as_bool()).unwrap_or(true);
+                let view = value.get("view").and_then(|v| v.as_str()).map(str::to_owned);
+                let grid = value.get("grid").and_then(|v| v.as_bool());
+                let width =
+                    value.get("width").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok());
+                let height = value
+                    .get("height")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok());
+                let zoom = value.get("zoom").and_then(|v| v.as_f64()).map(|v| v as f32);
+                let clip_axis =
+                    value.get("clip_axis").and_then(|v| v.as_str()).and_then(|s| {
+                        match s.to_ascii_lowercase().as_str() {
+                            "x" => Some(crate::viewport::ClipAxis::X),
+                            "y" => Some(crate::viewport::ClipAxis::Y),
+                            "z" => Some(crate::viewport::ClipAxis::Z),
+                            _ => None,
+                        }
+                    });
+                let overrides = crate::viewport::OffscreenViewOverrides {
+                    translucent: value
+                        .get("xray")
+                        .or_else(|| value.get("translucent"))
+                        .and_then(|v| v.as_bool()),
+                    shadows: value.get("shadows").and_then(|v| v.as_bool()),
+                    ssao: value.get("ssao").and_then(|v| v.as_bool()),
+                    edges: value.get("edges").and_then(|v| v.as_bool()),
+                    triangles: value.get("triangles").and_then(|v| v.as_bool()),
+                    zebra: value.get("zebra").and_then(|v| v.as_bool()),
+                    clip_enabled: value
+                        .get("clip_enabled")
+                        .or_else(|| value.get("section"))
+                        .and_then(|v| v.as_bool()),
+                    clip_axis,
+                    clip_position: value
+                        .get("clip_position")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    clip_flip: value.get("clip_flip").and_then(|v| v.as_bool()),
+                    clip_cap: value.get("clip_cap").and_then(|v| v.as_bool()),
+                    direct_intensity: value
+                        .get("direct_intensity")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    ambient_intensity: value
+                        .get("ambient_intensity")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| v as f32),
+                    projection: value.get("projection").and_then(|v| v.as_str()).map(str::to_owned),
+                };
+                Some((path, model_only, view, grid, width, height, zoom, overrides))
+            }) {
+                Some((path, model_only, view, grid, width, height, zoom, overrides)) => {
+                    Command::Capture {
+                        path,
+                        model_only,
+                        view,
+                        grid,
+                        width,
+                        height,
+                        zoom,
+                        overrides,
+                    }
+                }
+                None => {
+                    let _ = respond(
+                        &mut stream,
+                        400,
+                        "{\"ok\":false,\"error\":\"expected {\\\"path\\\": ...}\"}",
+                    );
+                    return;
+                }
+            }
+        }
         "/begin-selection" => {
             match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|value| {
                 let node = value.get("node")?.as_str()?.to_owned();
@@ -411,6 +532,160 @@ fn handle(mut stream: TcpStream, tx: Sender<Request>, ctx: egui::Context) {
                         "{{\"ok\":false,\"error\":{}}}",
                         serde_json::to_string(&error)
                             .unwrap_or_else(|_| "\"invalid script edit request\"".into())
+                    ),
+                );
+                return;
+            }
+        },
+        "/add-node" => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| {
+            Some(Command::AddNode {
+                id: v.get("id").and_then(serde_json::Value::as_str).map(str::to_owned),
+                node_type: v.get("type")?.as_str()?.to_owned(),
+                values: v.get("values").cloned(),
+                x: v.get("x").and_then(serde_json::Value::as_f64),
+                y: v.get("y").and_then(serde_json::Value::as_f64),
+            })
+        }) {
+            Some(command) => command,
+            None => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"expected {type, id?, values?, x?, y?}\"}",
+                );
+                return;
+            }
+        },
+        "/remove-node" => match serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("id").and_then(serde_json::Value::as_str).map(str::to_owned))
+        {
+            Some(id) => Command::RemoveNode(id),
+            None => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"expected {\\\"id\\\": ...}\"}",
+                );
+                return;
+            }
+        },
+        "/connect" => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| {
+            Some(Command::Connect {
+                from: v.get("from")?.as_str()?.to_owned(),
+                to: v.get("to")?.as_str()?.to_owned(),
+                input: v.get("in").or_else(|| v.get("input"))?.as_str()?.to_owned(),
+                out: v.get("out").and_then(serde_json::Value::as_str).unwrap_or("shape").to_owned(),
+            })
+        }) {
+            Some(command) => command,
+            None => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"expected {from, to, in, out?}\"}",
+                );
+                return;
+            }
+        },
+        "/disconnect" => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| {
+            Some(Command::Disconnect {
+                from: v.get("from")?.as_str()?.to_owned(),
+                to: v.get("to")?.as_str()?.to_owned(),
+                input: v.get("in").or_else(|| v.get("input"))?.as_str()?.to_owned(),
+                out: v.get("out").and_then(serde_json::Value::as_str).map(str::to_owned),
+            })
+        }) {
+            Some(command) => command,
+            None => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"expected {from, to, in, out?}\"}",
+                );
+                return;
+            }
+        },
+        "/frame" => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| {
+            let nodes = v
+                .get("nodes")?
+                .as_array()?
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            Some(Command::UpsertFrame {
+                id: v.get("id").and_then(serde_json::Value::as_str).map(str::to_owned),
+                name: v.get("name").and_then(serde_json::Value::as_str).map(str::to_owned),
+                color: v.get("color").and_then(serde_json::Value::as_str).map(str::to_owned),
+                nodes,
+            })
+        }) {
+            Some(command) => command,
+            None => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"expected {nodes: [...], id?, name?, color?}\"}",
+                );
+                return;
+            }
+        },
+        "/inspect" => {
+            let id = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("id").and_then(serde_json::Value::as_str).map(str::to_owned));
+            Command::Inspect(id)
+        }
+        "/camera" => match serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("view").and_then(serde_json::Value::as_str).map(str::to_owned))
+        {
+            Some(view) => Command::CameraView(view),
+            None => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"expected {\\\"view\\\": \\\"iso|top|bottom|front|back|left|right\\\"}\"}",
+                );
+                return;
+            }
+        },
+        "/sketch-ops" => match serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|v| {
+            let node = v.get("node")?.as_str()?.to_owned();
+            let ops = v.get("ops")?.as_array()?.clone();
+            Some(Command::SketchOps { node, ops })
+        }) {
+            Some(command) => command,
+            None => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    "{\"ok\":false,\"error\":\"expected {node, ops: [...]}\"}",
+                );
+                return;
+            }
+        },
+        "/batch" => match serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("ops").and_then(serde_json::Value::as_array).cloned())
+        {
+            Some(ops) => Command::Batch(ops),
+            None => {
+                let _ =
+                    respond(&mut stream, 400, "{\"ok\":false,\"error\":\"expected {ops: [...]}\"}");
+                return;
+            }
+        },
+        "/save" => match parse_json_object_body(&body).and_then(|v| optional_string(&v, "path")) {
+            Ok(path) => Command::Save(path.filter(|s| !s.trim().is_empty())),
+            Err(error) => {
+                let _ = respond(
+                    &mut stream,
+                    400,
+                    &format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        serde_json::to_string(&error)
+                            .unwrap_or_else(|_| "\"invalid save request\"".into())
                     ),
                 );
                 return;
@@ -488,7 +763,19 @@ mod tests {
         assert!(!Command::ScriptEditorState.changes_state());
         assert!(Command::SelectNode("u10".to_owned()).changes_state());
         assert!(Command::FitGraph.changes_state());
-        assert!(Command::Capture("shot.png".to_owned()).changes_state());
+        assert!(
+            Command::Capture {
+                path: "shot.png".to_owned(),
+                model_only: true,
+                view: None,
+                grid: None,
+                width: None,
+                height: None,
+                zoom: None,
+                overrides: crate::viewport::OffscreenViewOverrides::default(),
+            }
+            .changes_state()
+        );
         assert!(
             Command::CreateScriptNode {
                 name: None,

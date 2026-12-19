@@ -16,6 +16,38 @@ pub(crate) fn parse_look_color(values: &serde_json::Value) -> Result<[f64; 3], S
     Ok([channel(0..2)?, channel(2..4)?, channel(4..6)?])
 }
 
+/// Parse the `look` node's PBR material (`[roughness, metallic]`), clamped to
+/// `[0.045..=1.0]` and `[0.0..=1.0]`.
+///
+/// Returns `None` when `material` is `"custom"` (or omitted) and neither
+/// `roughness` nor `metallic` is explicitly set in `values`, so legacy `look`
+/// nodes that only specify `color` keep the viewport defaults.
+pub(crate) fn parse_look_material(values: &serde_json::Value) -> Option<[f32; 2]> {
+    let preset = nodecraft_node_contract::resolve_choice("look", values, "material");
+    let [roughness, metallic] = match preset.as_deref() {
+        Some("plastic") => [0.32, 0.0],
+        Some("matte") => [0.78, 0.0],
+        Some("painted") => [0.22, 0.08],
+        Some("anodized") => [0.28, 0.82],
+        Some("brushed_metal") => [0.30, 0.92],
+        Some("chrome") => [0.07, 0.98],
+        Some("rubber") => [0.88, 0.0],
+        _ => {
+            let has_roughness = values.get("roughness").is_some_and(|v| !v.is_null());
+            let has_metallic = values.get("metallic").is_some_and(|v| !v.is_null());
+            if !has_roughness && !has_metallic {
+                return None;
+            }
+            let roughness = nodecraft_node_contract::resolve_number("look", values, "roughness")
+                .unwrap_or(0.42);
+            let metallic =
+                nodecraft_node_contract::resolve_number("look", values, "metallic").unwrap_or(0.0);
+            [roughness, metallic]
+        }
+    };
+    Some([roughness.clamp(0.045, 1.0) as f32, metallic.clamp(0.0, 1.0) as f32])
+}
+
 pub(crate) fn apply_look_color(brep: &mut Brep, color: [f64; 3]) -> Result<(), String> {
     *brep = brep.with_uniform_color([color[0] as f32, color[1] as f32, color[2] as f32]);
     Ok(())

@@ -269,13 +269,23 @@ impl NodeCraftApp {
             != crate::viewport::SelectionMode::Object)
             .then_some(selected_eval.clone())
             .flatten();
-        let ghost_input = if self.face_pick_target.is_none()
-            && self.feature_overlay
-            && self.selected_nodes.len() == 1
-        {
-            selected_eval
-                .as_deref()
-                .and_then(|selected| feature_ghost_input(eval_document, selected))
+        let ghost_input = if self.face_pick_target.is_none() && self.feature_overlay {
+            let from_selected = if self.selected_nodes.len() == 1 {
+                selected_eval
+                    .as_deref()
+                    .and_then(|selected| feature_ghost_input(eval_document, selected))
+            } else {
+                None
+            };
+            from_selected.or_else(|| {
+                let target = evaluation_selection.as_deref()?;
+                let is_datum = eval_document
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == target)
+                    .is_some_and(|node| matches!(node.node_type.as_str(), "axis" | "plane"));
+                is_datum.then(|| feature_ghost_input(eval_document, target)).flatten()
+            })
         } else {
             None
         };
@@ -1626,6 +1636,7 @@ impl NodeCraftApp {
         // diagnostics for the current selection are merged on top.
         self.refresh_diagnostics();
         self.display_error = None;
+        self.sync_visible_datums();
         if let Some(binding) = binding {
             let display_target = map_eval_id_to_body(binding, &evaluation.target)
                 .unwrap_or_else(|| evaluation.target.clone());

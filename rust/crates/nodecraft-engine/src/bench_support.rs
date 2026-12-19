@@ -70,6 +70,7 @@ mod tests {
             id: "n0".to_owned(),
             node_type: "primitive".to_owned(),
             values: serde_json::json!({"primitiveType": "box"}),
+            expressions: Default::default(),
             suppressed: false,
             cache: Some(cached("k0")),
         }];
@@ -80,6 +81,7 @@ mod tests {
                 id: id.clone(),
                 node_type: "translate".to_owned(),
                 values: serde_json::json!({"x": 1.0}),
+                expressions: Default::default(),
                 suppressed: false,
                 cache: Some(cached(&format!("k{index}"))),
             });

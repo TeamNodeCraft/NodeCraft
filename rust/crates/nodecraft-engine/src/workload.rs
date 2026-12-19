@@ -172,6 +172,7 @@ mod tests {
             id: id.into(),
             node_type: node_type.into(),
             values: json!({}),
+            expressions: Default::default(),
             suppressed: false,
             cache: None,
         }

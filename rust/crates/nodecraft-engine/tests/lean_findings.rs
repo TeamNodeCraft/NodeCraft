@@ -20,6 +20,7 @@ fn node(id: &str, node_type: &str, values: serde_json::Value, suppressed: bool) 
         id: id.to_owned(),
         node_type: node_type.to_owned(),
         values,
+        expressions: Default::default(),
         suppressed,
         cache: Some(CacheState { key: Some(id.to_owned()), state: Some("cached".to_owned()) }),
     }

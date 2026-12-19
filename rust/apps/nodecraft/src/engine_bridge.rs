@@ -461,6 +461,7 @@ pub(crate) fn build_exact_request(
                 id: node.id.clone(),
                 node_type: node.node_type.clone(),
                 values: node.values.clone(),
+                expressions: node.expressions.clone(),
                 suppressed: node.suppressed,
                 cache: Some(CacheState {
                     key: hashes.get(&node.id).map(|hash| {

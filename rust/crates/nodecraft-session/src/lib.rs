@@ -141,6 +141,45 @@ pub struct GraphInterface {
     pub outputs: Vec<String>,
 }
 
+/// Visual backdrop frame that organizes nodes under a named, coloured area.
+/// Purely organizational — never affects CAD evaluation hashes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeGroup {
+    pub id: String,
+    #[serde(default = "default_group_name")]
+    pub name: String,
+    #[serde(default = "default_group_color")]
+    pub color: String,
+    #[serde(default)]
+    pub nodes: Vec<String>,
+    /// Fallback position and size used when the frame has no member nodes yet.
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default = "default_group_width")]
+    pub width: f64,
+    #[serde(default = "default_group_height")]
+    pub height: f64,
+}
+
+fn default_group_name() -> String {
+    "Frame".to_owned()
+}
+
+fn default_group_color() -> String {
+    "#3b82f6".to_owned()
+}
+
+fn default_group_width() -> f64 {
+    260.0
+}
+
+fn default_group_height() -> f64 {
+    180.0
+}
+
 /// One reusable graph inside a document. Root graphs and local subgraphs use
 /// the same representation; evaluation flattens them into one DAG.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +197,8 @@ pub struct GraphDefinition {
     pub nodes: Vec<GraphNode>,
     #[serde(default)]
     pub connections: Vec<GraphConnection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<NodeGroup>,
 }
 
 fn default_graph_kind() -> String {
@@ -193,6 +234,7 @@ fn default_root_definition() -> GraphDefinition {
         interface: GraphInterface::default(),
         nodes: Vec::new(),
         connections: Vec::new(),
+        groups: Vec::new(),
     }
 }
 
@@ -575,6 +617,15 @@ pub enum Command {
     },
     RemoveNode {
         id: String,
+    },
+    AddGroup {
+        group: NodeGroup,
+    },
+    RemoveGroup {
+        id: String,
+    },
+    SetGroup {
+        group: NodeGroup,
     },
 }
 
@@ -1440,6 +1491,12 @@ fn apply_one_command(
             }
             let node = document.nodes.remove(index);
             document.connections.retain(|link| &link.from != id && &link.to != id);
+            for group in &mut document.groups {
+                if group.nodes.iter().any(|member| member == id) {
+                    inverse.push(Command::SetGroup { group: group.clone() });
+                    group.nodes.retain(|member| member != id);
+                }
+            }
             inverse.push(Command::AddNode { node });
             for link in incident {
                 inverse.push(Command::Connect {
@@ -1449,6 +1506,41 @@ fn apply_one_command(
                     out: link.out,
                 });
             }
+            effects.changed = true;
+        }
+        Command::AddGroup { group } => {
+            if document.groups.iter().any(|item| item.id == group.id) {
+                return Err(SessionError::InvalidInput(format!(
+                    "Group {} already exists.",
+                    group.id
+                )));
+            }
+            let group_id = group.id.clone();
+            inverse.push(Command::RemoveGroup { id: group_id });
+            document.groups.push(group.clone());
+            effects.changed = true;
+        }
+        Command::RemoveGroup { id } => {
+            let Some(index) = document.groups.iter().position(|item| &item.id == id) else {
+                return Err(SessionError::InvalidInput(format!("Frame {id} does not exist.")));
+            };
+            let removed = document.groups.remove(index);
+            inverse.push(Command::AddGroup { group: removed });
+            effects.changed = true;
+        }
+        Command::SetGroup { group } => {
+            let Some(index) = document.groups.iter().position(|item| item.id == group.id) else {
+                return Err(SessionError::InvalidInput(format!(
+                    "Group {} does not exist.",
+                    group.id
+                )));
+            };
+            if document.groups[index] == *group {
+                return Ok(inverse);
+            }
+            let previous = document.groups[index].clone();
+            inverse.push(Command::SetGroup { group: previous });
+            document.groups[index] = group.clone();
             effects.changed = true;
         }
     }
@@ -1642,6 +1734,7 @@ mod tests {
                     },
                 ],
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -1829,6 +1922,7 @@ mod transaction_tests {
                 nodes: vec![node("a"), node("b")],
                 connections: vec![],
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -1881,6 +1975,7 @@ mod transaction_tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let json = serde_json::to_string(&document).expect("serialize");
         let reloaded: GraphDocument = serde_json::from_str(&json).expect("deserialize");
@@ -1901,6 +1996,7 @@ mod transaction_tests {
             interface: GraphInterface::default(),
             nodes: Vec::new(),
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         document.definitions.push(definition.clone());
         document.definitions.push(definition);
@@ -1913,6 +2009,7 @@ mod transaction_tests {
             interface: GraphInterface::default(),
             nodes: Vec::new(),
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         let mut second = first.clone();
         second.id = "two".into();
@@ -1932,6 +2029,7 @@ mod transaction_tests {
             interface: GraphInterface::default(),
             nodes: Vec::new(),
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         document.definitions.push(crate::GraphDefinition {
             id: "outer".into(),
@@ -1940,6 +2038,7 @@ mod transaction_tests {
             interface: GraphInterface::default(),
             nodes: Vec::new(),
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let mut session = Session::new(document);
         let colliding = crate::GraphDefinition {
@@ -1949,6 +2048,7 @@ mod transaction_tests {
             interface: GraphInterface::default(),
             nodes: Vec::new(),
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         session
             .apply_definition_commands(
@@ -1986,6 +2086,7 @@ mod transaction_tests {
             interface: GraphInterface::default(),
             nodes: Vec::new(),
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let mut session = Session::new(document);
         let inner = crate::GraphDefinition {
@@ -2003,6 +2104,7 @@ mod transaction_tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         session
             .apply_definition_commands(
@@ -2048,6 +2150,7 @@ mod transaction_tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let mut session = Session::new(document);
         session
@@ -2100,6 +2203,7 @@ mod transaction_tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let mut session = Session::new(document);
         session
@@ -2144,6 +2248,7 @@ mod transaction_tests {
             interface: GraphInterface::default(),
             nodes: Vec::new(),
             connections: Vec::new(),
+            groups: Vec::new(),
         };
         session.apply_commands(&[Command::AddDefinition { definition }]).expect("add definition");
         assert!(session.document().definition("feature").is_some());
@@ -2236,6 +2341,7 @@ mod transaction_tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let mut session = Session::new(document);
         session
@@ -2340,6 +2446,7 @@ mod transaction_tests {
                 y: 0.0,
             }],
             connections: Vec::new(),
+            groups: Vec::new(),
         });
         let mut session = Session::new(document.clone());
         let before = session.document().node_hashes().unwrap()["g"];
@@ -2571,6 +2678,7 @@ mod transaction_tests {
                 }],
                 connections: Vec::new(),
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -2640,6 +2748,7 @@ mod transaction_tests {
                 ],
                 connections: Vec::new(),
                 interface: GraphInterface::default(),
+                groups: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),

@@ -19,10 +19,16 @@ mod file_dialog;
 #[cfg(feature = "gpu-viewport")]
 mod gpu_backdrop;
 #[cfg(feature = "gpu-viewport")]
+mod gpu_ibl;
+#[cfg(feature = "gpu-viewport")]
 mod gpu_pick;
 #[cfg(feature = "gpu-viewport")]
 mod gpu_plan;
 mod gpu_profiler;
+#[cfg(feature = "gpu-viewport")]
+mod gpu_section;
+#[cfg(feature = "gpu-viewport")]
+mod gpu_ssao;
 #[cfg(feature = "gpu-viewport")]
 mod gpu_viewport;
 mod hover;
