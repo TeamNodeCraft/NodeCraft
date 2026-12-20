@@ -834,7 +834,7 @@ impl SketchGui {
                                     });
                                     let mut sides_f = self.polygon_sides as f64;
                                     let sides_id = egui::Id::new("sketch-polygon-sides");
-                                    let resp = ui.add(
+                                    let mut resp = ui.add(
                                         crate::expression_input::number_drag(
                                             ui,
                                             &mut sides_f,
@@ -845,6 +845,15 @@ impl SketchGui {
                                             None,
                                         )
                                         .range(3.0..=64.0),
+                                    );
+                                    crate::widgets::locked_number_drag(
+                                        ui,
+                                        &mut resp,
+                                        &mut sides_f,
+                                        1.0,
+                                        0,
+                                        Some(3.0),
+                                        Some(64.0),
                                     );
                                     crate::expression_input::remember_rect(sides_id, resp.rect);
                                     self.polygon_sides = (sides_f.round() as usize).clamp(3, 64);
@@ -906,7 +915,7 @@ impl SketchGui {
                                             .color(theme.with_alpha(theme.muted, 190)),
                                     );
                                     let radius_id = egui::Id::new("sketch-fillet-radius");
-                                    let response = ui.add(
+                                    let mut response = ui.add(
                                         crate::expression_input::number_drag(
                                             ui,
                                             &mut self.fillet_radius,
@@ -917,6 +926,15 @@ impl SketchGui {
                                             None,
                                         )
                                         .range(0.01..=10_000.0),
+                                    );
+                                    crate::widgets::locked_number_drag(
+                                        ui,
+                                        &mut response,
+                                        &mut self.fillet_radius,
+                                        0.1,
+                                        2,
+                                        Some(0.01),
+                                        Some(10_000.0),
                                     );
                                     crate::expression_input::remember_rect(radius_id, response.rect);
                                     let ready = self.selected_curves.len() == 2;
@@ -1680,7 +1698,16 @@ impl SketchGui {
                     if let Some(lo) = min {
                         drag = drag.range(lo..=1.0e6);
                     }
-                    let resp = ui.add(drag);
+                    let mut resp = ui.add(drag);
+                    crate::widgets::locked_number_drag(
+                        ui,
+                        &mut resp,
+                        value,
+                        0.1,
+                        2,
+                        min,
+                        min.map(|_| 1.0e6),
+                    );
                     crate::expression_input::remember_rect(id, resp.rect);
                     if resp.changed() {
                         changed = true;

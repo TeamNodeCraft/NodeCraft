@@ -97,65 +97,64 @@ pub fn blend_brep_with_session(
                 return Err(BlendError::unsupported("fillet G3", "G3 fillet is not exposed yet"));
             }
         },
-        EdgeMode::Chamfer => match treatment.chamfer_type {
-            ChamferType::Equal => {
-                let chamfer_corner = if treatment.chamfer_facet {
-                    ChamferCorner::Facet
-                } else {
-                    ChamferCorner::Mitre
-                };
-                (
+        EdgeMode::Chamfer => {
+            let chamfer_corner =
+                if treatment.chamfer_facet { ChamferCorner::Facet } else { ChamferCorner::Mitre };
+            let chamfer_opts = BlendOptions { chamfer_corner, ..BlendOptions::default() };
+            match treatment.chamfer_type {
+                ChamferType::Equal => (
                     vec![BlendAsk {
                         edges: edge_ids,
                         size: Size::Chamfer(Chamfer::Equal(len)),
                         section: Section::Chord,
                     }],
-                    BlendOptions { chamfer_corner, ..BlendOptions::default() },
+                    chamfer_opts,
                     BlendFaceKind::Chamfer,
-                )
-            }
-            ChamferType::TwoDistance | ChamferType::DistanceAngle => {
-                let dir = Vec3::new(0.0, 0.0, 1.0);
-                let stop = cancel::current_stop();
-                let mut budget = Budget::unlimited();
-                let mut asks = Vec::with_capacity(edge_ids.len());
-                for &edge in &edge_ids {
-                    let pair =
-                        scx_blend::edge_faces_along(brep.inner(), edge, dir, &mut budget, &stop)
-                            .map_err(|error| {
-                                map_session_error(map_scx_error(
-                                    OpKind::Blend,
-                                    error.kind(),
-                                    &error,
-                                ))
-                            })?;
-                    let leaning = if pair[0].1 >= pair[1].1 { pair[0].0 } else { pair[1].0 };
-                    let other = if leaning == pair[0].0 { pair[1].0 } else { pair[0].0 };
-                    let along = if treatment.flip { other } else { leaning };
-                    let chamfer = match treatment.chamfer_type {
-                        ChamferType::TwoDistance => Chamfer::Distances {
-                            first: len,
-                            second: Length::from_mm(
-                                treatment.distance2.unwrap_or(treatment.length),
-                            ),
-                            along,
-                        },
-                        ChamferType::DistanceAngle => Chamfer::DistanceAngle {
-                            distance: len,
-                            angle: treatment.angle.unwrap_or(45.0).to_radians(),
-                            along,
-                        },
-                        ChamferType::Equal => unreachable!(),
-                    };
-                    asks.push(BlendAsk {
-                        edges: vec![edge],
-                        size: Size::Chamfer(chamfer),
-                        section: Section::Chord,
-                    });
+                ),
+                ChamferType::TwoDistance | ChamferType::DistanceAngle => {
+                    let dir = Vec3::new(0.0, 0.0, 1.0);
+                    let stop = cancel::current_stop();
+                    let mut budget = Budget::unlimited();
+                    let mut asks = Vec::with_capacity(edge_ids.len());
+                    for &edge in &edge_ids {
+                        let pair = scx_blend::edge_faces_along(
+                            brep.inner(),
+                            edge,
+                            dir,
+                            &mut budget,
+                            &stop,
+                        )
+                        .map_err(|error| {
+                            map_session_error(map_scx_error(OpKind::Blend, error.kind(), &error))
+                        })?;
+                        let leaning = if pair[0].1 >= pair[1].1 { pair[0].0 } else { pair[1].0 };
+                        let other = if leaning == pair[0].0 { pair[1].0 } else { pair[0].0 };
+                        let along = if treatment.flip { other } else { leaning };
+                        let chamfer = match treatment.chamfer_type {
+                            ChamferType::TwoDistance => Chamfer::Distances {
+                                first: len,
+                                second: Length::from_mm(
+                                    treatment.distance2.unwrap_or(treatment.length),
+                                ),
+                                along,
+                            },
+                            ChamferType::DistanceAngle => Chamfer::DistanceAngle {
+                                distance: len,
+                                angle: treatment.angle.unwrap_or(45.0).to_radians(),
+                                along,
+                            },
+                            ChamferType::Equal => unreachable!(),
+                        };
+                        asks.push(BlendAsk {
+                            edges: vec![edge],
+                            size: Size::Chamfer(chamfer),
+                            section: Section::Chord,
+                        });
+                    }
+                    (asks, chamfer_opts, BlendFaceKind::Chamfer)
                 }
-                (asks, BlendOptions::default(), BlendFaceKind::Chamfer)
             }
-        },
+        }
     };
 
     let blended = session

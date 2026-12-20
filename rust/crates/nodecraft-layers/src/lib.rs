@@ -10,8 +10,10 @@ use scx_brep::EdgeId;
 use scx_brep::op::Scratch;
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
+use scx_num::cert::Proofs;
+use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_tess::{MeshTolerance as ScxMeshTolerance, TessSpec};
+use scx_tess::{MeshTolerance as ScxMeshTolerance, SizeField, TessSpec};
 
 /// Test-visible proof that LOD bounds do not tessellate.
 pub mod plan_stats {
@@ -265,18 +267,180 @@ fn brep_extent(brep: &Brep) -> f64 {
     }
 }
 
+/// Quantize a strictly positive finite float onto a logarithmic grid.
+fn quantize_positive_log(value: f64, steps_per_octave: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 1.0;
+    }
+    let exp = (value.log2() * steps_per_octave).round() / steps_per_octave;
+    let q = 2.0_f64.powf(exp);
+    if q.is_finite() && q > 0.0 { q } else { value }
+}
+
+/// Cache-keyable specification for a camera-distance spatial [`SizeField`].
+///
+/// The camera eye is stored in **body-local** space and quantized to a
+/// power-of-two step size so small camera nudges hit plan caches instead of
+/// re-tessellating. At each body-local point `p`, the target edge length is
+/// `distance(p, eye) * world_per_px_at_unit_depth * target_edge_px`. When that
+/// target is strictly below `max_edge_mm`, the field requests
+/// `target.max(min_edge_mm)`; otherwise it returns `None` so the coarser base
+/// chord governs the far portion of the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SpatialFieldSpec {
+    eye_bucket: [i64; 3],
+    eye_step_bits: u64,
+    world_per_px_at_unit_depth_bits: u64,
+    target_edge_px_bits: u64,
+    min_edge_mm_bits: u64,
+    max_edge_mm_bits: u64,
+}
+
+impl SpatialFieldSpec {
+    /// Build a quantized, cache-stable spatial size field specification.
+    ///
+    /// Returns `None` if any required input is non-finite or non-positive, or
+    /// if `max_edge_mm <= min_edge_mm` after sanitization.
+    #[must_use]
+    pub fn quantized(
+        local_eye: [f64; 3],
+        eye_step_mm: f64,
+        world_per_px_at_unit_depth: f64,
+        target_edge_px: f64,
+        min_edge_mm: f64,
+        max_edge_mm: f64,
+    ) -> Option<Self> {
+        if !local_eye.iter().all(|v| v.is_finite())
+            || !eye_step_mm.is_finite()
+            || eye_step_mm <= 0.0
+            || !world_per_px_at_unit_depth.is_finite()
+            || world_per_px_at_unit_depth <= 0.0
+            || !target_edge_px.is_finite()
+            || target_edge_px <= 0.0
+            || !min_edge_mm.is_finite()
+            || min_edge_mm <= 0.0
+            || !max_edge_mm.is_finite()
+            || max_edge_mm <= 0.0
+        {
+            return None;
+        }
+        // Quantize step size to exact powers of two so small camera moves that
+        // slightly shift near_depth keep the exact same bucket grid.
+        let step = quantize_positive_log(eye_step_mm.max(1.0e-3), 1.0);
+        let bucket = |coord: f64| -> Option<i64> {
+            let scaled = (coord / step).round();
+            if scaled.is_finite() && scaled >= i64::MIN as f64 && scaled <= i64::MAX as f64 {
+                Some(scaled as i64)
+            } else {
+                None
+            }
+        };
+        let eye_bucket = [bucket(local_eye[0])?, bucket(local_eye[1])?, bucket(local_eye[2])?];
+        let wpp = quantize_positive_log(world_per_px_at_unit_depth, 4.0);
+        let target_px = quantize_positive_log(target_edge_px, 4.0);
+        let min_mm = quantize_positive_log(min_edge_mm, 4.0);
+        let max_mm = quantize_positive_log(max_edge_mm, 4.0);
+        if max_mm <= min_mm {
+            return None;
+        }
+        Some(Self {
+            eye_bucket,
+            eye_step_bits: step.to_bits(),
+            world_per_px_at_unit_depth_bits: wpp.to_bits(),
+            target_edge_px_bits: target_px.to_bits(),
+            min_edge_mm_bits: min_mm.to_bits(),
+            max_edge_mm_bits: max_mm.to_bits(),
+        })
+    }
+
+    /// Quantized body-local camera eye position (mm).
+    #[must_use]
+    pub fn eye(&self) -> [f64; 3] {
+        let step = self.eye_step_mm();
+        [
+            self.eye_bucket[0] as f64 * step,
+            self.eye_bucket[1] as f64 * step,
+            self.eye_bucket[2] as f64 * step,
+        ]
+    }
+
+    /// Quantization step used for `eye` (mm).
+    #[must_use]
+    pub fn eye_step_mm(&self) -> f64 {
+        f64::from_bits(self.eye_step_bits)
+    }
+
+    /// Physical pixel size in world/local units at unit depth.
+    #[must_use]
+    pub fn world_per_px_at_unit_depth(&self) -> f64 {
+        f64::from_bits(self.world_per_px_at_unit_depth_bits)
+    }
+
+    /// Target maximum segment/triangle edge length in physical pixels.
+    #[must_use]
+    pub fn target_edge_px(&self) -> f64 {
+        f64::from_bits(self.target_edge_px_bits)
+    }
+
+    /// Lower bound on requested edge length (mm).
+    #[must_use]
+    pub fn min_edge_mm(&self) -> f64 {
+        f64::from_bits(self.min_edge_mm_bits)
+    }
+
+    /// Cutoff above which the field returns `None` and lets the base chord govern (mm).
+    #[must_use]
+    pub fn max_edge_mm(&self) -> f64 {
+        f64::from_bits(self.max_edge_mm_bits)
+    }
+
+    /// Requested edge length at body-local point `p` (mm), or `None` far away.
+    #[must_use]
+    pub fn target_edge_at(&self, p: Point3) -> Option<f64> {
+        let eye = self.eye();
+        let dx = p.x - eye[0];
+        let dy = p.y - eye[1];
+        let dz = p.z - eye[2];
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        let target = distance * self.world_per_px_at_unit_depth() * self.target_edge_px();
+        if !target.is_finite() || target >= self.max_edge_mm() {
+            None
+        } else {
+            Some(target.max(self.min_edge_mm()))
+        }
+    }
+
+    /// Build the [`SizeField`] consumed by `scx_tess::TessSpec::with_size_field`.
+    #[must_use]
+    pub fn to_size_field(&self) -> SizeField {
+        let spec = *self;
+        SizeField::new(move |p| spec.target_edge_at(p).map(Length::from_mm))
+    }
+}
+
 fn tess_spec_for(
     brep: &Brep,
     tolerance: f64,
     preview_detail: Option<u8>,
+    size_field: Option<&SpatialFieldSpec>,
+    display_angle: bool,
 ) -> Result<TessSpec, String> {
     let size = brep_extent(brep);
     let chord = match preview_detail {
         None => tolerance.max(1.0e-5),
         Some(detail) => (size / (12.0 * 2.0_f64.powi(i32::from(detail.min(8))))).max(1.0e-5),
     };
-    let tol = ScxMeshTolerance::chord(chord);
-    scx_tess::spec_for(&tol, brep.inner()).map_err(|error| format!("tessellation spec: {error}"))
+    let tol = if display_angle {
+        ScxMeshTolerance::display(chord)
+    } else {
+        ScxMeshTolerance::chord(chord)
+    };
+    let spec = scx_tess::spec_for(&tol, brep.inner())
+        .map_err(|error| format!("tessellation spec: {error}"))?;
+    Ok(match size_field {
+        Some(field) => spec.with_size_field(field.to_size_field()),
+        None => spec,
+    })
 }
 
 /// Detect whether an `scx` edge is a seam edge (appears twice in the same face).
@@ -440,6 +604,8 @@ fn build_plan_from_scx(
         delaunay_faces: planned.curved,
         unmeshed_faces,
         lenient_faces: planned.lenient.len(),
+        over_tolerance_faces: planned.over_chord.len(),
+        unsampled_edges: planned.unsampled_edges.len(),
         averaged_poles: planned.averaged_poles.len(),
         diagnostics,
         ..TessStats::default()
@@ -449,48 +615,102 @@ fn build_plan_from_scx(
     (data, proto)
 }
 
-/// Plan an `scx` B-rep for GPU display without extra CPU work.
+/// Plan an `scx` B-rep for GPU display using sampled display proofs without
+/// extra CPU work.
 pub fn plan_kernel(
     brep: &Brep,
     tolerance: f64,
     preview_detail: Option<u8>,
 ) -> Result<TessPlanData, String> {
+    plan_kernel_with(brep, tolerance, preview_detail, None)
+}
+
+/// Plan an `scx` B-rep for GPU display with a coarse base chord plus a
+/// camera-distance spatial [`SizeField`].
+pub fn plan_kernel_spatial(
+    brep: &Brep,
+    base_chord: f64,
+    field: &SpatialFieldSpec,
+) -> Result<TessPlanData, String> {
+    plan_kernel_with(brep, base_chord, None, Some(field))
+}
+
+fn plan_kernel_with(
+    brep: &Brep,
+    tolerance: f64,
+    preview_detail: Option<u8>,
+    size_field: Option<&SpatialFieldSpec>,
+) -> Result<TessPlanData, String> {
     plan_stats::note();
-    let spec = tess_spec_for(brep, tolerance, preview_detail)?;
+    let spec = tess_spec_for(brep, tolerance, preview_detail, size_field, true)?;
     let mut budget = Budget::unlimited();
     let stop = Stop::new();
-    let (mesh, planned) = scx_tess::plan(brep.inner(), &spec, &mut budget, &stop)
-        .map_err(|error| format!("tessellation plan: {error}"))?;
-    let (data, _) = build_plan_from_scx(brep, &mesh, &planned);
+    let (scx_plan, planned) =
+        scx_tess::display_plan(brep.inner(), &spec, Proofs::Sample, &mut budget, &stop)
+            .map_err(|error| format!("tessellation plan: {error}"))?;
+    let (data, _) = build_plan_from_scx(brep, &scx_plan.mesh, &planned);
     Ok(data)
 }
 
-/// Tessellate an `scx` B-rep into a protocol mesh + GPU plan.
+/// Tessellate an `scx` B-rep into a display protocol mesh + GPU plan using
+/// sampled display proofs.
 pub fn tessellate_kernel(brep: &Brep, tolerance: f64) -> Result<TessDisplay, String> {
-    tessellate_kernel_with(brep, tolerance, None)
+    tessellate_kernel_with(brep, tolerance, None, None)
 }
 
-/// Tessellate an `scx` B-rep at preview density.
+/// Tessellate an `scx` B-rep at preview density using sampled display proofs.
 pub fn tessellate_kernel_preview(brep: &Brep, detail: u8) -> Result<TessDisplay, String> {
-    tessellate_kernel_with(brep, 0.05, Some(detail))
+    tessellate_kernel_with(brep, 0.05, Some(detail), None)
+}
+
+/// Tessellate an `scx` B-rep into a display mesh + GPU plan with a coarse base
+/// chord plus a camera-distance spatial [`SizeField`].
+pub fn tessellate_kernel_spatial(
+    brep: &Brep,
+    base_chord: f64,
+    field: &SpatialFieldSpec,
+) -> Result<TessDisplay, String> {
+    tessellate_kernel_with(brep, base_chord, None, Some(field))
+}
+
+/// Tessellate an `scx` B-rep with full chord proofs (for export, mass, or
+/// geometric checks). Never uses sampled display proofs.
+pub fn tessellate_for_export(brep: &Brep, tolerance: f64) -> Result<TessDisplay, String> {
+    plan_stats::note();
+    let spec = tess_spec_for(brep, tolerance, None, None, false)?;
+    let mut budget = Budget::unlimited();
+    let stop = Stop::new();
+    let (mesh, planned) = scx_tess::plan(brep.inner(), &spec, &mut budget, &stop)
+        .map_err(|error| format!("export tessellation: {error}"))?;
+    Ok(tess_display_from_scx(brep, &mesh, &planned))
 }
 
 fn tessellate_kernel_with(
     brep: &Brep,
     tolerance: f64,
     preview_detail: Option<u8>,
+    size_field: Option<&SpatialFieldSpec>,
 ) -> Result<TessDisplay, String> {
     plan_stats::note();
-    let spec = tess_spec_for(brep, tolerance, preview_detail)?;
+    let spec = tess_spec_for(brep, tolerance, preview_detail, size_field, true)?;
     let mut budget = Budget::unlimited();
     let stop = Stop::new();
-    let (mesh, planned) = scx_tess::plan(brep.inner(), &spec, &mut budget, &stop)
-        .map_err(|error| format!("tessellation: {error}"))?;
-    let (data, proto) = build_plan_from_scx(brep, &mesh, &planned);
+    let (scx_plan, planned) =
+        scx_tess::display_plan(brep.inner(), &spec, Proofs::Sample, &mut budget, &stop)
+            .map_err(|error| format!("tessellation: {error}"))?;
+    Ok(tess_display_from_scx(brep, &scx_plan.mesh, &planned))
+}
+
+fn tess_display_from_scx(
+    brep: &Brep,
+    mesh: &scx_tess::Mesh,
+    planned: &scx_tess::PlanStats,
+) -> TessDisplay {
+    let (data, proto) = build_plan_from_scx(brep, mesh, planned);
     let seam_edges = data.edge_classes.iter().map(|c| c.is_seam()).collect();
     let smooth_edges = data.edge_classes.iter().map(|c| c.is_smooth()).collect();
     let sharp_edges = vec![false; data.edge_classes.len()];
-    Ok(TessDisplay {
+    TessDisplay {
         plan: data.plan,
         mesh: proto,
         edge_polylines: data.edge_polylines,
@@ -500,7 +720,7 @@ fn tessellate_kernel_with(
         edge_classes: data.edge_classes,
         stats: data.stats,
         plan_edge_ids: data.plan_edge_ids,
-    })
+    }
 }
 
 /// Recover the class of each plan edge from a protocol mesh's B-rep edges.
@@ -642,5 +862,156 @@ mod tests {
 
         let vol = kernel_volume(&brep).expect("volume");
         assert!((vol - 1000.0).abs() < 1.0e-3, "{vol}");
+    }
+
+    #[test]
+    fn display_plan_sampled_produces_valid_faces_edges_and_normals() {
+        let made = with_cx(|cx| {
+            scx_make::cylinder(&Frame::WORLD, Length::from_mm(10.0), Length::from_mm(40.0), cx)
+        })
+        .expect("cylinder");
+        let brep = Brep::new(made.body);
+
+        let data = plan_kernel(&brep, 0.05, None).expect("display plan");
+        assert_eq!(data.plan.faces.len(), 3, "cylinder has 2 caps + 1 wall");
+        assert!(!data.plan.edges.is_empty());
+        assert_eq!(data.plan.edges.len(), data.edge_classes.len());
+        assert_eq!(data.plan.edges.len(), data.plan_edge_ids.len());
+        for face in &data.plan.faces {
+            assert_eq!(face.positions.len(), face.normals.len());
+            assert!(!face.triangles.is_empty());
+            for n in &face.normals {
+                let len = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt();
+                assert!((len - 1.0).abs() < 1.0e-3, "non-unit normal length {len}");
+            }
+            for &[a, b, c] in &face.triangles {
+                assert!((a as usize) < face.positions.len());
+                assert!((b as usize) < face.positions.len());
+                assert!((c as usize) < face.positions.len());
+            }
+        }
+    }
+
+    #[test]
+    fn export_path_uses_proved_plan() {
+        let made = with_cx(|cx| {
+            scx_make::cylinder(&Frame::WORLD, Length::from_mm(10.0), Length::from_mm(40.0), cx)
+        })
+        .expect("cylinder");
+        let brep = Brep::new(made.body);
+        let export = tessellate_for_export(&brep, 0.05).expect("proved export");
+        assert_eq!(export.plan.faces.len(), 3);
+        assert!(!export.mesh.faces.is_empty());
+        assert!(export.stats.unmeshed_faces.is_empty());
+    }
+
+    #[test]
+    fn spatial_field_spec_quantizes_small_camera_nudges() {
+        let base = SpatialFieldSpec::quantized([0.0, -40.0, 10.0], 4.0, 0.0012, 24.0, 1.0, 10.0)
+            .expect("spatial field");
+        let nudged =
+            SpatialFieldSpec::quantized([0.2, -40.4, 10.3], 4.2, 0.00125, 24.5, 1.02, 10.1)
+                .expect("nudged spatial field");
+        assert_eq!(base, nudged, "small camera nudges must quantize to the same cache key");
+        assert!(base.target_edge_at(Point3::new(0.0, 0.0, 10.0)).is_some());
+        assert!(base.target_edge_at(Point3::new(0.0, 0.0, 500.0)).is_none());
+    }
+
+    fn count_tris_near_and_far(plan: &tess::TessPlan, split_z: f64) -> (usize, usize) {
+        let mut near = 0usize;
+        let mut far = 0usize;
+        for face in &plan.faces {
+            for &[a, b, c] in &face.triangles {
+                let z = (face.positions[a as usize].z
+                    + face.positions[b as usize].z
+                    + face.positions[c as usize].z)
+                    / 3.0;
+                if z < split_z {
+                    near += 1;
+                } else {
+                    far += 1;
+                }
+            }
+        }
+        (near, far)
+    }
+
+    #[test]
+    fn spatial_size_field_refines_near_end_of_long_cylinder_and_box() {
+        let cyl = with_cx(|cx| {
+            scx_make::cylinder(&Frame::WORLD, Length::from_mm(10.0), Length::from_mm(500.0), cx)
+        })
+        .expect("long cylinder");
+        let cyl_brep = Brep::new(cyl.body);
+
+        let long_box = with_cx(|cx| {
+            scx_make::block(
+                &Frame::WORLD,
+                [Length::from_mm(20.0), Length::from_mm(20.0), Length::from_mm(500.0)],
+                cx,
+            )
+        })
+        .expect("long box");
+        let box_brep = Brep::new(long_box.body);
+
+        // Camera near z=0 looking down +Z across a 500 mm body.
+        let field = SpatialFieldSpec::quantized(
+            [0.0, -40.0, 10.0],
+            4.0,
+            2.0 * (std::f64::consts::FRAC_PI_3 * 0.5).tan() / 800.0,
+            64.0,
+            1.5,
+            12.0,
+        )
+        .expect("spatial field");
+
+        let cyl_uniform_coarse = plan_kernel(&cyl_brep, 0.8, None).expect("uniform coarse");
+        let cyl_spatial = plan_kernel_spatial(&cyl_brep, 0.8, &field).expect("spatial cylinder");
+        let (cyl_near, cyl_far) = count_tris_near_and_far(&cyl_spatial.plan, 250.0);
+        assert!(
+            cyl_near > cyl_far * 2,
+            "cylinder near triangles ({cyl_near}) must significantly exceed far triangles ({cyl_far})"
+        );
+        assert!(
+            cyl_spatial.plan.vertex_count() < 10_000,
+            "cylinder spatial vertex count exploded: {}",
+            cyl_spatial.plan.vertex_count()
+        );
+        assert!(
+            cyl_spatial.plan.vertex_count() > cyl_uniform_coarse.plan.vertex_count(),
+            "spatial cylinder should add detail over uniform coarse base"
+        );
+
+        let box_spatial = plan_kernel_spatial(&box_brep, 0.8, &field).expect("spatial box");
+        let (box_near, box_far) = count_tris_near_and_far(&box_spatial.plan, 250.0);
+        assert!(
+            box_near > box_far * 2,
+            "box near triangles ({box_near}) must significantly exceed far triangles ({box_far})"
+        );
+        assert!(
+            box_spatial.plan.vertex_count() < 10_000,
+            "box spatial vertex count exploded: {}",
+            box_spatial.plan.vertex_count()
+        );
+    }
+
+    #[test]
+    fn display_plan_keeps_small_holes_circular_at_coarse_chord() {
+        // A small R=2.0 mm cylinder (bolt-hole scale) tessellated at a coarse
+        // display chord (0.4 mm, typical when the whole model is small on screen)
+        // must still get >= 18 segments via `MeshTolerance::display`'s 20° angle
+        // bound instead of collapsing into an octagon.
+        let cyl = with_cx(|cx| {
+            scx_make::cylinder(&Frame::WORLD, Length::from_mm(2.0), Length::from_mm(10.0), cx)
+        })
+        .expect("small cylinder");
+        let brep = Brep::new(cyl.body);
+        let planned = plan_kernel(&brep, 0.4, None).expect("display plan");
+        let max_edge_segments =
+            planned.plan.edges.iter().map(|e| e.len().saturating_sub(1)).max().unwrap_or(0);
+        assert!(
+            max_edge_segments >= 18,
+            "small hole/cylinder at coarse display chord collapsed to {max_edge_segments} segments"
+        );
     }
 }

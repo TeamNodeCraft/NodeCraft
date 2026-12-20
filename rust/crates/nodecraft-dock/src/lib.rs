@@ -209,10 +209,11 @@ pub fn icon_button(
         style.icon
     };
     let colour = format!("#{:02x}{:02x}{:02x}", tint.r(), tint.g(), tint.b());
+    let colour_key = format!("{:02x}{:02x}{:02x}", tint.r(), tint.g(), tint.b());
     let svg = tint_svg(item.icon, &colour);
     let image = egui::Image::from_bytes(
         format!(
-            "bytes://tool-dock-{}-{}.svg",
+            "bytes://tool-dock-{}-{}-{}.svg",
             item.icon_name,
             if item.active {
                 "active"
@@ -220,7 +221,8 @@ pub fn icon_button(
                 "hover"
             } else {
                 "idle"
-            }
+            },
+            colour_key,
         ),
         svg.into_bytes(),
     )
@@ -240,8 +242,11 @@ fn tint_svg(source: &[u8], colour: &str) -> String {
         .replace("#212121", colour)
         .replace("#b4b4b4", colour)
         .replace("#d8d8dc", colour);
-    if let Some(root_end) = svg.find('>') {
-        let root = &svg[..root_end];
+    if let Some(svg_start) = svg.find("<svg")
+        && let Some(rel_end) = svg[svg_start..].find('>')
+    {
+        let root_end = svg_start + rel_end;
+        let root = &svg[svg_start..root_end];
         if !root.contains("fill=") && !root.contains("stroke=") {
             svg.insert_str(root_end, &format!(" fill=\"{colour}\""));
         }
@@ -284,5 +289,13 @@ mod tests {
         let item = DockItem::new("Box", "box", &[]);
         assert!(!item.active);
         assert!(item.active(true).active);
+    }
+
+    #[test]
+    fn tint_svg_targets_svg_root_after_xml_prolog() {
+        let source = br#"<?xml version="1.0" encoding="UTF-8"?><svg viewBox="0 0 24 24"><path d="M0 0"/></svg>"#;
+        let tinted = tint_svg(source, "#abcdef");
+        assert!(tinted.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"), "{tinted}");
+        assert!(tinted.contains("<svg viewBox=\"0 0 24 24\" fill=\"#abcdef\">"), "{tinted}");
     }
 }

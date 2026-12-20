@@ -34,10 +34,11 @@ pub fn fix_names() -> Vec<&'static str> {
 }
 
 /// Compatibility shim for CLI/worker `--kernel-fixes` flag.
+///
+/// `scx` has no opt-in fix flags, so `document()` is unaffected and
+/// `PROFILE_GENERATION` does not need to bump.
 pub fn configure_experimental_fixes(enabled: bool) {
-    if EXPERIMENTAL_FIXES.swap(enabled, Ordering::Relaxed) != enabled {
-        PROFILE_GENERATION.fetch_add(1, Ordering::Relaxed);
-    }
+    EXPERIMENTAL_FIXES.store(enabled, Ordering::Relaxed);
 }
 
 /// Monotonic generation counter for cache keys.

@@ -328,7 +328,7 @@ fn spline_points(ui: &mut Ui, node: &GraphNode, output: &mut Output) -> Vec<Inde
                     _ => unreachable!("a spline point has three values"),
                 };
                 let expression_key = format!("points.{index}.{axis}");
-                let response = ui.add_sized(
+                let mut response = ui.add_sized(
                     [width, FIELD_ROW_HEIGHT],
                     crate::expression_input::number_drag(
                         ui,
@@ -341,6 +341,15 @@ fn spline_points(ui: &mut Ui, node: &GraphNode, output: &mut Output) -> Vec<Inde
                     )
                     .range(-10000.0..=10000.0)
                     .prefix(prefix),
+                );
+                crate::widgets::locked_number_drag(
+                    ui,
+                    &mut response,
+                    value,
+                    0.5,
+                    2,
+                    Some(-10000.0),
+                    Some(10000.0),
                 );
                 crate::expression_input::remember_rect(id, response.rect);
                 if let Some(expression) = crate::expression_input::take_expression_change(id) {
@@ -749,19 +758,23 @@ fn draw_choice(
     let selected = choices
         .iter()
         .find(|(candidate, _)| candidate.as_str() == value.as_str())
-        .map(|(_, label)| label.as_str())
-        .unwrap_or(value.as_str());
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| value.clone());
     let mut changed = false;
-    egui::ComboBox::from_id_salt(format!("inspector-{key}"))
-        .selected_text(selected)
-        .width(width)
-        .show_ui(ui, |ui| {
+    crate::widgets::choice_dropdown(
+        ui,
+        format!("inspector-{key}"),
+        selected,
+        width,
+        choices.len(),
+        |ui| {
             for (candidate, label) in choices {
                 if ui.selectable_value(value, candidate.clone(), label.as_str()).changed() {
                     changed = true;
                 }
             }
-        });
+        },
+    );
     changed
 }
 
@@ -827,7 +840,7 @@ fn draw_number(
         } else {
             2
         };
-        let entry = ui.add_sized(
+        let mut entry = ui.add_sized(
             [entry_width, button_size.y],
             crate::expression_input::number_drag(
                 ui,
@@ -839,6 +852,7 @@ fn draw_number(
                 stored_expression,
             ),
         );
+        crate::widgets::locked_number_drag(ui, &mut entry, number, step, decimals, min, max);
         crate::expression_input::remember_rect(id, entry.rect);
         if entry.changed() {
             clamp_number(number, min, max);

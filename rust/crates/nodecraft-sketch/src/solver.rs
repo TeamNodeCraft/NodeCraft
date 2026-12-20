@@ -59,6 +59,7 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
 
     // Allocate a CircleVar (sharing the existing centre PointVar + a radius Var)
     // for every Circle and Arc curve.
+    let mut constraint_map: Vec<Option<usize>> = Vec::new();
     let mut curve_circles: Vec<Option<(CircleVar, Var)>> = vec![None; sketch.curves.len()];
     for (idx, curve) in sketch.curves.iter().enumerate() {
         match curve.kind {
@@ -75,8 +76,12 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
                 let r0 = sketch.points[c].pos.dist(sketch.points[a].pos).max(1.0e-6);
                 start.push(r0);
                 let cv = CircleVar { centre: pt_vars[c], radius: radius_var };
-                let _ = sys.add(ScxConstraint::OnCircle { p: pt_vars[a], circle: cv });
-                let _ = sys.add(ScxConstraint::OnCircle { p: pt_vars[b], circle: cv });
+                if sys.add(ScxConstraint::OnCircle { p: pt_vars[a], circle: cv }).is_ok() {
+                    constraint_map.push(None);
+                }
+                if sys.add(ScxConstraint::OnCircle { p: pt_vars[b], circle: cv }).is_ok() {
+                    constraint_map.push(None);
+                }
                 curve_circles[idx] = Some((cv, radius_var));
             }
             _ => {}
@@ -105,7 +110,6 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
         }
     };
 
-    let mut constraint_map: Vec<Option<usize>> = Vec::new();
     let mut push_c = |sys: &mut System, scx_c: ScxConstraint, sketch_idx: usize| {
         if sys.add(scx_c).is_ok() {
             constraint_map.push(Some(sketch_idx));
@@ -262,7 +266,7 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
         Ok(solved) => {
             apply_values(sketch, &pt_vars, &curve_circles, &solved.values);
             SolveReport {
-                status: SolveStatus::Solved,
+                status: if dof == 0 { SolveStatus::Solved } else { SolveStatus::Underconstrained },
                 residual: solved.residual,
                 dof,
                 unmet: Vec::new(),
@@ -401,11 +405,35 @@ mod tests {
         sketch.add_constraint(ConstraintKind::Radius { c: c2, value: 8.0 }, None).unwrap();
 
         let report = solve(&mut sketch);
-        assert_eq!(report.status, SolveStatus::Solved);
+        assert_eq!(report.status, SolveStatus::Underconstrained);
+        assert_eq!(report.dof, 1);
         assert!(sketch.points[center2].pos.dist(Vec2::ZERO) < 1.0e-6);
         match sketch.curves[c2].kind {
             CurveKind::Circle { r, .. } => assert!((r - 8.0).abs() < 1.0e-6),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn arc_implicit_constraints_do_not_shift_unmet_indices() {
+        let mut sketch = Sketch::new();
+        let c = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let a = sketch.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+        sketch.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
+        let p0 = sketch.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+        let p1 = sketch.add_point(Vec2::new(30.0, 0.0), None).unwrap();
+        let l = sketch.add_line_pts(p0, p1, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: p0 }, None).unwrap(); // idx 0 (not in sys)
+        sketch.add_constraint(ConstraintKind::Fix { p: p1 }, None).unwrap(); // idx 1 (not in sys)
+        sketch.add_constraint(ConstraintKind::Length { l, value: 99.0 }, None).unwrap(); // idx 2 (inconsistent!)
+
+        let report = solve(&mut sketch);
+        assert_eq!(report.status, SolveStatus::Failed);
+        assert_eq!(
+            report.unmet,
+            vec![2],
+            "unmet index must point to the conflicting Length constraint (2), not shifted by arc OnCircle constraints"
+        );
     }
 }

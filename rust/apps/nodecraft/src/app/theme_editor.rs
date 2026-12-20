@@ -288,12 +288,24 @@ pub(super) fn theme_palette_row(
                                     .show_value(true),
                             )
                         } else {
-                            ui.add(
-                                egui::DragValue::new(&mut number)
-                                    .range(min..=max)
-                                    .speed(step)
+                            let mut value_f64 = f64::from(number);
+                            let mut resp = ui.add(
+                                egui::DragValue::new(&mut value_f64)
+                                    .range(f64::from(min)..=f64::from(max))
+                                    .speed(f64::from(step))
                                     .max_decimals(1),
-                            )
+                            );
+                            crate::widgets::locked_number_drag(
+                                ui,
+                                &mut resp,
+                                &mut value_f64,
+                                f64::from(step),
+                                1,
+                                Some(f64::from(min)),
+                                Some(f64::from(max)),
+                            );
+                            number = value_f64 as f32;
+                            resp
                         };
                         if response.changed() {
                             let _ = theme.set_number(entry.key, number);

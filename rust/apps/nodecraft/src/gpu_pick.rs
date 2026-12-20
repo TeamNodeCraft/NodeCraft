@@ -577,6 +577,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         for id in 1..=4 {
             let request = PickRequest {
@@ -698,6 +699,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         let request = PickRequest {
             id: 1,
@@ -854,6 +856,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         let mesh = test_box(&device, &queue);
         let mut pick_at = |picker: &mut PickRenderer, id: u64, point: [f32; 3]| {
@@ -952,6 +955,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         let request = PickRequest {
             id: 1,
@@ -1137,6 +1141,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         let mut model = crate::plan_math::identity_f32();
         model[3] = [0.3, 0.0, 0.0, 1.0];
@@ -1216,6 +1221,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: vp,
+            clip_plane: [0.0; 4],
         };
         let px = project_px(vp, [0.0, 0.75, 0.0], size);
         let request = PickRequest {
@@ -1281,6 +1287,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         let mut encoder =
             device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test") });
@@ -1377,6 +1384,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         let px = project_px(vp, [midpoint[0] as f32, midpoint[1] as f32, midpoint[2] as f32], size);
         let request = PickRequest {
@@ -1463,6 +1471,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: crate::plan_math::identity_f32(),
+            clip_plane: [0.0; 4],
         };
         let px = project_px(vp, [midpoint.x as f32, midpoint.y as f32, midpoint.z as f32], size);
         let mut frame = PickFrame {
@@ -1530,6 +1539,7 @@ struct U {
     eye: vec4<f32>,
     params: vec4<f32>,
     extra_model: mat4x4<f32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct In {
@@ -1539,13 +1549,28 @@ struct In {
     @location(5) model_2: vec4<f32>,
     @location(6) model_3: vec4<f32>,
 };
+struct Out {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+};
 @vertex
-fn vs(in: In) -> @builtin(position) vec4<f32> {
+fn vs(in: In) -> Out {
     let model = mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
-    return u.view_proj * u.extra_model * model * vec4<f32>(in.position, 1.0);
+    let world = u.extra_model * model * vec4<f32>(in.position, 1.0);
+    var out: Out;
+    out.position = u.view_proj * world;
+    out.world = world.xyz;
+    return out;
 }
 @fragment
-fn fs() -> @location(0) u32 { return 0u; }
+fn fs(in: Out) -> @location(0) u32 {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
+    return 0u;
+}
 "#;
 const FACE_ID_SHADER: &str = r#"
 struct U {
@@ -1554,6 +1579,7 @@ struct U {
     eye: vec4<f32>,
     params: vec4<f32>,
     extra_model: mat4x4<f32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct In {
@@ -1567,17 +1593,27 @@ struct In {
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
+    @location(1) world: vec3<f32>,
 };
 @vertex
 fn vs(in: In) -> Out {
     let model = mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
+    let world = u.extra_model * model * vec4<f32>(in.position, 1.0);
     var out: Out;
-    out.position = u.view_proj * u.extra_model * model * vec4<f32>(in.position, 1.0);
+    out.position = u.view_proj * world;
     out.id = in.id;
+    out.world = world.xyz;
     return out;
 }
 @fragment
-fn fs(in: Out) -> @location(0) u32 { return in.id; }
+fn fs(in: Out) -> @location(0) u32 {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
+    return in.id;
+}
 "#;
 /// Plan faces share one instanced draw per plan, so the per-vertex face id
 /// carries the B-rep face and the multi-body flag, while the body index is a
@@ -1589,6 +1625,7 @@ struct U {
     eye: vec4<f32>,
     params: vec4<f32>,
     extra_model: mat4x4<f32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct In {
@@ -1603,12 +1640,14 @@ struct In {
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
+    @location(1) world: vec3<f32>,
 };
 @vertex
 fn vs(in: In) -> Out {
     let model = mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
+    let world = u.extra_model * model * vec4<f32>(in.position, 1.0);
     var out: Out;
-    out.position = u.view_proj * u.extra_model * model * vec4<f32>(in.position, 1.0);
+    out.position = u.view_proj * world;
     // The per-vertex id already has FACE_BASE and the multi-body flag set; the
     // body occupies the same bits `face_pick_id` encodes on the CPU. Bodies
     // past that field are not pickable, exactly as the CPU encoder refuses them.
@@ -1617,10 +1656,18 @@ fn vs(in: In) -> Out {
     } else {
         out.id = in.id | (in.body << 20u);
     }
+    out.world = world.xyz;
     return out;
 }
 @fragment
-fn fs(in: Out) -> @location(0) u32 { return in.id; }
+fn fs(in: Out) -> @location(0) u32 {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
+    return in.id;
+}
 "#;
 const EDGE_SHADER_BODY: &str = r#"
 struct U {
@@ -1629,6 +1676,7 @@ struct U {
     eye: vec4<f32>,
     params: vec4<f32>,
     extra_model: mat4x4<f32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 const PICK: f32 = 32.0;
@@ -1641,6 +1689,7 @@ struct In {
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
+    @location(1) world: vec3<f32>,
 };
 @vertex
 fn vs(in: In, @builtin(vertex_index) vi: u32) -> Out {
@@ -1650,17 +1699,29 @@ fn vs(in: In, @builtin(vertex_index) vi: u32) -> Out {
     if (edge_class_hidden(in.edge_class, seam_mask)) {
         out.position = vec4<f32>(0.0);
         out.id = 0u;
+        out.world = vec3<f32>(0.0);
         return out;
     }
-    let ca = u.view_proj * u.extra_model * vec4<f32>(in.a, 1.0);
-    let cb = u.view_proj * u.extra_model * vec4<f32>(in.b, 1.0);
+    let wa = u.extra_model * vec4<f32>(in.a, 1.0);
+    let wb = u.extra_model * vec4<f32>(in.b, 1.0);
+    let ca = u.view_proj * wa;
+    let cb = u.view_proj * wb;
     let ribbon = edge_ribbon(ca, cb, vec2<f32>(PICK, PICK), u.params.x, vi);
     out.position = ribbon.position;
     out.id = in.id;
+    var ts = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    out.world = mix(wa.xyz, wb.xyz, ts[vi % 6u]);
     return out;
 }
 @fragment
-fn fs(in: Out) -> @location(0) u32 { return in.id; }
+fn fs(in: Out) -> @location(0) u32 {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
+    return in.id;
+}
 "#;
 
 /// Plan-local edge pick shader. It shares `EDGE_RIBBON_WGSL` with the visible
@@ -1672,6 +1733,7 @@ struct U {
     screen: vec4<f32>,
     colour: vec4<f32>,
     mask: vec4<u32>,
+    clip_plane: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 struct In {
@@ -1688,6 +1750,7 @@ struct In {
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) id: u32,
+    @location(1) world: vec3<f32>,
 };
 @vertex
 fn vs(in: In, @builtin(vertex_index) vi: u32) -> Out {
@@ -1696,18 +1759,30 @@ fn vs(in: In, @builtin(vertex_index) vi: u32) -> Out {
     if (edge_class_hidden(in.edge_class, u.mask.x)) {
         out.position = vec4<f32>(0.0);
         out.id = 0u;
+        out.world = vec3<f32>(0.0);
         return out;
     }
     let model = u.extra_model * mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
-    let ca = u.view_proj * model * vec4<f32>(in.a, 1.0);
-    let cb = u.view_proj * model * vec4<f32>(in.b, 1.0);
+    let wa = model * vec4<f32>(in.a, 1.0);
+    let wb = model * vec4<f32>(in.b, 1.0);
+    let ca = u.view_proj * wa;
+    let cb = u.view_proj * wb;
     let ribbon = edge_ribbon(ca, cb, u.screen.xy, u.screen.z, vi);
     out.position = ribbon.position;
     out.id = in.edge_base + in.edge;
+    var ts = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
+    out.world = mix(wa.xyz, wb.xyz, ts[vi % 6u]);
     return out;
 }
 @fragment
-fn fs(in: Out) -> @location(0) u32 { return in.id; }
+fn fs(in: Out) -> @location(0) u32 {
+    if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
+        && dot(in.world, u.clip_plane.xyz) + u.clip_plane.w > 0.0)
+    {
+        discard;
+    }
+    return in.id;
+}
 "#;
 
 fn edge_base_layout() -> wgpu::VertexBufferLayout<'static> {
@@ -1798,6 +1873,7 @@ pub(crate) struct PickUniforms {
     pub eye: [f32; 4],
     pub params: [f32; 4],
     pub extra_model: [[f32; 4]; 4],
+    pub clip_plane: [f32; 4],
 }
 
 pub(crate) fn take_decision(
@@ -2406,7 +2482,8 @@ impl PickRenderer {
             [0.0; 4],
             true,
         )
-        .show_seams(frame.show_seam_edges);
+        .show_seams(frame.show_seam_edges)
+        .with_clip_plane(uniforms.clip_plane);
         queue.write_buffer(&self.plan_edge_uniforms, 0, bytemuck::bytes_of(&plan_edge));
         let passes = PickPasses {
             face: &self.face_pipeline,

@@ -41,7 +41,8 @@ impl BuiltinNode for Helix {
         }
 
         let points = sample_helix_points(radius, top_radius, height, turns, clockwise);
-        let mut output = SketchOutput::from_path_3d(points);
+        let spec = crate::HelixSpec { radius, top_radius, height, turns, clockwise };
+        let mut output = SketchOutput::from_helix_3d(points, spec);
 
         if let Some(axis) = ctx.input_part(&["axis"])?.as_deref().and_then(Part::datum_axis) {
             let matrix = axis_frame_matrix(axis.origin, axis.dir)?;

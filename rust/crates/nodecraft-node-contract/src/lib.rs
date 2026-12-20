@@ -1037,6 +1037,76 @@ pub fn field_spec(
     fields_for(node_type, values).iter().find(|spec| spec.key == key)
 }
 
+/// Curated per-node subset of quick-control field keys exposed in compact
+/// contextual popups (such as the 3D viewport provenance flyout), while the
+/// inspector displays the full [`fields_for`] list.
+#[must_use]
+pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static [&'static str] {
+    match node_type {
+        "primitive" | "solid" => {
+            let kind =
+                values.get("primitiveType").and_then(serde_json::Value::as_str).unwrap_or("");
+            match kind {
+                "cylinder" => &["radius", "height"],
+                "sphere" => &["radius"],
+                "cone" => &["bottomRadius", "topRadius", "height"],
+                "torus" => &["majorRadius", "minorRadius"],
+                _ => &["length", "width", "height"],
+            }
+        }
+        "extrude" => &["distance", "taper", "symmetric"],
+        "revolve" => &["angle"],
+        "fillet" => &["radius"],
+        "chamfer" => &["distance"],
+        "shell" => &["thickness"],
+        "hole" => {
+            let kind = values.get("holeType").and_then(serde_json::Value::as_str).unwrap_or("");
+            match kind {
+                "counterbore" => &["diameter", "cbDiameter", "cbDepth", "throughAll"],
+                "countersink" => &["diameter", "csDiameter", "throughAll"],
+                _ => &["diameter", "depth", "throughAll"],
+            }
+        }
+        "pipe" => &["diameter", "wallThickness", "endScale"],
+        "sweep" => &["endScale", "twist"],
+        "loft" | "surfaceloft" => &["ruled", "closed"],
+        "helix" => &["radius", "height", "turns"],
+        "translate" => &["x", "y", "z", "rz"],
+        "scale" => &["scale"],
+        "mirror" => &["plane", "combine"],
+        "boolean" | "fuse" => &["mode"],
+        "linearpattern" => &["count", "spacing"],
+        "circularpattern" => &["count", "angle"],
+        "scatter" => &["count", "spacing"],
+        "look" => &["material", "roughness", "metallic"],
+        "draft" => &["angle"],
+        "offsetfaces" => &["distance"],
+        "thicken" => &["thickness"],
+        "plane" => &["distance", "angle"],
+        "axis" => &["offsetX", "offsetY", "offsetZ"],
+        _ => &[],
+    }
+}
+
+/// Resolve the quick-control [`NodeFieldSpec`] list for a node from its full
+/// contract definition. Falls back to the first 3 contract fields when no
+/// explicit subset is listed, so every node with editable fields has quick
+/// controls without duplicating metadata.
+#[must_use]
+pub fn quick_fields_for(
+    node_type: &str,
+    values: &serde_json::Value,
+) -> Vec<&'static NodeFieldSpec> {
+    let all = fields_for(node_type, values);
+    let keys = quick_field_keys(node_type, values);
+    if keys.is_empty() {
+        return all.iter().take(3).collect();
+    }
+    let resolved: Vec<&'static NodeFieldSpec> =
+        keys.iter().filter_map(|key| all.iter().find(|spec| spec.key == *key)).collect();
+    if resolved.is_empty() { all.iter().take(3).collect() } else { resolved }
+}
+
 /// Legacy keys whose values older documents stored in place of the contract
 /// key. The contract owns this migration knowledge so every reader shares it.
 fn legacy_field_keys(node_type: &str, key: &str) -> &'static [&'static str] {

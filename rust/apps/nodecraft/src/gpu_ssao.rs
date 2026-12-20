@@ -279,7 +279,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Pass 2: 5×5 depth-aware bilateral blur on the half-resolution AO buffer.
+/// Pass 2: separable 5-tap depth-aware bilateral blur on the half-resolution AO buffer.
 const BLUR_SHADER: &str = r#"
 struct Uniforms {
     proj: mat4x4<f32>,
@@ -323,8 +323,7 @@ fn reconstruct_view(uv: vec2<f32>, depth: f32) -> vec3<f32> {
     return view.xyz * inv_w;
 }
 
-@fragment
-fn fs(in: VsOut) -> @location(0) vec4<f32> {
+fn blur_1d(in: VsOut, axis: vec2<i32>) -> vec4<f32> {
     let ao_dims = vec2<i32>(textureDimensions(raw_ao_tex));
     let depth_dims = vec2<i32>(textureDimensions(depth_tex));
     let ao_px = clamp(vec2<i32>(in.uv * vec2<f32>(ao_dims)), vec2<i32>(0), ao_dims - vec2<i32>(1));
@@ -355,31 +354,39 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 
     var sum = 0.0;
     var weight_sum = 0.0;
-    for (var y = -2; y <= 2; y = y + 1) {
-        for (var x = -2; x <= 2; x = x + 1) {
-            let s_ao_px = clamp(ao_px + vec2<i32>(x, y), vec2<i32>(0), ao_dims - vec2<i32>(1));
-            let s_uv = (vec2<f32>(s_ao_px) + vec2<f32>(0.5)) / vec2<f32>(ao_dims);
-            let s_depth_px = clamp(
-                vec2<i32>(s_uv * vec2<f32>(depth_dims)),
-                vec2<i32>(0),
-                depth_dims - vec2<i32>(1),
-            );
-            let s_depth = load_depth(s_depth_px, depth_dims);
-            if s_depth >= 0.99999 {
-                continue;
-            }
-            let s_z = dot(reconstruct_view(s_uv, s_depth), forward);
-            let dz = s_z - center_z;
-            let r2 = f32(x * x + y * y);
-            let w = exp(-r2 * inv_two_sigma_s2 - dz * dz * inv_two_sigma_d2);
-            let ao = textureLoad(raw_ao_tex, s_ao_px, 0).r;
-            sum = sum + ao * w;
-            weight_sum = weight_sum + w;
+    for (var i = -2; i <= 2; i = i + 1) {
+        let s_ao_px = clamp(ao_px + axis * i, vec2<i32>(0), ao_dims - vec2<i32>(1));
+        let s_uv = (vec2<f32>(s_ao_px) + vec2<f32>(0.5)) / vec2<f32>(ao_dims);
+        let s_depth_px = clamp(
+            vec2<i32>(s_uv * vec2<f32>(depth_dims)),
+            vec2<i32>(0),
+            depth_dims - vec2<i32>(1),
+        );
+        let s_depth = load_depth(s_depth_px, depth_dims);
+        if s_depth >= 0.99999 {
+            continue;
         }
+        let s_z = dot(reconstruct_view(s_uv, s_depth), forward);
+        let dz = s_z - center_z;
+        let r2 = f32(i * i);
+        let w = exp(-r2 * inv_two_sigma_s2 - dz * dz * inv_two_sigma_d2);
+        let ao = textureLoad(raw_ao_tex, s_ao_px, 0).r;
+        sum = sum + ao * w;
+        weight_sum = weight_sum + w;
     }
 
     let result = select(1.0, sum / weight_sum, weight_sum > 1.0e-6);
     return vec4<f32>(result, result, result, 1.0);
+}
+
+@fragment
+fn fs_h(in: VsOut) -> @location(0) vec4<f32> {
+    return blur_1d(in, vec2<i32>(1, 0));
+}
+
+@fragment
+fn fs_v(in: VsOut) -> @location(0) vec4<f32> {
+    return blur_1d(in, vec2<i32>(0, 1));
 }
 "#;
 
@@ -414,7 +421,14 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
+struct CachedDepthBinds {
+    depth_view: wgpu::TextureView,
+    ssao_bg: wgpu::BindGroup,
+    blur_h_bg: wgpu::BindGroup,
+    blur_v_bg: wgpu::BindGroup,
+}
 
 struct SsaoTargets {
     size: [u32; 2],
@@ -423,6 +437,7 @@ struct SsaoTargets {
     _blurred_ao: wgpu::Texture,
     blurred_ao_view: wgpu::TextureView,
     composite_bind_group: wgpu::BindGroup,
+    depth_binds: Option<CachedDepthBinds>,
 }
 
 impl SsaoTargets {
@@ -453,13 +468,15 @@ impl SsaoTargets {
         };
         let (raw_ao, raw_ao_view) = make("ssao-raw");
         let (blurred_ao, blurred_ao_view) = make("ssao-blurred");
+        // Separable blur ping-pongs: raw_ao -> blurred_ao (H) -> raw_ao (V),
+        // so the final blurred AO resides in `raw_ao_view`.
         let composite_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ssao-composite-bg"),
             layout: composite_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&blurred_ao_view),
+                    resource: wgpu::BindingResource::TextureView(&raw_ao_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -474,11 +491,13 @@ impl SsaoTargets {
             _blurred_ao: blurred_ao,
             blurred_ao_view,
             composite_bind_group,
+            depth_binds: None,
         }
     }
 }
 
-/// Three-pass Screen-Space Ambient Occlusion renderer (raw AO -> bilateral blur -> multiply).
+/// Half-resolution Screen-Space Ambient Occlusion renderer (raw AO -> separable
+/// H+V bilateral blur -> full-resolution multiply).
 pub(crate) struct SsaoPass {
     uniform_buffer: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
@@ -486,13 +505,19 @@ pub(crate) struct SsaoPass {
     blur_bgl: wgpu::BindGroupLayout,
     composite_bgl: wgpu::BindGroupLayout,
     ssao_pipeline: wgpu::RenderPipeline,
-    blur_pipeline: wgpu::RenderPipeline,
+    blur_h_pipeline: wgpu::RenderPipeline,
+    blur_v_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     targets: Option<SsaoTargets>,
 }
 
 impl SsaoPass {
-    pub(crate) fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Self {
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ssao-uniforms"),
             size: std::mem::size_of::<SsaoUniforms>() as u64,
@@ -578,10 +603,39 @@ impl SsaoPass {
             ],
         });
 
-        let ssao_pipeline =
-            make_fullscreen_pipeline(device, "ssao", SSAO_SHADER, &ssao_bgl, AO_FORMAT, None);
-        let blur_pipeline =
-            make_fullscreen_pipeline(device, "ssao-blur", BLUR_SHADER, &blur_bgl, AO_FORMAT, None);
+        let ssao_pipeline = make_fullscreen_pipeline(
+            device,
+            "ssao",
+            SSAO_SHADER,
+            "fs",
+            &ssao_bgl,
+            AO_FORMAT,
+            None,
+            None,
+            1,
+        );
+        let blur_h_pipeline = make_fullscreen_pipeline(
+            device,
+            "ssao-blur-h",
+            BLUR_SHADER,
+            "fs_h",
+            &blur_bgl,
+            AO_FORMAT,
+            None,
+            None,
+            1,
+        );
+        let blur_v_pipeline = make_fullscreen_pipeline(
+            device,
+            "ssao-blur-v",
+            BLUR_SHADER,
+            "fs_v",
+            &blur_bgl,
+            AO_FORMAT,
+            None,
+            None,
+            1,
+        );
         let multiply_blend = wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::Zero,
@@ -598,9 +652,12 @@ impl SsaoPass {
             device,
             "ssao-composite",
             COMPOSITE_SHADER,
+            "fs",
             &composite_bgl,
             target_format,
             Some(multiply_blend),
+            Some(depth_format),
+            samples,
         );
 
         Self {
@@ -610,74 +667,104 @@ impl SsaoPass {
             blur_bgl,
             composite_bgl,
             ssao_pipeline,
-            blur_pipeline,
+            blur_h_pipeline,
+            blur_v_pipeline,
             composite_pipeline,
             targets: None,
         }
     }
 
-    /// Ensure the full-resolution ping-pong AO textures match `width` × `height`.
+    /// Ensure the half-resolution ping-pong AO textures match `width` × `height`.
     pub(crate) fn ensure_size(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        let full = [width.max(1), height.max(1)];
-        if self.targets.as_ref().is_none_or(|t| t.size != full) {
+        let half = [width.max(1).div_ceil(2), height.max(1).div_ceil(2)];
+        if self.targets.as_ref().is_none_or(|t| t.size != half) {
             self.targets =
-                Some(SsaoTargets::new(device, full, &self.composite_bgl, &self.linear_sampler));
+                Some(SsaoTargets::new(device, half, &self.composite_bgl, &self.linear_sampler));
         }
     }
 
-    /// Record the three SSAO passes (raw AO, bilateral blur, multiplicative composite).
+    /// Record the half-resolution SSAO and separable H+V bilateral blur passes.
+    /// Call [`paint_composite`] inside the main scene pass after shaded faces and
+    /// before edges/grid/axes so AO modulates only shaded geometry.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn render(
+    pub(crate) fn compute(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         depth_view: &wgpu::TextureView,
-        target_view: &wgpu::TextureView,
         uniforms: SsaoUniforms,
         width: u32,
         height: u32,
     ) {
         self.ensure_size(device, width, height);
-        let Some(targets) = self.targets.as_ref() else {
+        let Some(targets) = self.targets.as_mut() else {
             return;
         };
 
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ssao-bg"),
-            layout: &self.ssao_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-            ],
-        });
-
-        let blur_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ssao-blur-bg"),
-            layout: &self.blur_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&targets.raw_ao_view),
-                },
-            ],
-        });
+        if targets.depth_binds.as_ref().is_none_or(|cached| cached.depth_view != *depth_view) {
+            let ssao_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao-bg"),
+                layout: &self.ssao_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    },
+                ],
+            });
+            let blur_h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao-blur-h-bg"),
+                layout: &self.blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&targets.raw_ao_view),
+                    },
+                ],
+            });
+            let blur_v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ssao-blur-v-bg"),
+                layout: &self.blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&targets.blurred_ao_view),
+                    },
+                ],
+            });
+            targets.depth_binds = Some(CachedDepthBinds {
+                depth_view: depth_view.clone(),
+                ssao_bg,
+                blur_h_bg,
+                blur_v_bg,
+            });
+        }
+        let Some(binds) = targets.depth_binds.as_ref() else {
+            return;
+        };
 
         // Pass 1: raw SSAO at half resolution.
         {
@@ -698,14 +785,14 @@ impl SsaoPass {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.ssao_pipeline);
-            pass.set_bind_group(0, &ssao_bg, &[]);
+            pass.set_bind_group(0, &binds.ssao_bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        // Pass 2: depth-aware bilateral blur at half resolution.
+        // Pass 2a: horizontal depth-aware bilateral blur at half resolution.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ssao-blur"),
+                label: Some("ssao-blur-h"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.blurred_ao_view,
                     depth_slice: None,
@@ -720,40 +807,59 @@ impl SsaoPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &blur_bg, &[]);
+            pass.set_pipeline(&self.blur_h_pipeline);
+            pass.set_bind_group(0, &binds.blur_h_bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
-        // Pass 3: multiplicative composite onto the full-resolution scene color target.
+        // Pass 2b: vertical depth-aware bilateral blur at half resolution (back into raw_ao_view).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ssao-composite"),
+                label: Some("ssao-blur-v"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
+                    view: &targets.raw_ao_view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.composite_pipeline);
-            pass.set_bind_group(0, &targets.composite_bind_group, &[]);
+            pass.set_pipeline(&self.blur_v_pipeline);
+            pass.set_bind_group(0, &binds.blur_v_bg, &[]);
             pass.draw(0..3, 0..1);
         }
     }
+
+    /// Multiplicatively composite the blurred half-res AO onto the active scene
+    /// render pass (matching its MSAA sample count and depth attachment without
+    /// reading or writing depth).
+    pub(crate) fn paint_composite(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(targets) = self.targets.as_ref() else {
+            return;
+        };
+        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_bind_group(0, &targets.composite_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_fullscreen_pipeline(
     device: &wgpu::Device,
     label: &str,
     source: &str,
+    fragment_entry: &str,
     bgl: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
+    depth_format: Option<wgpu::TextureFormat>,
+    samples: u32,
 ) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
@@ -775,7 +881,7 @@ fn make_fullscreen_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: Some("fs"),
+            entry_point: Some(fragment_entry),
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
@@ -784,8 +890,18 @@ fn make_fullscreen_pipeline(
             })],
         }),
         primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
+        depth_stencil: depth_format.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
         multiview_mask: None,
         cache: None,
     })

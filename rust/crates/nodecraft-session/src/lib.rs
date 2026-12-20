@@ -251,15 +251,18 @@ impl std::ops::DerefMut for GraphDocument {
     }
 }
 
+/// Current `.nodecraft` document schema version supported by this build.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
 fn default_schema_version() -> u32 {
-    1
+    CURRENT_SCHEMA_VERSION
 }
 
 impl GraphDocument {
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self {
-            schema_version: 1,
+            schema_version: CURRENT_SCHEMA_VERSION,
             id: id.into(),
             root: default_root_definition(),
             definitions: Vec::new(),
@@ -818,22 +821,9 @@ impl Session {
         let now = Instant::now();
         let previous_hashes = self.hashes.clone();
         let mut effects = ApplyEffects::default();
-        let mut inverse_groups: Vec<Vec<Command>> = Vec::new();
         let structural = commands.iter().any(Command::is_structural);
-        for command in commands {
-            match apply_one_command(&mut self.present, command, &mut effects) {
-                Ok(group) => {
-                    if !group.is_empty() {
-                        inverse_groups.push(group);
-                    }
-                }
-                Err(error) => {
-                    rollback_groups(&mut self.present, &inverse_groups);
-                    self.children = build_children(&self.present);
-                    return Err(error);
-                }
-            }
-        }
+        let inverse_groups =
+            apply_command_batch(&mut self.present, &mut self.children, commands, &mut effects)?;
         if !effects.changed {
             return Ok(Change { revision: self.revision, dirty_nodes: Vec::new(), changed: false });
         }
@@ -1030,22 +1020,9 @@ impl Session {
     pub fn apply_derived_commands(&mut self, commands: &[Command]) -> Result<Change, SessionError> {
         let previous_hashes = self.hashes.clone();
         let mut effects = ApplyEffects::default();
-        let mut applied_groups: Vec<Vec<Command>> = Vec::new();
         let structural = commands.iter().any(Command::is_structural);
-        for command in commands {
-            match apply_one_command(&mut self.present, command, &mut effects) {
-                Ok(group) => {
-                    if !group.is_empty() {
-                        applied_groups.push(group);
-                    }
-                }
-                Err(error) => {
-                    rollback_groups(&mut self.present, &applied_groups);
-                    self.children = build_children(&self.present);
-                    return Err(error);
-                }
-            }
-        }
+        let applied_groups =
+            apply_command_batch(&mut self.present, &mut self.children, commands, &mut effects)?;
         if !effects.changed {
             return Ok(Change { revision: self.revision, dirty_nodes: Vec::new(), changed: false });
         }
@@ -1077,10 +1054,15 @@ impl Session {
         let previous_hashes = self.hashes.clone();
         let mut effects = ApplyEffects::default();
         let structural = entry.forward.iter().any(Command::is_structural);
-        for group in entry.inverse_groups.iter().rev() {
-            for command in group {
-                apply_one_command(&mut self.present, command, &mut effects)?;
-            }
+        let inverse_commands = entry.inverse_groups.iter().rev().flat_map(|group| group.iter());
+        if let Err(error) = apply_command_batch(
+            &mut self.present,
+            &mut self.children,
+            inverse_commands,
+            &mut effects,
+        ) {
+            self.undo.push(entry);
+            return Err(error);
         }
         if structural {
             self.children = build_children(&self.present);
@@ -1170,8 +1152,14 @@ impl Session {
         let previous_hashes = self.hashes.clone();
         let mut effects = ApplyEffects::default();
         let structural = entry.forward.iter().any(Command::is_structural);
-        for command in &entry.forward {
-            apply_one_command(&mut self.present, command, &mut effects)?;
+        if let Err(error) = apply_command_batch(
+            &mut self.present,
+            &mut self.children,
+            entry.forward.iter(),
+            &mut effects,
+        ) {
+            self.redo.push(entry);
+            return Err(error);
         }
         if structural {
             self.children = build_children(&self.present);
@@ -1545,6 +1533,30 @@ fn apply_one_command(
         }
     }
     Ok(inverse)
+}
+
+fn apply_command_batch<'a>(
+    document: &mut GraphDocument,
+    children: &mut BTreeMap<String, Vec<String>>,
+    commands: impl IntoIterator<Item = &'a Command>,
+    effects: &mut ApplyEffects,
+) -> Result<Vec<Vec<Command>>, SessionError> {
+    let mut inverse_groups: Vec<Vec<Command>> = Vec::new();
+    for command in commands {
+        match apply_one_command(document, command, effects) {
+            Ok(group) => {
+                if !group.is_empty() {
+                    inverse_groups.push(group);
+                }
+            }
+            Err(error) => {
+                rollback_groups(document, &inverse_groups);
+                *children = build_children(document);
+                return Err(error);
+            }
+        }
+    }
+    Ok(inverse_groups)
 }
 
 fn rollback_groups(document: &mut GraphDocument, groups: &[Vec<Command>]) {
@@ -2852,5 +2864,74 @@ mod reconnect_tests {
         let duplicate = session.apply_commands(&[connect("p", "t")]).unwrap();
         assert!(!duplicate.changed);
         assert!(duplicate.dirty_nodes.is_empty());
+    }
+
+    #[test]
+    fn undo_and_redo_roll_back_atomically_and_preserve_history_on_error() {
+        // Test atomic undo: batch mutates `b` then `a`; inverse applies `a` then `b`.
+        // Removing `b` via derived command makes the second inverse command fail,
+        // so the first inverse command on `a` must be rolled back and the entry restored.
+        let mut document = GraphDocument::new("atomic-undo");
+        document.nodes = vec![node("a", "translate"), node("b", "translate")];
+        let mut session = Session::new(document);
+        session
+            .apply_commands(&[
+                Command::SetValue {
+                    node: "b".into(),
+                    field: "x".into(),
+                    value: serde_json::json!(20.0),
+                },
+                Command::SetValue {
+                    node: "a".into(),
+                    field: "x".into(),
+                    value: serde_json::json!(10.0),
+                },
+            ])
+            .unwrap();
+        session.apply_derived_commands(&[Command::RemoveNode { id: "b".into() }]).unwrap();
+        let rev_before = session.revision();
+        let err = session.undo().expect_err("undo should fail on missing node b");
+        assert_eq!(err, SessionError::MissingNode("b".into()));
+        assert_eq!(session.revision(), rev_before);
+        assert!(session.has_undo(), "popped undo entry must be restored on error");
+        assert!(!session.has_redo());
+        assert_eq!(
+            session.document().nodes[0].values["x"],
+            serde_json::json!(10.0),
+            "partial mutation to node a must be rolled back"
+        );
+
+        // Test atomic redo: batch mutates `a` then `b`, undo succeeds, derived
+        // command removes `b`, then redo fails on `b` and must roll back `a`.
+        let mut document = GraphDocument::new("atomic-redo");
+        document.nodes = vec![node("a", "translate"), node("b", "translate")];
+        let mut session = Session::new(document);
+        session
+            .apply_commands(&[
+                Command::SetValue {
+                    node: "a".into(),
+                    field: "x".into(),
+                    value: serde_json::json!(10.0),
+                },
+                Command::SetValue {
+                    node: "b".into(),
+                    field: "x".into(),
+                    value: serde_json::json!(20.0),
+                },
+            ])
+            .unwrap();
+        session.undo().unwrap();
+        session.apply_derived_commands(&[Command::RemoveNode { id: "b".into() }]).unwrap();
+        let rev_before = session.revision();
+        let err = session.redo().expect_err("redo should fail on missing node b");
+        assert_eq!(err, SessionError::MissingNode("b".into()));
+        assert_eq!(session.revision(), rev_before);
+        assert!(session.has_redo(), "popped redo entry must be restored on error");
+        assert!(!session.has_undo());
+        assert_eq!(
+            session.document().nodes[0].values["x"],
+            serde_json::json!(0.0),
+            "partial redo mutation to node a must be rolled back"
+        );
     }
 }

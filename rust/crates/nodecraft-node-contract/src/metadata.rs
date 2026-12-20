@@ -275,7 +275,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "scale",
-            "translate",
+            "scale",
             "Transform",
             "Scale",
             "Scales the incoming shape uniformly or per axis about a center point.",
@@ -343,7 +343,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "split",
-            "subtract",
+            "split",
             "Boolean",
             "Split",
             "Splits a solid by a plane or tool sheet, or imprints tool edges onto it.",
@@ -435,7 +435,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "draft",
-            "offsetfaces",
+            "draft",
             "Feature",
             "Draft",
             "Applies a taper draft angle to selected faces along a pull axis.",
@@ -463,7 +463,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "thicken",
-            "shell",
+            "thicken",
             "Feature",
             "Thicken",
             "Thickens a sheet into a solid or offsets its surface along face normals.",
@@ -477,7 +477,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "sheettosolid",
-            "shell",
+            "sheettosolid",
             "Feature",
             "Sheet to Solid",
             "Sews open sheet bodies into a closed solid or thickens them.",
@@ -508,7 +508,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "revolve",
-            "extrude",
+            "revolve",
             "Operation",
             "Revolve",
             "Revolves a sketch profile around an axis by the given angle.",
@@ -522,7 +522,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "sweep",
-            "extrude",
+            "sweep",
             "Operation",
             "Sweep",
             "Sweeps a sketch profile along a path curve.",
@@ -536,7 +536,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "pipe",
-            "extrude",
+            "pipe",
             "Operation",
             "Pipe",
             "Sweeps a solid or hollow circular pipe directly along any path curve (sketch, spline, or helix).",
@@ -594,7 +594,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "linearpattern",
-            "scatter",
+            "linearpattern",
             "Pattern",
             "Linear Pattern",
             "Repeats a shape in a linear or 3D grid array.",
@@ -624,7 +624,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     docked(
         plain(
             "helix",
-            "spline",
+            "helix",
             "Curve",
             "Helix",
             "Creates a 3D helical or conical spiral curve path.",

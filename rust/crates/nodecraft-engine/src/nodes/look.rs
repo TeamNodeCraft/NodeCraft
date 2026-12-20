@@ -25,13 +25,11 @@ impl BuiltinNode for Look {
         let material = crate::look::parse_look_material(node.values);
         let breps: Vec<std::sync::Arc<_>> =
             source.bodies.iter().map(|body| body.body.shared()).collect();
-        let looked = crate::node_task::execute_exact(
-            ExactNodeTask::LookMany { breps, colour: color },
-            node.id,
-            crate::fnv_seed(node.id),
-        )?
-        .into_shapes()
-        .ok_or_else(|| "Look task returned no shapes".to_owned())?;
+        let looked = ctx
+            .execute_warned(ExactNodeTask::LookMany { breps, colour: color })?
+            .output
+            .into_shapes()
+            .ok_or_else(|| "Look task returned no shapes".to_owned())?;
         if looked.len() != source.bodies.len() {
             return Err("Look task returned the wrong body count".to_owned());
         }

@@ -5,11 +5,16 @@
 //! a stable JSON document. Runtime cache keys, progress, and selection are not part of
 //! the durable document.
 
-use crate::{ContentHash, GraphDocument, Session, SessionError, canonicalize_node};
+use crate::{
+    CURRENT_SCHEMA_VERSION, ContentHash, GraphDocument, Session, SessionError, canonicalize_node,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Stable identity of a document's graph content.
 #[must_use]
@@ -34,7 +39,10 @@ fn canonicalize_all(document: &mut GraphDocument) {
     }
 }
 
-pub fn load(path: &Path) -> Result<GraphDocument, String> {
+/// Reads, canonicalizes and validates a `.nodecraft` document, returning both
+/// the typed document and the raw JSON envelope from a single file read so
+/// callers can preserve editor-only metadata without a second disk read.
+pub fn load_with_envelope(path: &Path) -> Result<(GraphDocument, Value), String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let raw: serde_json::Value =
@@ -57,8 +65,16 @@ pub fn load(path: &Path) -> Result<GraphDocument, String> {
             path.display()
         ));
     }
-    let mut document: GraphDocument =
-        serde_json::from_value(raw).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut document: GraphDocument = serde_json::from_value(raw.clone())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if document.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "{}: unsupported schemaVersion {} (this build supports up to {})",
+            path.display(),
+            document.schema_version,
+            CURRENT_SCHEMA_VERSION
+        ));
+    }
     crate::groups::migrate_legacy_group_nodes(&mut document)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     canonicalize_all(&mut document);
@@ -66,7 +82,11 @@ pub fn load(path: &Path) -> Result<GraphDocument, String> {
         .validate_definitions()
         .and_then(|()| document.node_hashes())
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(document)
+    Ok((document, raw))
+}
+
+pub fn load(path: &Path) -> Result<GraphDocument, String> {
+    load_with_envelope(path).map(|(document, _)| document)
 }
 
 /// Rewrite an importer's stored path for the file it is about to be saved
@@ -226,11 +246,12 @@ pub fn save_atomic_value(
     document: &GraphDocument,
 ) -> Result<(), String> {
     let mut canonical = document.clone();
-    for node in &mut canonical.nodes {
-        canonicalize_node(node);
-    }
+    canonicalize_all(&mut canonical);
     prepare_document_for_save(&mut canonical, path);
-    canonical.node_hashes().map_err(|error| format!("{}: {error}", path.display()))?;
+    canonical
+        .validate_definitions()
+        .and_then(|()| canonical.node_hashes())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     value["root"] = serde_json::to_value(&canonical.root).map_err(|error| error.to_string())?;
     value["definitions"] =
         serde_json::to_value(&canonical.definitions).map_err(|error| error.to_string())?;
@@ -254,14 +275,23 @@ pub fn save_value_atomic(path: &Path, value: &serde_json::Value) -> Result<(), S
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("{}: invalid file name", path.display()))?;
-    let temp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
     let result = (|| -> Result<(), String> {
         let mut file =
             std::fs::File::create(&temp).map_err(|error| format!("{}: {error}", temp.display()))?;
         use std::io::Write as _;
         file.write_all(&bytes).map_err(|error| format!("{}: {error}", temp.display()))?;
         file.sync_all().map_err(|error| format!("{}: {error}", temp.display()))?;
-        std::fs::rename(&temp, path).map_err(|error| format!("{}: {error}", path.display()))
+        std::fs::rename(&temp, path).map_err(|error| format!("{}: {error}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            let dir_path = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            if let Ok(dir) = std::fs::File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -1132,6 +1162,58 @@ mod tests {
             .expect("write");
         let error = load(&path).expect_err("flat document without root must be rejected");
         assert!(error.contains("missing \"root\" object"), "{error}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn load_rejects_unsupported_future_schema_version() {
+        let dir = test_dir();
+        let path = dir.join("future.nodecraft");
+        let future = json!({
+            "schemaVersion": CURRENT_SCHEMA_VERSION + 1,
+            "id": "future",
+            "root": {
+                "id": "root",
+                "name": "Root",
+                "kind": "graph",
+                "nodes": [],
+                "connections": []
+            },
+            "definitions": []
+        });
+        std::fs::write(&path, serde_json::to_string(&future).unwrap()).expect("write");
+        let error = load(&path).expect_err("future schemaVersion must be rejected");
+        assert!(error.contains("unsupported schemaVersion"), "{error}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_atomic_value_canonicalizes_and_validates_definitions() {
+        let dir = test_dir();
+        let path = dir.join("defs.nodecraft");
+        let mut doc = GraphDocument::new("defs");
+        doc.definitions.push(crate::GraphDefinition {
+            id: "d1".into(),
+            name: "Dup".into(),
+            kind: "graph".into(),
+            interface: GraphInterface::default(),
+            nodes: vec![],
+            connections: vec![],
+            groups: vec![],
+        });
+        doc.definitions.push(crate::GraphDefinition {
+            id: "d1".into(),
+            name: "Dup".into(),
+            kind: "graph".into(),
+            interface: GraphInterface::default(),
+            nodes: vec![],
+            connections: vec![],
+            groups: vec![],
+        });
+        let mut envelope = json!({"view": {"zoom": 1.0}});
+        let error = save_atomic_value(&path, &mut envelope, &doc)
+            .expect_err("duplicate definition id must be rejected");
+        assert!(error.contains("Duplicate graph definition"), "{error}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

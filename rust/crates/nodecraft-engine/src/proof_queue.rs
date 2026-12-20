@@ -14,7 +14,7 @@
 //! invent one: it leaves the refusal in the body's cached state.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -314,9 +314,33 @@ impl Queue {
             let queue = Arc::clone(self);
             let receiver =
                 pool.submit_background(seed_for(id), CancelToken::new(), move |_kernel| {
+                    struct FinishGuard {
+                        queue: Arc<Queue>,
+                        meta: Option<JobMeta>,
+                        id: usize,
+                        started: Instant,
+                    }
+                    impl Drop for FinishGuard {
+                        fn drop(&mut self) {
+                            if let Some(meta) = self.meta.take() {
+                                self.queue.finish(
+                                    meta,
+                                    self.id,
+                                    Err(nodecraft_solidcore::SessionError::Kernel(
+                                        "background proof panicked".to_owned(),
+                                    )),
+                                    ProofState::Unknown,
+                                    self.started.elapsed(),
+                                );
+                            }
+                        }
+                    }
+                    let mut guard = FinishGuard { queue, meta: Some(meta), id, started };
                     let outcome = body.prove();
                     let state = body.proof_state();
-                    queue.finish(meta, id, outcome, state, started.elapsed());
+                    if let Some(meta) = guard.meta.take() {
+                        guard.queue.finish(meta, id, outcome, state, guard.started.elapsed());
+                    }
                 });
             // The job's outcome is recorded by the closure itself; dropping the receiver keeps
             // the pool from storing a result nobody reads.

@@ -23,6 +23,12 @@ pub fn kernel_run_nanos() -> u64 {
 
 thread_local! {
     static CURRENT_REVISION_TOKEN: std::cell::RefCell<CancelToken> = std::cell::RefCell::new(CancelToken::new());
+    static ON_KERNEL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current thread is already running inside a [`KernelPool`] worker job.
+pub(crate) fn is_on_worker_thread() -> bool {
+    ON_KERNEL_WORKER.with(std::cell::Cell::get)
 }
 
 /// Install the cancellation token for exact tasks started on this thread.
@@ -64,12 +70,16 @@ struct Work {
     submitted: std::time::Instant,
 }
 
-struct Shared {
-    queue: Mutex<VecDeque<Work>>,
+struct Queues {
+    foreground: VecDeque<Work>,
     /// Low-priority work (the background proof queue). A worker takes one only when the
     /// foreground queue is empty, so an evaluation request never waits behind a proof that
     /// has not started yet.
-    background: Mutex<VecDeque<Work>>,
+    background: VecDeque<Work>,
+}
+
+struct Shared {
+    queues: Mutex<Queues>,
     ready: Condvar,
     shutdown: AtomicBool,
     /// Bumped to make every worker replace its kernel before its next job.
@@ -78,47 +88,44 @@ struct Shared {
 
 impl Shared {
     fn next(&self) -> Option<Work> {
-        let mut queue = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut queues = self.queues.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if let Some(work) = queue.pop_front() {
+            if let Some(work) = queues.foreground.pop_front() {
                 return Some(work);
             }
             // Only idle capacity runs background work: a queued foreground job is always
-            // taken first, and a worker waiting for one is woken by `push`.
-            if let Some(work) =
-                self.background.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop_front()
-            {
+            // taken first, and a worker waiting for one is woken by `push` or `push_background`.
+            if let Some(work) = queues.background.pop_front() {
                 return Some(work);
             }
             if self.shutdown.load(Ordering::Acquire) {
                 return None;
             }
-            queue = self.ready.wait(queue).unwrap_or_else(|poisoned| poisoned.into_inner());
+            queues = self.ready.wait(queues).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 
     fn push_background(&self, work: Work) -> bool {
+        let mut queues = self.queues.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.shutdown.load(Ordering::Acquire) {
             return false;
         }
-        let mut queue = self.background.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.push_back(work);
-        drop(queue);
+        queues.background.push_back(work);
+        drop(queues);
         self.ready.notify_one();
         true
     }
 
     fn push(&self, work: Work) -> bool {
-        let depth = self.queue.lock().map(|queue| queue.len()).unwrap_or(0);
+        let mut queues = self.queues.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if std::env::var_os("NODECRAFT_TIMELINE").is_some() {
-            eprintln!("[pool] kernel queue_depth={depth}");
+            eprintln!("[pool] kernel queue_depth={}", queues.foreground.len());
         }
         if self.shutdown.load(Ordering::Acquire) {
             return false;
         }
-        let mut queue = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        queue.push_back(work);
-        drop(queue);
+        queues.foreground.push_back(work);
+        drop(queues);
         self.ready.notify_one();
         true
     }
@@ -136,8 +143,7 @@ impl KernelPool {
     pub fn new(threads: usize) -> Self {
         let threads = threads.max(1);
         let shared = Arc::new(Shared {
-            queue: Mutex::new(VecDeque::new()),
-            background: Mutex::new(VecDeque::new()),
+            queues: Mutex::new(Queues { foreground: VecDeque::new(), background: VecDeque::new() }),
             ready: Condvar::new(),
             shutdown: AtomicBool::new(false),
             generation: AtomicU64::new(0),
@@ -163,6 +169,14 @@ impl KernelPool {
                         }
                         let _ = work.seed;
                         let outcome = catch_unwind(AssertUnwindSafe(|| {
+                            struct WorkerGuard(bool);
+                            impl Drop for WorkerGuard {
+                                fn drop(&mut self) {
+                                    ON_KERNEL_WORKER.with(|flag| flag.set(self.0));
+                                }
+                            }
+                            let _guard =
+                                WorkerGuard(ON_KERNEL_WORKER.with(|flag| flag.replace(true)));
                             nodecraft_solidcore::cancel::within(&work.token, || {
                                 (work.job)(&mut kernel)
                             })
@@ -271,6 +285,39 @@ impl KernelPool {
         result_rx
     }
 
+    /// Submit one job whose result (including panics) is delivered onto a caller-owned
+    /// shared channel tagged with `tag`. Returns `false` if the pool is shut down.
+    pub fn submit_tagged<K, T, F>(
+        &self,
+        seed: u64,
+        token: CancelToken,
+        tag: K,
+        result_tx: std::sync::mpsc::Sender<(K, Result<T, String>)>,
+        job: F,
+    ) -> bool
+    where
+        K: Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&mut Kernel) -> T + Send + 'static,
+    {
+        let mut tag = Some(tag);
+        let erased: Job = Box::new(move |kernel: &mut Kernel| {
+            let tag = tag.take().expect("job tag used once");
+            match catch_unwind(AssertUnwindSafe(|| job(kernel))) {
+                Ok(value) => {
+                    let _ = result_tx.send((tag, Ok(value)));
+                    JobOutcome { panicked: false }
+                }
+                Err(payload) => {
+                    let message = panic_message(payload);
+                    let _ = result_tx.send((tag, Err(format!("kernel job panicked: {message}"))));
+                    JobOutcome { panicked: true }
+                }
+            }
+        });
+        self.shared.push(Work { seed, token, job: erased, submitted: std::time::Instant::now() })
+    }
+
     /// Submit one low-priority job. Workers run it only when no foreground job is queued;
     /// the background proof queue uses this so evaluation never queues behind a proof.
     pub fn submit_background<T, F>(
@@ -313,7 +360,11 @@ impl KernelPool {
 
 impl Drop for KernelPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::Release);
+        {
+            let _queues =
+                self.shared.queues.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.shared.shutdown.store(true, Ordering::Release);
+        }
         self.shared.ready.notify_all();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
@@ -480,6 +531,19 @@ mod tests {
             .expect("result")
             .expect("job");
         assert!(cancelled);
+    }
+
+    #[test]
+    fn background_job_wakes_idle_worker() {
+        let pool = KernelPool::new(1);
+        // Let the worker enter the idle condvar wait, then push background work.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let rx = pool.submit_background(1, CancelToken::new(), |_| 42u32);
+        let value = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("background job should wake idle worker without lost wakeup")
+            .expect("job");
+        assert_eq!(value, 42);
     }
 }
 

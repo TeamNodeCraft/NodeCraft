@@ -503,11 +503,33 @@ enum ProvenanceClickAction {
     RightClick(egui::Pos2),
 }
 
+/// Lightweight node metadata supplied by `app.rs` so the 3D viewport's
+/// right-click provenance menu can render a split `[label | ›]` row and an
+/// inline quick-controls flyout for each node in the trail.
+#[derive(Clone, Debug)]
+pub struct ProvenanceNodeInfo {
+    pub label: String,
+    pub node_type: String,
+    pub suppressed: bool,
+    pub values: serde_json::Value,
+}
+
+/// Live edit emitted from a provenance row's quick-controls flyout.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProvenanceQuickAction {
+    SetValue { node_id: String, field: String, value: serde_json::Value },
+    ToggleSuppressed { node_id: String },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct ProvenanceMenuState {
     pos: egui::Pos2,
     pick: ProvenancePick,
     hovered_node: Option<String>,
+    /// `(node_id, row_top_y)` of the currently open quick-controls chevron flyout.
+    open_submenu: Option<(String, f32)>,
+    /// When set, the quick-controls flyout is fading out before closing.
+    submenu_closing_since: Option<std::time::Instant>,
     just_opened: bool,
 }
 
@@ -689,6 +711,16 @@ enum PendingFit {
     KeepOrientation,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct GpuPickInputs {
+    physical: [f32; 2],
+    pick_key: u64,
+    ghost_matrix: Option<[[f32; 4]; 4]>,
+    preview_transform: Option<[[f32; 4]; 4]>,
+    lens_shift: [f32; 2],
+    camera: Camera,
+}
+
 pub struct Viewport {
     pub camera: Camera,
     chrome_visible: bool,
@@ -743,7 +775,7 @@ pub struct Viewport {
     last_full: Option<egui::Rect>,
     last_visible: Option<egui::Rect>,
     pending_view_restore: Option<ViewSnapshot>,
-    last_gpu_pick_inputs: Option<([f32; 2], u64, Option<[[f32; 4]; 4]>, Camera)>,
+    last_gpu_pick_inputs: Option<GpuPickInputs>,
     /// An edge click waiting for its own GPU pick result, with the pick scene
     /// generation it was requested against.
     pending_gpu_pick: Option<(u64, egui::Pos2, u64)>,
@@ -752,9 +784,10 @@ pub struct Viewport {
     /// The latest hover request. A result from an older request must not move
     /// the hover back to a stale pointer.
     latest_hover_pick: Option<u64>,
-    /// Whether a normal-navigation hover GPU pick is currently in flight, so we
-    /// never pile up redundant GPU readbacks or drop results while moving.
-    hover_pick_in_flight: Option<u64>,
+    /// Whether a normal-navigation hover GPU pick is currently in flight
+    /// `(request_id, pick_key)`, so we never pile up redundant GPU readbacks or
+    /// drop results while moving.
+    hover_pick_in_flight: Option<(u64, u64)>,
     selection_mode: SelectionMode,
     face_picks: Vec<String>,
     edge_picks: Vec<EdgePick>,
@@ -790,12 +823,18 @@ pub struct Viewport {
     secondary_click: SecondaryClickTracker,
     /// Human-readable labels for node IDs displayed in the provenance menu.
     node_labels: std::collections::HashMap<String, String>,
+    /// Per-node metadata and current values for provenance quick-controls flyouts.
+    provenance_nodes: std::collections::HashMap<String, ProvenanceNodeInfo>,
     /// Active right-click provenance context menu, if open.
     provenance_menu: Option<ProvenanceMenuState>,
     /// Last rendered rect of the provenance menu for click-outside & blocking.
     provenance_menu_rect: Option<egui::Rect>,
+    /// Last rendered rect of the provenance quick-controls flyout.
+    provenance_submenu_rect: Option<egui::Rect>,
     /// Node ID clicked in the provenance menu, to be consumed by `app.rs`.
     pending_provenance_menu_action: Option<String>,
+    /// Quick-control edits emitted from the provenance flyout, to be consumed by `app.rs`.
+    pending_provenance_quick_actions: Vec<ProvenanceQuickAction>,
     selected_edges: std::collections::BTreeSet<String>,
     /// Faces committed on the active feature node. They are the same reference
     /// ids the node stores, so the highlight and the picked value cannot
@@ -1022,9 +1061,12 @@ impl Default for Viewport {
             pending_provenance_click: None,
             secondary_click: SecondaryClickTracker::default(),
             node_labels: std::collections::HashMap::new(),
+            provenance_nodes: std::collections::HashMap::new(),
             provenance_menu: None,
             provenance_menu_rect: None,
+            provenance_submenu_rect: None,
             pending_provenance_menu_action: None,
+            pending_provenance_quick_actions: Vec::new(),
             selected_edges: std::collections::BTreeSet::new(),
             selected_faces: std::collections::BTreeSet::new(),
             dock_rect: None,
@@ -1395,7 +1437,9 @@ impl Viewport {
         self.pending_provenance_click = None;
         self.provenance_menu = None;
         self.provenance_menu_rect = None;
+        self.provenance_submenu_rect = None;
         self.pending_provenance_menu_action = None;
+        self.pending_provenance_quick_actions.clear();
         #[cfg(feature = "gpu-viewport")]
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.clear_plan_document();
@@ -1422,8 +1466,10 @@ impl Viewport {
     pub fn set_feature_ghost_mesh(&mut self, base: &NodeMesh, ghost: &NodeMesh) {
         self.sync_activated_display();
         self.comparison_ghost = true;
-        self.selected_edges.clear();
-        self.hovered_edge = None;
+        if self.selection_mode != SelectionMode::Object {
+            self.selected_edges.clear();
+            self.hovered_edge = None;
+        }
         let empty = NodeMesh::default();
         self.reset_lods();
         let display = crate::adapter::display_mesh_with_difference(base, &empty, ghost);
@@ -1537,10 +1583,13 @@ impl Viewport {
         }
         self.comparison_ghost = false;
         // Edge ids belong to the previous display target. Keeping the highlight
-        // across an evaluation makes unrelated edges look selected on the next
-        // node/document.
-        self.selected_edges.clear();
-        self.hovered_edge = None;
+        // across a new evaluation makes unrelated edges look selected on the next
+        // node/document, but a camera-preserving preview refresh in Object mode
+        // keeps the active provenance edge highlight intact.
+        if retire_preview || self.selection_mode != SelectionMode::Object {
+            self.selected_edges.clear();
+            self.hovered_edge = None;
+        }
         // A new display mesh is authoritative: it already sits at the edited
         // placement, so the drag preview has done its job. Keep an edit ghost
         // while its transform is still live; the main evaluation must not blank
@@ -1863,6 +1912,36 @@ impl Viewport {
         self.hovered_provenance_node.as_deref()
     }
 
+    /// Persist the 3D edge/face picked during normal-navigation provenance lookup
+    /// so it stays highlighted in the viewport while its node is selected in the
+    /// node editor.
+    fn set_provenance_selection(&mut self, edge: Option<String>, face: Option<String>) {
+        if self.selection_mode != SelectionMode::Object {
+            return;
+        }
+        self.selected_edges.clear();
+        if let Some(id) = edge {
+            self.selected_edges.insert(id);
+        }
+        self.selected_faces.clear();
+        if let Some(id) = face {
+            self.selected_faces.insert(id);
+        }
+        self.dirty = true;
+    }
+
+    /// Clear any 3D edge/face selection set by normal-navigation provenance clicks.
+    pub fn clear_provenance_selection(&mut self) {
+        if self.selection_mode != SelectionMode::Object {
+            return;
+        }
+        if !self.selected_edges.is_empty() || !self.selected_faces.is_empty() {
+            self.selected_edges.clear();
+            self.selected_faces.clear();
+            self.dirty = true;
+        }
+    }
+
     /// Consume the latest clean left-click reverse-lookup pick in normal navigation.
     pub fn take_provenance_pick(&mut self) -> Option<ProvenancePick> {
         self.pending_provenance_pick.take()
@@ -1876,6 +1955,25 @@ impl Viewport {
     /// Supply human-readable node labels for the right-click provenance menu.
     pub fn set_node_labels(&mut self, labels: std::collections::HashMap<String, String>) {
         self.node_labels = labels;
+    }
+
+    /// Supply per-node metadata and current values so provenance menu rows can
+    /// expose quick controls on their `[›]` chevron flyout.
+    pub fn set_provenance_nodes(
+        &mut self,
+        nodes: std::collections::HashMap<String, ProvenanceNodeInfo>,
+    ) {
+        self.provenance_nodes = nodes;
+    }
+
+    /// Consume any quick-control edits emitted from the provenance flyout.
+    pub fn take_provenance_quick_actions(&mut self) -> Vec<ProvenanceQuickAction> {
+        std::mem::take(&mut self.pending_provenance_quick_actions)
+    }
+
+    fn provenance_popup_contains(&self, pos: egui::Pos2) -> bool {
+        self.provenance_menu_rect.is_some_and(|r| r.contains(pos))
+            || self.provenance_submenu_rect.is_some_and(|r| r.contains(pos))
     }
 
     /// Node ID currently hovered inside the open right-click provenance menu,
@@ -1894,6 +1992,7 @@ impl Viewport {
     pub fn close_provenance_menu(&mut self) {
         self.provenance_menu = None;
         self.provenance_menu_rect = None;
+        self.provenance_submenu_rect = None;
     }
 
     /// Whether the right-click provenance context menu is currently open.
@@ -2800,7 +2899,7 @@ impl Viewport {
             let blocked = overlay.contains(origin)
                 || blockers.iter().any(|blocker| blocker.contains(origin))
                 || self.chrome_contains_point(rect, origin)
-                || self.provenance_menu_rect.is_some_and(|menu| menu.contains(origin));
+                || self.provenance_popup_contains(origin);
             self.chrome_pointer = Some(ChromePointer { button, origin, owned: blocked });
         }
     }
@@ -3151,7 +3250,7 @@ impl Viewport {
                 || overlay.contains(pos)
                 || blockers.iter().any(|blocker| blocker.contains(pos))
                 || self.chrome_contains_point(rect, pos)
-                || self.provenance_menu_rect.is_some_and(|menu| menu.contains(pos));
+                || self.provenance_popup_contains(pos);
             self.secondary_click.on_press(pos, blocked);
         }
         if secondary_down && let Some(pos) = move_pos {
@@ -3200,9 +3299,16 @@ impl Viewport {
     }
 
     fn open_provenance_menu(&mut self, pos: egui::Pos2, pick: ProvenancePick) {
-        self.provenance_menu =
-            Some(ProvenanceMenuState { pos, pick, hovered_node: None, just_opened: true });
+        self.provenance_menu = Some(ProvenanceMenuState {
+            pos,
+            pick,
+            hovered_node: None,
+            open_submenu: None,
+            submenu_closing_since: None,
+            just_opened: true,
+        });
         self.provenance_menu_rect = None;
+        self.provenance_submenu_rect = None;
     }
 
     /// Normal-navigation hover highlighting, left-click reverse-lookup, and
@@ -3221,7 +3327,7 @@ impl Viewport {
         let pointer_valid = pointer.is_some_and(|pos| {
             viewport.contains(pos)
                 && !self.dock_rect.is_some_and(|dock| dock.contains(pos))
-                && !self.provenance_menu_rect.is_some_and(|menu| menu.contains(pos))
+                && !self.provenance_popup_contains(pos)
         });
 
         let left_click =
@@ -3229,7 +3335,7 @@ impl Viewport {
         let right_click = secondary_click.filter(|pos| {
             viewport.contains(*pos)
                 && !self.dock_rect.is_some_and(|dock| dock.contains(*pos))
-                && !self.provenance_menu_rect.is_some_and(|menu| menu.contains(*pos))
+                && !self.provenance_popup_contains(*pos)
         });
 
         let allow_hover = !blocked
@@ -3239,17 +3345,29 @@ impl Viewport {
             && pointer_valid
             && !self.plans.is_empty();
 
+        if !allow_hover {
+            self.hover_pick_in_flight = None;
+        }
+
         if !allow_hover
             && !left_click
             && right_click.is_none()
             && self.pending_provenance_click.is_none()
         {
             // Keep the active 3D face/edge highlight visible while a stationary
-            // right-click is pressed or while the provenance menu is open.
+            // primary or secondary click is pressed (before release) or while
+            // the provenance menu is open, so clicking never flashes blank frames.
+            let primary_click_in_progress = ui.ctx().input(|input| input.pointer.primary_down())
+                && !navigating
+                && !blocked
+                && pointer_valid;
             let right_click_in_progress = self.secondary_click.press_origin.is_some()
                 && !self.secondary_click.blocked
                 && self.secondary_click.max_distance_px < RIGHT_CLICK_MAX_DRAG_PX;
-            if self.provenance_menu.is_none() && !right_click_in_progress {
+            if self.provenance_menu.is_none()
+                && !primary_click_in_progress
+                && !right_click_in_progress
+            {
                 let changed = self.hovered_edge.take().is_some()
                     || self.hovered_face.take().is_some()
                     || self.hovered_provenance_node.take().is_some();
@@ -3273,6 +3391,10 @@ impl Viewport {
                 .gpu
                 .as_ref()
                 .map_or((0, None), |gpu| (gpu.pick_key(), gpu.ghost_edge_matrix()));
+
+            if self.hover_pick_in_flight.is_some_and(|(_, inflight_key)| inflight_key != key) {
+                self.hover_pick_in_flight = None;
+            }
 
             let mut next_click = self.pending_provenance_click;
             let mut pending_id = next_click.map(|(id, _, _, _)| id);
@@ -3318,7 +3440,14 @@ impl Viewport {
                     && let Some(pos) = pointer
                 {
                     let physical = physical_at(pos);
-                    let inputs = (physical, key, ghost_matrix, self.camera);
+                    let inputs = GpuPickInputs {
+                        physical,
+                        pick_key: key,
+                        ghost_matrix,
+                        preview_transform: self.preview_transform,
+                        lens_shift: self.lens_shift,
+                        camera: self.camera,
+                    };
                     let moved = self.last_gpu_pick_inputs != Some(inputs);
                     if self.hover_pick_in_flight.is_none()
                         && (moved || self.latest_hover_pick.is_none())
@@ -3331,7 +3460,7 @@ impl Viewport {
                             PickKind::EdgeOrFace,
                         );
                         self.latest_hover_pick = Some(id);
-                        self.hover_pick_in_flight = Some(id);
+                        self.hover_pick_in_flight = Some((id, key));
                     }
                 }
 
@@ -3339,7 +3468,7 @@ impl Viewport {
                     let pick_data = gpu.pick_data();
                     match accept_pick(&result, key, pending_id) {
                         PickOutcome::Hover(index) => {
-                            if Some(result.id) == self.hover_pick_in_flight {
+                            if self.hover_pick_in_flight.is_some_and(|(id, _)| id == result.id) {
                                 self.hover_pick_in_flight = None;
                             }
                             if next_click.is_none()
@@ -3379,7 +3508,14 @@ impl Viewport {
                                 // immediately queue the next hover pick for the latest position.
                                 if let Some(pos) = pointer {
                                     let physical = physical_at(pos);
-                                    let inputs = (physical, key, ghost_matrix, self.camera);
+                                    let inputs = GpuPickInputs {
+                                        physical,
+                                        pick_key: key,
+                                        ghost_matrix,
+                                        preview_transform: self.preview_transform,
+                                        lens_shift: self.lens_shift,
+                                        camera: self.camera,
+                                    };
                                     if self.last_gpu_pick_inputs != Some(inputs) {
                                         self.last_gpu_pick_inputs = Some(inputs);
                                         let id = gpu.request_ghost_pick(
@@ -3389,7 +3525,7 @@ impl Viewport {
                                             PickKind::EdgeOrFace,
                                         );
                                         self.latest_hover_pick = Some(id);
-                                        self.hover_pick_in_flight = Some(id);
+                                        self.hover_pick_in_flight = Some((id, key));
                                     }
                                 }
                             }
@@ -3415,10 +3551,12 @@ impl Viewport {
                             };
                             match (action, resolved) {
                                 (Some(ProvenanceClickAction::LeftClick), Some(pick)) => {
+                                    self.set_provenance_selection(picked_edge, picked_face);
                                     self.pending_provenance_pick = Some(pick);
                                     ui.ctx().request_repaint();
                                 }
                                 (Some(ProvenanceClickAction::LeftClick), None) => {
+                                    self.clear_provenance_selection();
                                     self.pending_provenance_miss = true;
                                     ui.ctx().request_repaint();
                                 }
@@ -3448,7 +3586,11 @@ impl Viewport {
                                 next_click = Some((id, pending_pos, key, action));
                             }
                         }
-                        PickOutcome::Ignore => {}
+                        PickOutcome::Ignore => {
+                            if self.hover_pick_in_flight.is_some_and(|(id, _)| id == result.id) {
+                                self.hover_pick_in_flight = None;
+                            }
+                        }
                     }
                 }
             }
@@ -3499,8 +3641,10 @@ impl Viewport {
             ui.ctx().request_repaint();
         } else if left_click {
             if let Some(pick) = hit_pick {
+                self.set_provenance_selection(None, hit_face);
                 self.pending_provenance_pick = Some(pick);
             } else {
+                self.clear_provenance_selection();
                 self.pending_provenance_miss = true;
             }
             ui.ctx().request_repaint();
@@ -3510,23 +3654,31 @@ impl Viewport {
     fn draw_provenance_menu(&mut self, ui: &mut egui::Ui, viewport: egui::Rect) {
         let Some(mut menu) = self.provenance_menu.take() else {
             self.provenance_menu_rect = None;
+            self.provenance_submenu_rect = None;
             return;
         };
 
         let escape_pressed = ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
         if escape_pressed {
             self.provenance_menu_rect = None;
+            self.provenance_submenu_rect = None;
             return;
         }
 
         let theme = crate::theme::get();
+        let chevron_width = 22.0_f32;
+        let has_any_split = menu.pick.trail.iter().any(|id| self.provenance_nodes.contains_key(id));
         let max_label_w = menu
             .pick
             .trail
             .iter()
             .map(|node_id| {
-                let label =
-                    self.node_labels.get(node_id).map(String::as_str).unwrap_or(node_id.as_str());
+                let label = self
+                    .provenance_nodes
+                    .get(node_id)
+                    .map(|info| info.label.as_str())
+                    .or_else(|| self.node_labels.get(node_id).map(String::as_str))
+                    .unwrap_or(node_id.as_str());
                 ui.painter()
                     .layout_no_wrap(
                         label.to_owned(),
@@ -3537,7 +3689,9 @@ impl Viewport {
                     .x
             })
             .fold(0.0_f32, f32::max);
-        let menu_width = (max_label_w + 34.0).clamp(132.0, 210.0);
+        let extra_w = if has_any_split { 34.0 + chevron_width + 6.0 } else { 34.0 };
+        let menu_width = (max_label_w + extra_w).clamp(150.0, 232.0);
+        let sub_width = 212.0_f32;
         let est_height = 44.0 + (menu.pick.trail.len().max(1) as f32) * 28.0;
         let pos = egui::pos2(
             menu.pos.x.clamp(
@@ -3549,12 +3703,18 @@ impl Viewport {
                 (viewport.max.y - est_height - 8.0).max(viewport.min.y + 8.0),
             ),
         );
+        // Single source of truth for flyout side: when there isn't room on the
+        // right, flip both the `[‹ |]` chevron and the flyout to the left edge
+        // so the user slides straight from the chevron into the quick controls.
+        let submenu_on_left = pos.x + menu_width + 18.0 + sub_width + 8.0 > viewport.max.x;
 
         let mut hovered_node: Option<String> = None;
         let mut clicked_node: Option<String> = None;
+        let mut hovered_chevron: Option<(String, f32)> = None;
+        let mut hovered_label_only: Option<String> = None;
 
         let frame = egui::Frame::popup(ui.style())
-            .fill(theme.color(theme.popup))
+            .fill(egui::Color32::from_rgb(theme.popup[0], theme.popup[1], theme.popup[2]))
             .stroke(egui::Stroke::new(1.0, theme.color(theme.border)))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::symmetric(6, 6))
@@ -3589,11 +3749,13 @@ impl Viewport {
                                         .color(badge_fg),
                                 );
                             });
-                        ui.label(
-                            egui::RichText::new("Provenance")
-                                .size(11.0)
-                                .color(theme.color(theme.muted)),
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("Provenance")
+                                    .size(11.0)
+                                    .color(theme.color(theme.muted)),
+                            );
+                        });
                     });
 
                     let (sep_rect, _) =
@@ -3606,26 +3768,90 @@ impl Viewport {
 
                     // Reverse evaluation order: latest at top -> earliest at bottom.
                     for node_id in menu.pick.trail.iter().rev() {
-                        let label = self
-                            .node_labels
-                            .get(node_id)
-                            .map(String::as_str)
+                        let info = self.provenance_nodes.get(node_id);
+                        let label = info
+                            .map(|n| n.label.as_str())
+                            .or_else(|| self.node_labels.get(node_id).map(String::as_str))
                             .unwrap_or(node_id.as_str());
                         let is_primary = node_id == &menu.pick.primary_node;
-                        let (row_rect, row_resp) = ui.allocate_exact_size(
+                        let split = info.is_some();
+                        let submenu_active =
+                            menu.open_submenu.as_ref().is_some_and(|(id, _)| id == node_id);
+
+                        let (row_rect, _) = ui.allocate_exact_size(
                             egui::vec2(menu_width, 26.0),
+                            egui::Sense::hover(),
+                        );
+                        let (label_rect, chevron_rect) = if split {
+                            if submenu_on_left {
+                                (
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(row_rect.left() + chevron_width, row_rect.top()),
+                                        row_rect.max,
+                                    ),
+                                    Some(egui::Rect::from_min_max(
+                                        row_rect.min,
+                                        egui::pos2(
+                                            row_rect.left() + chevron_width,
+                                            row_rect.bottom(),
+                                        ),
+                                    )),
+                                )
+                            } else {
+                                (
+                                    egui::Rect::from_min_max(
+                                        row_rect.min,
+                                        egui::pos2(
+                                            row_rect.right() - chevron_width,
+                                            row_rect.bottom(),
+                                        ),
+                                    ),
+                                    Some(egui::Rect::from_min_max(
+                                        egui::pos2(
+                                            row_rect.right() - chevron_width,
+                                            row_rect.top(),
+                                        ),
+                                        row_rect.max,
+                                    )),
+                                )
+                            }
+                        } else {
+                            (row_rect, None)
+                        };
+                        let label_resp = ui.interact(
+                            label_rect,
+                            egui::Id::new(("provenance-row-label", node_id)),
                             egui::Sense::click(),
                         );
-                        if row_resp.hovered() {
-                            hovered_node = Some(node_id.clone());
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            ui.painter().rect_filled(
-                                row_rect,
-                                egui::CornerRadius::same(5),
-                                theme.with_alpha(theme.accent, 36),
-                            );
+                        let chevron_resp = chevron_rect.map(|rect| {
+                            ui.interact(
+                                rect,
+                                egui::Id::new(("provenance-row-chevron", node_id)),
+                                egui::Sense::click(),
+                            )
+                        });
+                        let chevron_hovered = chevron_resp.as_ref().is_some_and(|r| r.hovered());
+                        let row_hovered = label_resp.hovered() || chevron_hovered;
+
+                        if row_hovered || submenu_active {
+                            if row_hovered {
+                                hovered_node = Some(node_id.clone());
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            let fill = if submenu_active {
+                                theme.with_alpha(theme.accent, 52)
+                            } else {
+                                theme.with_alpha(theme.accent, 36)
+                            };
+                            ui.painter().rect_filled(row_rect, egui::CornerRadius::same(5), fill);
                         }
-                        let dot_center = egui::pos2(row_rect.min.x + 10.0, row_rect.center().y);
+                        if chevron_hovered || chevron_resp.as_ref().is_some_and(|r| r.clicked()) {
+                            hovered_chevron = Some((node_id.clone(), row_rect.top()));
+                        } else if label_resp.hovered() {
+                            hovered_label_only = Some(node_id.clone());
+                        }
+
+                        let dot_center = egui::pos2(label_rect.min.x + 10.0, row_rect.center().y);
                         let dot_color = if is_primary {
                             theme.color(theme.accent)
                         } else {
@@ -3637,19 +3863,44 @@ impl Viewport {
                             dot_color,
                         );
 
-                        let text_color = if is_primary || row_resp.hovered() {
+                        let text_color = if is_primary || row_hovered || submenu_active {
                             theme.color(theme.text)
                         } else {
                             theme.color(theme.muted)
                         };
                         ui.painter().text(
-                            egui::pos2(row_rect.min.x + 22.0, row_rect.center().y),
+                            egui::pos2(label_rect.min.x + 22.0, row_rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             label,
                             egui::FontId::proportional(12.0),
                             text_color,
                         );
-                        if row_resp.clicked() {
+
+                        if let Some(chev_rect) = chevron_rect {
+                            let sep_x =
+                                if submenu_on_left { chev_rect.right() } else { chev_rect.left() };
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(sep_x, row_rect.top() + 5.0),
+                                    egui::pos2(sep_x, row_rect.bottom() - 5.0),
+                                ],
+                                egui::Stroke::new(1.0, theme.with_alpha(theme.border, 170)),
+                            );
+                            let chev_color = if chevron_hovered || submenu_active {
+                                theme.color(theme.text)
+                            } else {
+                                theme.color(theme.muted)
+                            };
+                            ui.painter().text(
+                                chev_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                if submenu_on_left { "‹" } else { "›" },
+                                egui::FontId::proportional(16.0),
+                                chev_color,
+                            );
+                        }
+
+                        if label_resp.clicked() {
                             clicked_node = Some(node_id.clone());
                         }
                     }
@@ -3659,35 +3910,386 @@ impl Viewport {
         let menu_rect = area_response.response.rect;
         self.chrome_blockers.push(menu_rect);
 
+        const SUBMENU_FADE_OUT_SECS: f32 = 0.14;
+        let chevron_was_hovered = hovered_chevron.is_some();
+        let any_popup_open = egui::Popup::is_any_open(ui.ctx());
+        let pointer_now = ui.ctx().pointer_hover_pos();
+        let dragging_now = ui.ctx().input(|input| input.pointer.any_down());
+        let in_prev_submenu = pointer_now.is_some_and(|p| {
+            self.provenance_submenu_rect.is_some_and(|sub| {
+                sub.contains(p)
+                    || (sub.left() >= menu_rect.right()
+                        && p.y >= sub.top() - 6.0
+                        && p.y <= sub.bottom() + 6.0
+                        && p.x >= menu_rect.right() - chevron_width - 8.0
+                        && p.x <= sub.right() + 4.0)
+                    || (sub.right() <= menu_rect.left()
+                        && p.y >= sub.top() - 6.0
+                        && p.y <= sub.bottom() + 6.0
+                        && p.x >= sub.left() - 4.0
+                        && p.x <= menu_rect.left() + chevron_width + 8.0)
+            })
+        });
+        if let Some((node_id, row_top)) = hovered_chevron {
+            menu.open_submenu = Some((node_id, row_top));
+            menu.submenu_closing_since = None;
+        } else if in_prev_submenu || dragging_now || any_popup_open {
+            menu.submenu_closing_since = None;
+        } else if hovered_label_only.is_some() && menu.open_submenu.is_some() {
+            menu.submenu_closing_since.get_or_insert_with(std::time::Instant::now);
+        }
+
+        let submenu_opacity = if let Some(started) = menu.submenu_closing_since {
+            let t = (started.elapsed().as_secs_f32() / SUBMENU_FADE_OUT_SECS).clamp(0.0, 1.0);
+            if t >= 1.0 {
+                menu.open_submenu = None;
+                menu.submenu_closing_since = None;
+                0.0
+            } else {
+                ui.ctx().request_repaint();
+                (1.0 - t) * (1.0 - t)
+            }
+        } else {
+            1.0
+        };
+
+        // Render the quick-controls flyout beside the active chevron row.
+        let mut submenu_rect: Option<egui::Rect> = None;
+        let mut submenu_hovered = false;
+        if let Some((sub_node_id, row_top)) = menu.open_submenu.clone()
+            && submenu_opacity > 0.01
+            && let Some(info) = self.provenance_nodes.get(&sub_node_id).cloned()
+        {
+            let quick_fields =
+                nodecraft_node_contract::quick_fields_for(&info.node_type, &info.values);
+            let est_sub_h = 46.0 + (quick_fields.len().max(1) as f32) * 28.0;
+            let sub_x = if submenu_on_left {
+                (menu_rect.left() - sub_width - 6.0).max(viewport.min.x + 8.0)
+            } else {
+                menu_rect.right() + 6.0
+            };
+            let sub_y = (row_top - 6.0).clamp(
+                viewport.min.y + 8.0,
+                (viewport.max.y - est_sub_h - 8.0).max(viewport.min.y + 8.0),
+            );
+
+            let sub_area = egui::Area::new(egui::Id::new("viewport-provenance-submenu"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(sub_x, sub_y))
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.multiply_opacity(submenu_opacity);
+                    frame.show(ui, |ui| {
+                        ui.set_width(sub_width);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&info.label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(theme.color(theme.text)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let sup_label =
+                                        if info.suppressed { "Unsuppress" } else { "Suppress" };
+                                    let sup_btn = egui::Button::new(
+                                        egui::RichText::new(sup_label).size(10.5).color(
+                                            if info.suppressed {
+                                                theme.color(theme.accent)
+                                            } else {
+                                                theme.color(theme.muted)
+                                            },
+                                        ),
+                                    )
+                                    .fill(if info.suppressed {
+                                        theme.with_alpha(theme.accent, 36)
+                                    } else {
+                                        theme.with_alpha(theme.control, 180)
+                                    })
+                                    .corner_radius(egui::CornerRadius::same(4));
+                                    if ui.add(sup_btn).clicked() {
+                                        // Suppressing a node can shift body indices in `plans`;
+                                        // clear the old 3D face/edge index so the highlight
+                                        // never jumps onto a different body.
+                                        self.hovered_edge = None;
+                                        self.hovered_face = None;
+                                        self.selected_edges.clear();
+                                        self.selected_faces.clear();
+                                        self.pending_provenance_quick_actions.push(
+                                            ProvenanceQuickAction::ToggleSuppressed {
+                                                node_id: sub_node_id.clone(),
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                        });
+
+                        let (sep_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(sub_width, 9.0),
+                            egui::Sense::hover(),
+                        );
+                        let sep_y = sep_rect.center().y;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(sep_rect.min.x, sep_y),
+                                egui::pos2(sep_rect.max.x, sep_y),
+                            ],
+                            egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
+                        );
+
+                        if quick_fields.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No quick parameters")
+                                    .size(11.0)
+                                    .color(theme.color(theme.muted)),
+                            );
+                        } else {
+                            for spec in quick_fields {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(24.0);
+                                    ui.label(
+                                        egui::RichText::new(spec.label)
+                                            .size(11.5)
+                                            .color(theme.color(theme.muted)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| match spec.kind {
+                                            nodecraft_node_contract::FieldKind::Number {
+                                                min,
+                                                max,
+                                                step,
+                                                kind,
+                                            } => {
+                                                let mut value =
+                                                    nodecraft_node_contract::resolve_number(
+                                                        &info.node_type,
+                                                        &info.values,
+                                                        spec.key,
+                                                    )
+                                                    .unwrap_or(0.0);
+                                                let lo = min.unwrap_or(-1.0e6);
+                                                let hi = max.unwrap_or(1.0e6);
+                                                let suffix = match kind {
+                                                    nodecraft_node_contract::NumberKind::Length => {
+                                                        " mm"
+                                                    }
+                                                    nodecraft_node_contract::NumberKind::Angle => {
+                                                        "°"
+                                                    }
+                                                    nodecraft_node_contract::NumberKind::Unitless => {
+                                                        ""
+                                                    }
+                                                };
+                                                let speed = (step * 0.25).max(0.05);
+                                                let drag = egui::DragValue::new(&mut value)
+                                                    .range(lo..=hi)
+                                                    .speed(speed)
+                                                    .suffix(suffix);
+                                                let mut resp = ui.add_sized([88.0, 20.0], drag);
+                                                crate::widgets::locked_number_drag(
+                                                    ui,
+                                                    &mut resp,
+                                                    &mut value,
+                                                    speed,
+                                                    2,
+                                                    Some(lo),
+                                                    Some(hi),
+                                                );
+                                                if resp.changed() {
+                                                    self.pending_provenance_quick_actions.push(
+                                                        ProvenanceQuickAction::SetValue {
+                                                            node_id: sub_node_id.clone(),
+                                                            field: spec.key.to_owned(),
+                                                            value: serde_json::json!(value),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            nodecraft_node_contract::FieldKind::Switch => {
+                                                let mut checked =
+                                                    nodecraft_node_contract::resolve_bool(
+                                                        &info.node_type,
+                                                        &info.values,
+                                                        spec.key,
+                                                    )
+                                                    .unwrap_or(false);
+                                                if crate::widgets::switch(ui, &mut checked)
+                                                    .changed()
+                                                {
+                                                    self.pending_provenance_quick_actions.push(
+                                                        ProvenanceQuickAction::SetValue {
+                                                            node_id: sub_node_id.clone(),
+                                                            field: spec.key.to_owned(),
+                                                            value: serde_json::json!(checked),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            nodecraft_node_contract::FieldKind::Choice(options) => {
+                                                let current =
+                                                    nodecraft_node_contract::resolve_choice(
+                                                        &info.node_type,
+                                                        &info.values,
+                                                        spec.key,
+                                                    )
+                                                    .map(std::borrow::Cow::into_owned)
+                                                    .unwrap_or_default();
+                                                let current_label = options
+                                                    .iter()
+                                                    .find(|(k, _)| *k == current)
+                                                    .map(|(_, l)| *l)
+                                                    .unwrap_or(current.as_str());
+                                                crate::widgets::choice_dropdown(
+                                                    ui,
+                                                    (
+                                                        "provenance-quick-choice",
+                                                        &sub_node_id,
+                                                        spec.key,
+                                                    ),
+                                                    current_label,
+                                                    102.0,
+                                                    options.len(),
+                                                    |ui| {
+                                                        for (opt_key, opt_label) in options {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    *opt_key == current,
+                                                                    *opt_label,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.pending_provenance_quick_actions
+                                                                    .push(
+                                                                        ProvenanceQuickAction::SetValue {
+                                                                            node_id: sub_node_id
+                                                                                .clone(),
+                                                                            field: spec
+                                                                                .key
+                                                                                .to_owned(),
+                                                                            value: serde_json::json!(
+                                                                                opt_key
+                                                                            ),
+                                                                        },
+                                                                    );
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                            nodecraft_node_contract::FieldKind::Text => {
+                                                let mut text =
+                                                    nodecraft_node_contract::resolve_text(
+                                                        &info.node_type,
+                                                        &info.values,
+                                                        spec.key,
+                                                    )
+                                                    .map(std::borrow::Cow::into_owned)
+                                                    .unwrap_or_default();
+                                                if ui
+                                                    .add_sized(
+                                                        [96.0, 20.0],
+                                                        egui::TextEdit::singleline(&mut text),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.pending_provenance_quick_actions.push(
+                                                        ProvenanceQuickAction::SetValue {
+                                                            node_id: sub_node_id.clone(),
+                                                            field: spec.key.to_owned(),
+                                                            value: serde_json::json!(text),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                        }
+                    });
+                });
+            let rect = sub_area.response.rect;
+            submenu_rect = Some(rect);
+            self.chrome_blockers.push(rect);
+            if ui.ctx().pointer_hover_pos().is_some_and(|p| rect.contains(p)) {
+                submenu_hovered = true;
+                hovered_node = Some(sub_node_id);
+            }
+        }
+
         if let Some(node_id) = clicked_node {
+            self.set_provenance_selection(self.hovered_edge.clone(), self.hovered_face.clone());
             self.pending_provenance_menu_action = Some(node_id);
             self.provenance_menu_rect = None;
+            self.provenance_submenu_rect = None;
             ui.ctx().request_repaint();
             return;
         }
 
+        let any_popup_open = egui::Popup::is_any_open(ui.ctx());
         let clicked_outside = !menu.just_opened
+            && !any_popup_open
             && ui.ctx().input(|input| {
                 input.events.iter().any(|event| {
                     matches!(
                         event,
                         egui::Event::PointerButton { pos, pressed: true, .. }
                             if !menu_rect.contains(*pos)
+                                && !submenu_rect.is_some_and(|r| r.contains(*pos))
                     )
                 })
             });
         if clicked_outside {
             self.provenance_menu_rect = None;
+            self.provenance_submenu_rect = None;
             ui.ctx().request_repaint();
             return;
         }
 
+        // Hide the quick-controls flyout with a smooth fade when the pointer
+        // moves away from the `[›]` chevron, the flyout itself, and the bridge
+        // between them (unless a control drag or ComboBox popup is active).
+        if menu.open_submenu.is_some() && !chevron_was_hovered && !any_popup_open {
+            let in_submenu_or_bridge = pointer_now.is_some_and(|p| {
+                submenu_rect.is_some_and(|sub| {
+                    sub.contains(p)
+                        || (sub.left() >= menu_rect.right()
+                            && p.y >= sub.top() - 6.0
+                            && p.y <= sub.bottom() + 6.0
+                            && p.x >= menu_rect.right() - chevron_width - 8.0
+                            && p.x <= sub.right() + 4.0)
+                        || (sub.right() <= menu_rect.left()
+                            && p.y >= sub.top() - 6.0
+                            && p.y <= sub.bottom() + 6.0
+                            && p.x >= sub.left() - 4.0
+                            && p.x <= menu_rect.left() + chevron_width + 8.0)
+                })
+            });
+            if !dragging_now && !in_submenu_or_bridge {
+                menu.submenu_closing_since.get_or_insert_with(std::time::Instant::now);
+                ui.ctx().request_repaint();
+            } else if in_submenu_or_bridge || dragging_now {
+                menu.submenu_closing_since = None;
+            }
+        }
+
         menu.just_opened = false;
-        if menu.hovered_node != hovered_node {
-            menu.hovered_node = hovered_node;
+        let effective_hover = hovered_node.or_else(|| {
+            if submenu_hovered {
+                menu.open_submenu.as_ref().map(|(id, _)| id.clone())
+            } else {
+                None
+            }
+        });
+        if menu.hovered_node != effective_hover {
+            menu.hovered_node = effective_hover;
             ui.ctx().request_repaint();
         }
         self.provenance_menu_rect = Some(menu_rect);
+        self.provenance_submenu_rect = submenu_rect;
         self.provenance_menu = Some(menu);
     }
 
@@ -3726,7 +4328,14 @@ impl Viewport {
                 .gpu
                 .as_ref()
                 .map_or((0, None), |gpu| (gpu.pick_key(), gpu.ghost_edge_matrix()));
-            let inputs = (physical, key, ghost_matrix, self.camera);
+            let inputs = GpuPickInputs {
+                physical,
+                pick_key: key,
+                ghost_matrix,
+                preview_transform: self.preview_transform,
+                lens_shift: self.lens_shift,
+                camera: self.camera,
+            };
             let moved = self.last_gpu_pick_inputs != Some(inputs);
             self.last_gpu_pick_inputs = Some(inputs);
             let mut next_click = self.pending_gpu_pick;
@@ -4234,19 +4843,27 @@ impl Viewport {
         let draw_layer =
             |triangles: &[([solidcore_record::Vec3; 3], [solidcore_record::Vec3; 3])],
              color: egui::Color32| {
+                if triangles.is_empty() {
+                    return;
+                }
+                let mut mesh = egui::Mesh::default();
+                mesh.vertices.reserve(triangles.len() * 3);
+                mesh.indices.reserve(triangles.len() * 3);
                 for (points, _) in triangles {
-                    let projected: Vec<egui::Pos2> = points
-                        .iter()
-                        .filter_map(|point| self.project_to_viewport(*point, viewport))
-                        .collect();
-                    if projected.len() != 3 {
+                    let (Some(p0), Some(p1), Some(p2)) = (
+                        self.project_to_viewport(points[0], viewport),
+                        self.project_to_viewport(points[1], viewport),
+                        self.project_to_viewport(points[2], viewport),
+                    ) else {
                         continue;
-                    }
-                    let mut mesh = egui::Mesh::default();
-                    for point in projected {
-                        mesh.colored_vertex(point, color);
-                    }
-                    mesh.add_triangle(0, 1, 2);
+                    };
+                    let base = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(p0, color);
+                    mesh.colored_vertex(p1, color);
+                    mesh.colored_vertex(p2, color);
+                    mesh.add_triangle(base, base + 1, base + 2);
+                }
+                if !mesh.is_empty() {
                     painter.add(egui::Shape::mesh(mesh));
                 }
             };
@@ -6843,5 +7460,31 @@ mod tests {
         viewport.pending_provenance_pick = Some(pick.clone());
         assert_eq!(viewport.take_provenance_pick(), Some(pick));
         assert_eq!(viewport.take_provenance_pick(), None);
+    }
+
+    #[test]
+    fn provenance_selection_persists_in_object_mode_and_clears_explicitly() {
+        let mut viewport = Viewport::default();
+        assert_eq!(viewport.selection_mode(), SelectionMode::Object);
+
+        viewport.set_provenance_selection(Some("edge:3".into()), None);
+        assert!(viewport.selected_edges.contains("edge:3"));
+        assert!(viewport.selected_faces.is_empty());
+
+        // Refreshing a feature ghost when the corresponding node is selected in
+        // the node editor must not wipe the picked 3D edge highlight.
+        let mesh = NodeMesh::default();
+        viewport.set_feature_ghost_mesh(&mesh, &mesh);
+        assert!(viewport.selected_edges.contains("edge:3"));
+
+        // Selecting a face replaces the edge highlight.
+        viewport.set_provenance_selection(None, Some("body:0:face:2".into()));
+        assert!(viewport.selected_edges.is_empty());
+        assert!(viewport.selected_faces.contains("body:0:face:2"));
+
+        // Explicit clear (e.g. clicking free space or deselecting in node editor) clears both.
+        viewport.clear_provenance_selection();
+        assert!(viewport.selected_edges.is_empty());
+        assert!(viewport.selected_faces.is_empty());
     }
 }

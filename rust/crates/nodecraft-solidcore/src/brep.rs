@@ -208,26 +208,28 @@ thread_local! {
 }
 
 /// Run `f` with a thread-local `scx` operation context (`Cx`) using the default
-/// [`Document`] and an unlimited [`Settings`] budget.
+/// [`Document`], an unlimited [`Settings`] budget, and the current thread's
+/// cancellation [`Stop`] handle.
 pub fn with_cx<R>(f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
-    let doc = nodecraft_kernel_profile::document();
-    let settings = Settings::new();
-    let stop = Stop::new();
-    THREAD_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
-        f(&mut cx)
-    })
+    let stop = crate::session::cancel::current_stop();
+    with_cx_stop(&stop, f)
 }
 
 /// Run `f` with a thread-local `scx` operation context and a caller-supplied [`Stop`] flag.
+/// Falls back to a local [`Scratch`] on re-entrant calls so nested `with_cx` never panics.
 pub fn with_cx_stop<R>(stop: &Stop, f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
     let doc = nodecraft_kernel_profile::document();
     let settings = Settings::new();
-    THREAD_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let mut cx = Cx::new(&doc, &settings, &mut scratch, stop, &NoTrace);
-        f(&mut cx)
+    THREAD_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            let mut cx = Cx::new(&doc, &settings, &mut scratch, stop, &NoTrace);
+            f(&mut cx)
+        }
+        Err(_) => {
+            let mut local = Scratch::new();
+            let mut cx = Cx::new(&doc, &settings, &mut local, stop, &NoTrace);
+            f(&mut cx)
+        }
     })
 }
 
@@ -235,4 +237,25 @@ pub fn with_cx_stop<R>(stop: &Stop, f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
 #[must_use]
 pub fn default_document() -> Document {
     nodecraft_kernel_profile::document()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::cancel;
+
+    #[test]
+    fn with_cx_supports_reentrancy_and_uses_current_stop() {
+        let token = cancel::Token::new();
+        token.cancel();
+        let (outer_stopped, inner_stopped) = cancel::within(&token, || {
+            with_cx(|outer| {
+                let outer_flag = outer.stop.is_set();
+                let inner_flag = with_cx(|inner| inner.stop.is_set());
+                (outer_flag, inner_flag)
+            })
+        });
+        assert!(outer_stopped, "outer with_cx must observe current cancel token");
+        assert!(inner_stopped, "re-entrant with_cx must not panic and must observe cancel token");
+    }
 }

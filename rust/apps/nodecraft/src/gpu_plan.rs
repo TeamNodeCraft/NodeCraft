@@ -24,6 +24,27 @@ pub(crate) struct GpuMesh {
     pub parts: Vec<GpuPart>,
 }
 
+/// Whether a packed plan's vertex and index arrays fit in `u32` indices and
+/// the device's `max_buffer_size` limit.
+fn plan_buffer_sizes_fit(total_verts: usize, total_indices: usize, max_buffer_size: u64) -> bool {
+    if total_verts == 0 || total_indices == 0 {
+        return false;
+    }
+    if u32::try_from(total_verts).is_err() || u32::try_from(total_indices).is_err() {
+        return false;
+    }
+    let Some(vertex_bytes) =
+        (total_verts as u64).checked_mul(solidcraft_viewport_gpu::VERTEX_STRIDE)
+    else {
+        return false;
+    };
+    let Some(index_bytes) = (total_indices as u64).checked_mul(std::mem::size_of::<u32>() as u64)
+    else {
+        return false;
+    };
+    vertex_bytes <= max_buffer_size && index_bytes <= max_buffer_size
+}
+
 impl GpuMesh {
     /// Upload a [`TessPlan`] directly into GPU vertex and index buffers.
     pub(crate) fn from_plan(
@@ -33,16 +54,18 @@ impl GpuMesh {
     ) -> Option<Self> {
         let total_verts: usize = plan.faces.iter().map(|face| face.positions.len()).sum();
         let total_tris: usize = plan.faces.iter().map(|face| face.triangles.len()).sum();
-        if total_verts == 0 || total_tris == 0 {
+        let total_indices = total_tris.checked_mul(3)?;
+        if !plan_buffer_sizes_fit(total_verts, total_indices, device.limits().max_buffer_size) {
             return None;
         }
         // Vertex stride matches `solidcraft_viewport_gpu::VERTEX_STRIDE` (32 bytes):
         // [px, py, pz, 0.0, nx, ny, nz, 0.0].
         let mut verts: Vec<[f32; 8]> = Vec::with_capacity(total_verts);
-        let mut indices: Vec<u32> = Vec::with_capacity(total_tris * 3);
+        let mut indices: Vec<u32> = Vec::with_capacity(total_indices);
         let mut vertex_face: Vec<u32> = Vec::with_capacity(total_verts);
         for face in &plan.faces {
             let base = verts.len() as u32;
+            let face_verts = face.positions.len() as u32;
             for (idx, p) in face.positions.iter().enumerate() {
                 let n = face
                     .normals
@@ -52,10 +75,16 @@ impl GpuMesh {
                 vertex_face.push(face.face);
             }
             for &[a, b, c] in &face.triangles {
+                if a >= face_verts || b >= face_verts || c >= face_verts {
+                    continue;
+                }
                 indices.push(base + a);
                 indices.push(base + b);
                 indices.push(base + c);
             }
+        }
+        if indices.is_empty() {
+            return None;
         }
         let vertex_count = verts.len() as u32;
         let index_count = indices.len() as u32;
@@ -4034,5 +4063,85 @@ mod tests {
         state.set_world_ghost_edges(EdgeCpuBatch::default());
         state.prepare_chunks(&device, &queue);
         assert_eq!(state.edge_highlight_source(true), EdgeHighlightSource::Plan);
+    }
+
+    #[test]
+    fn plan_buffer_sizes_fit_rejects_oversized_buffers() {
+        let limit = 256 << 20;
+        assert!(plan_buffer_sizes_fit(500_000, 3_000_000, limit));
+        assert!(!plan_buffer_sizes_fit(0, 3, limit));
+        assert!(!plan_buffer_sizes_fit(3, 0, limit));
+        assert!(!plan_buffer_sizes_fit((limit / 32) as usize + 1, 3, limit));
+        assert!(!plan_buffer_sizes_fit(3, (limit / 4) as usize + 1, limit));
+        assert!(!plan_buffer_sizes_fit(usize::MAX, 3, u64::MAX));
+    }
+
+    #[test]
+    fn from_plan_skips_out_of_bounds_triangle_indices() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!("skip: no adapter");
+            return;
+        };
+        let mut plan = TessPlan::default();
+        plan.faces.push(nodecraft_layers::tess::FacePlan {
+            face: 0,
+            positions: vec![
+                nodecraft_solidcore::scx_num::math::Point3::new(0.0, 0.0, 0.0),
+                nodecraft_solidcore::scx_num::math::Point3::new(1.0, 0.0, 0.0),
+                nodecraft_solidcore::scx_num::math::Point3::new(0.0, 1.0, 0.0),
+            ],
+            normals: vec![nodecraft_solidcore::scx_num::math::Vec3::new(0.0, 0.0, 1.0); 3],
+            triangles: vec![[0, 1, 2], [0, 1, 99]],
+            ..Default::default()
+        });
+        let mesh = GpuMesh::from_plan(&device, &queue, &plan).expect("valid triangle retained");
+        assert_eq!(mesh.vertex_count, 3);
+        assert_eq!(mesh.index_count, 3, "out-of-bounds triangle must be skipped");
+    }
+
+    #[test]
+    fn same_snapshot_lod_swap_stages_and_keeps_old_chunks_until_ready() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!("skip: no adapter");
+            return;
+        };
+        let mut state = PlanState::new(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+            wgpu::TextureFormat::Depth32Float,
+            false,
+        );
+        let coarse = box_plan_sized(10.0);
+        let fine = box_plan_sized(10.0);
+        let make = |plan: std::sync::Arc<TessPlan>| PlanInstance {
+            target: "test".into(),
+            plan,
+            face_colors: Vec::new(),
+            material: None,
+            body: 0,
+            placement: nodecraft_display::Placement::identity(),
+            edge_ids: std::sync::Arc::from(Vec::new()),
+            edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
+        };
+        state.set_plans(vec![make(std::sync::Arc::clone(&coarse))], true, None, 7);
+        state.prepare_chunks(&device, &queue);
+        let old_activation = state.activation();
+        assert_eq!(state.chunks.len(), 1);
+        assert_eq!(state.display_snapshot(), 7);
+
+        let status = state.set_plans(vec![make(std::sync::Arc::clone(&fine))], true, None, 7);
+        assert_eq!(status, PlanSetState::Staged);
+        assert_eq!(state.chunks.len(), 1, "old chunks stay drawn while new LOD uploads");
+        assert_eq!(state.activation(), old_activation);
+        assert!(std::sync::Arc::ptr_eq(&state.plans[0].plan, &coarse));
+
+        state.prepare_chunks(&device, &queue);
+        assert_eq!(state.chunks.len(), 1);
+        assert_eq!(state.display_snapshot(), 7);
+        assert!(state.activation() > old_activation);
+        assert!(std::sync::Arc::ptr_eq(&state.plans[0].plan, &fine));
     }
 }

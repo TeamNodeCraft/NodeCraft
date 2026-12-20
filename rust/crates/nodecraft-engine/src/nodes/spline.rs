@@ -5,7 +5,7 @@
 //! downstream features, and its Part carries the same sketch value.
 
 use super::{BuiltinNode, NodeView, OutputKind, PartEval};
-use crate::{Part, RequestIndex, SketchOutput};
+use crate::{Part, RequestIndex};
 
 /// Registered for the `spline` contract id.
 pub(crate) struct Spline;

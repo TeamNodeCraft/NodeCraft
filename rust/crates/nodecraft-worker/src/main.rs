@@ -77,9 +77,20 @@ fn emit_progress(out: &mpsc::Sender<Vec<u8>>, event: ProgressEvent) {
     let _ = out.send(format!("{frame}\n").into_bytes());
 }
 
+fn worker_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NODECRAFT_WORKER_LOG")
+            .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
+
 fn send(out: &mpsc::Sender<Vec<u8>>, value: serde_json::Value) {
     if let Ok(text) = serde_json::to_string(&value) {
-        eprintln!("RESP {}", text.chars().take(300).collect::<String>());
+        if worker_log_enabled() {
+            eprintln!("RESP {}", text.chars().take(300).collect::<String>());
+        }
         let _ = out.send(format!("{text}\n").into_bytes());
     }
 }
@@ -253,6 +264,10 @@ fn handle_session(
                 Err(error) => session_error(out, &tab, error.to_string()),
             }
         }
+        "sessionClose" => {
+            let closed = sessions.remove(&tab).is_some();
+            send(out, serde_json::json!({"type":"session-closed","tabId":tab,"closed":closed}));
+        }
         other => session_error(out, &tab, format!("unknown session action {other:?}")),
     }
 }
@@ -298,35 +313,31 @@ fn handle_document(message: DocumentRequest, out: &mpsc::Sender<Vec<u8>>) {
                 ),
             }
         }
-        "documentLoad" => {
-            match nodecraft_session::store::load(&path) {
-                Ok(document) => {
-                    let hash = nodecraft_session::store::document_hash(&document)
-                        .map(|hash| hash.to_hex())
-                        .unwrap_or_default();
-                    // Preserve editor-only metadata (view, viewedNodes, format) while
-                    // returning canonical graph values.
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    let mut value: serde_json::Value =
-                        serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
-                    value["root"] =
-                        serde_json::to_value(&document.root).unwrap_or(serde_json::Value::Null);
-                    value["definitions"] = serde_json::to_value(&document.definitions)
-                        .unwrap_or(serde_json::Value::Null);
-                    let file_name = message.file_name.clone().or_else(|| {
-                        path.file_name().map(|name| name.to_string_lossy().into_owned())
-                    });
-                    send(
-                        out,
-                        serde_json::json!({"type":"document-loaded","tabId":message.tab_id,"path":message.path,"fileName":file_name,"hash":hash,"document":value}),
-                    );
-                }
-                Err(error) => send(
+        "documentLoad" => match nodecraft_session::store::load_with_envelope(&path) {
+            Ok((document, mut value)) => {
+                let hash = nodecraft_session::store::document_hash(&document)
+                    .map(|hash| hash.to_hex())
+                    .unwrap_or_default();
+                // Preserve editor-only metadata (view, viewedNodes, format) while
+                // returning canonical graph values.
+                value["root"] =
+                    serde_json::to_value(&document.root).unwrap_or(serde_json::Value::Null);
+                value["definitions"] =
+                    serde_json::to_value(&document.definitions).unwrap_or(serde_json::Value::Null);
+                let file_name = message
+                    .file_name
+                    .clone()
+                    .or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()));
+                send(
                     out,
-                    serde_json::json!({"type":"document-error","tabId":message.tab_id,"path":message.path,"error":error}),
-                ),
+                    serde_json::json!({"type":"document-loaded","tabId":message.tab_id,"path":message.path,"fileName":file_name,"hash":hash,"document":value}),
+                );
             }
-        }
+            Err(error) => send(
+                out,
+                serde_json::json!({"type":"document-error","tabId":message.tab_id,"path":message.path,"error":error}),
+            ),
+        },
         other => send(
             out,
             serde_json::json!({"type":"document-error","tabId":message.tab_id,"path":message.path,"error":format!("unknown document action {other:?}")}),
@@ -350,8 +361,8 @@ fn handle_evaluation(
     let request_cache =
         if include_diagnostics { EngineCache::new() } else { std::mem::take(cache) };
     let mut progress = |event: ProgressEvent| emit_progress(out, event);
-    let output =
-        nodecraft_engine::evaluate_exact(request.clone(), request_cache, Some(&mut progress));
+    let progress_cb = request.progress.then_some(&mut progress as &mut dyn FnMut(ProgressEvent));
+    let output = nodecraft_engine::evaluate_exact(request.clone(), request_cache, progress_cb);
     let nodecraft_engine::EngineOutput {
         mut response,
         cache: cache_output,
@@ -366,7 +377,9 @@ fn handle_evaluation(
     let (meshes, empty_targets) =
         nodecraft_display::protocol_meshes(&request, &exact_parts, quality, plans);
     response.empty_targets = empty_targets;
-    *cache = cache_output;
+    if !include_diagnostics {
+        *cache = cache_output;
+    }
     let mut value = serde_json::to_value(&response)
         .unwrap_or_else(|error| serde_json::json!({"error":error.to_string()}));
     value["meshes"] = serde_json::to_value(&meshes)
@@ -438,7 +451,9 @@ fn main() {
         if line.trim().is_empty() {
             continue;
         }
-        eprintln!("REQ {}", line.chars().take(500).collect::<String>());
+        if worker_log_enabled() {
+            eprintln!("REQ {}", line.chars().take(500).collect::<String>());
+        }
         let value: serde_json::Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(error) => {

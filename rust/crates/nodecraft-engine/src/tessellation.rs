@@ -90,18 +90,20 @@ impl TessellationPool {
                         }
                         let started = std::time::Instant::now();
                         let outcome = catch_unwind(AssertUnwindSafe(|| {
-                            let tolerance = f64::from_bits(work.request.key.tolerance_bits);
-                            let brep = &work.request.body.brep;
-                            let tessellated = match work.request.key.preview_detail {
-                                Some(detail) => {
-                                    nodecraft_layers::tessellate_kernel_preview(brep, detail)
-                                }
-                                None => nodecraft_layers::tessellate_kernel(brep, tolerance),
-                            };
-                            tessellated.map(|display| {
-                                let stats = display.stats.clone();
-                                let edge_ids = display.plan_edge_ids.clone();
-                                (display.plan, display.mesh, stats, edge_ids)
+                            nodecraft_solidcore::cancel::within(&work.revision.token, || {
+                                let tolerance = f64::from_bits(work.request.key.tolerance_bits);
+                                let brep = &work.request.body.brep;
+                                let tessellated = match work.request.key.preview_detail {
+                                    Some(detail) => {
+                                        nodecraft_layers::tessellate_kernel_preview(brep, detail)
+                                    }
+                                    None => nodecraft_layers::tessellate_kernel(brep, tolerance),
+                                };
+                                tessellated.map(|display| {
+                                    let stats = display.stats.clone();
+                                    let edge_ids = display.plan_edge_ids.clone();
+                                    (display.plan, display.mesh, stats, edge_ids)
+                                })
                             })
                         }));
                         let asset = match outcome {

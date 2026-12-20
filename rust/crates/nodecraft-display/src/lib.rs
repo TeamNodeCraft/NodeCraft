@@ -6,15 +6,17 @@
 pub mod lod;
 pub mod service;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
 pub use lod::{
-    BodyBounds, LOD_LADDER, LodCamera, LodParams, LodView, ViewportSize, body_bounds, ladder_index,
-    projected_diameter_px, quality_for, world_per_pixel,
+    BodyBounds, LOD_LADDER, LodCamera, LodParams, LodView, SPATIAL_MIN_DEPTH_RATIO,
+    SPATIAL_MIN_PROJECTED_PX, SPATIAL_TARGET_EDGE_PX, ViewportSize, body_bounds, ladder_index,
+    projected_diameter_px, quality_for, spatial_quality_for, world_per_pixel,
 };
 pub use nodecraft_exact::{Affine3, BodyKey, DisplayTransform, ExactBody, ExactPart, Placement};
+pub use nodecraft_layers::SpatialFieldSpec;
 
 /// Shared sRGB fallback colour for bodies and faces without an authored `Look`
 /// colour (and for the ignore-look override). Stored in sRGB to match Look,
@@ -100,7 +102,7 @@ pub fn face_colors_by_index(mesh: &nodecraft_protocol::Mesh) -> Vec<[f32; 3]> {
             continue;
         };
         if colors.len() <= index {
-            colors.resize(index + 1, [0.32, 0.34, 0.37]);
+            colors.resize(index + 1, DEFAULT_FACE_COLOUR);
         }
         colors[index] = *color;
     }
@@ -114,13 +116,40 @@ pub enum DisplayQuality {
     Full(f64),
     /// Provisional plan at `solidcore_tess::preview` detail 1–8.
     Preview(u8),
+    /// Display plan with a coarse base chord plus a camera-distance spatial
+    /// size field that refines only the near portion of the body.
+    Spatial { base_chord: f64, field: SpatialFieldSpec },
+}
+
+/// Canonical, hashable, ordered cache key distinguishing display, preview,
+/// spatial, and proved export plans so an export can never reuse a sampled
+/// display mesh even at the same tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum PlanCacheTag {
+    Full(u64),
+    Preview(u8),
+    Spatial { base_chord_bits: u64, field: SpatialFieldSpec },
+    Export(u64),
 }
 
 impl DisplayQuality {
-    fn key(self) -> (u64, Option<u8>) {
+    fn key(self) -> PlanCacheTag {
         match self {
-            Self::Full(tolerance) => (tolerance.to_bits(), None),
-            Self::Preview(detail) => (0, Some(detail)),
+            Self::Full(tolerance) => PlanCacheTag::Full(tolerance.to_bits()),
+            Self::Preview(detail) => PlanCacheTag::Preview(detail),
+            Self::Spatial { base_chord, field } => {
+                PlanCacheTag::Spatial { base_chord_bits: base_chord.to_bits(), field }
+            }
+        }
+    }
+
+    /// Base chord tolerance carried by this quality, if any (`None` for `Preview`).
+    #[must_use]
+    pub const fn base_tolerance(self) -> Option<f64> {
+        match self {
+            Self::Full(tolerance) => Some(tolerance),
+            Self::Spatial { base_chord, .. } => Some(base_chord),
+            Self::Preview(_) => None,
         }
     }
 }
@@ -151,8 +180,8 @@ pub struct CachedBodyPlan {
 /// Bounded plan-only cache shared by one display worker.
 #[derive(Clone, Debug)]
 pub struct PlanCache {
-    entries: HashMap<(BodyKey, u64, Option<u8>), CachedBodyPlan>,
-    order: VecDeque<(BodyKey, u64, Option<u8>)>,
+    entries: HashMap<(BodyKey, PlanCacheTag), CachedBodyPlan>,
+    order: RefCell<VecDeque<(BodyKey, PlanCacheTag)>>,
     limit: usize,
     hits: Cell<u64>,
 }
@@ -168,20 +197,51 @@ impl PlanCache {
     pub fn new(limit: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            order: RefCell::new(VecDeque::new()),
             limit: limit.max(1),
             hits: Cell::new(0),
         }
     }
 
-    #[must_use]
-    pub fn get(&self, body: BodyKey, quality: DisplayQuality) -> Option<CachedBodyPlan> {
-        let (tolerance, detail) = quality.key();
-        let cached = self.entries.get(&(body, tolerance, detail)).cloned();
+    fn promote(order: &mut VecDeque<(BodyKey, PlanCacheTag)>, key: (BodyKey, PlanCacheTag)) {
+        if let Some(pos) = order.iter().position(|existing| *existing == key) {
+            order.remove(pos);
+        }
+        order.push_back(key);
+    }
+
+    fn get_tag(&self, body: BodyKey, tag: PlanCacheTag) -> Option<CachedBodyPlan> {
+        let key = (body, tag);
+        let cached = self.entries.get(&key).cloned();
         if cached.is_some() {
             self.hits.set(self.hits.get().saturating_add(1));
+            Self::promote(&mut self.order.borrow_mut(), key);
         }
         cached
+    }
+
+    fn insert_tag(
+        &mut self,
+        body: BodyKey,
+        tag: PlanCacheTag,
+        plan: Arc<nodecraft_layers::tess::TessPlan>,
+        edge_ids: Vec<Option<String>>,
+        edge_classes: Vec<nodecraft_layers::PlanEdgeClass>,
+        stats: nodecraft_layers::TessStats,
+    ) {
+        let key = (body, tag);
+        self.entries.insert(key, CachedBodyPlan { plan, edge_ids, edge_classes, stats });
+        let order = self.order.get_mut();
+        Self::promote(order, key);
+        while self.entries.len() > self.limit {
+            let Some(oldest) = order.pop_front() else { break };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, body: BodyKey, quality: DisplayQuality) -> Option<CachedBodyPlan> {
+        self.get_tag(body, quality.key())
     }
 
     /// Number of successful plan lookups. Small camera moves that stay on the
@@ -204,19 +264,7 @@ impl PlanCache {
         edge_classes: Vec<nodecraft_layers::PlanEdgeClass>,
         stats: nodecraft_layers::TessStats,
     ) {
-        let (tolerance, detail) = quality.key();
-        let key = (body, tolerance, detail);
-        if self
-            .entries
-            .insert(key, CachedBodyPlan { plan, edge_ids, edge_classes, stats })
-            .is_none()
-        {
-            self.order.push_back(key);
-        }
-        while self.entries.len() > self.limit {
-            let Some(oldest) = self.order.pop_front() else { break };
-            self.entries.remove(&oldest);
-        }
+        self.insert_tag(body, quality.key(), plan, edge_ids, edge_classes, stats);
     }
 
     #[must_use]
@@ -230,7 +278,7 @@ impl PlanCache {
     }
 }
 
-/// Plan one immutable body.
+/// Plan one immutable body for display (using sampled display proofs).
 pub fn tessellate_body(
     brep: &Arc<nodecraft_solidcore::Brep>,
     quality: DisplayQuality,
@@ -239,6 +287,9 @@ pub fn tessellate_body(
         DisplayQuality::Full(tolerance) => nodecraft_layers::tessellate_kernel(brep, tolerance),
         DisplayQuality::Preview(detail) => {
             nodecraft_layers::tessellate_kernel_preview(brep, detail)
+        }
+        DisplayQuality::Spatial { base_chord, field } => {
+            nodecraft_layers::tessellate_kernel_spatial(brep, base_chord, &field)
         }
     }
 }
@@ -261,29 +312,63 @@ pub struct ExportMesh {
     pub stats: Vec<nodecraft_layers::TessStats>,
 }
 
-/// Build an export mesh at export tolerance. A cached plan is reused only when
-/// its quality key matches this export's tolerance.
+/// Build an export mesh at export tolerance using proved `scx_tess::plan`
+/// tessellation. Export plans are cached under a separate export tag so they
+/// never reuse sampled display plans even at the same tolerance.
 pub fn export_mesh(
     part: &ExactPart,
     options: ExportOptions,
     cache: &mut PlanCache,
 ) -> Result<ExportMesh, String> {
-    let display = mesh_part(part, DisplayQuality::Full(options.tolerance), cache)?;
-    if display.mesh.faces.is_empty() {
+    let tag = PlanCacheTag::Export(options.tolerance.to_bits());
+    let mut meshes = Vec::with_capacity(part.bodies.len());
+    let mut stats = Vec::with_capacity(part.bodies.len());
+    for body in &part.bodies {
+        let mut display = match cache.get_tag(body.key, tag) {
+            Some(cached) => nodecraft_layers::evaluate_plan_with_classes(
+                &cached.plan,
+                &cached.edge_ids,
+                &cached.edge_classes,
+            ),
+            None => {
+                let display =
+                    nodecraft_layers::tessellate_for_export(&body.brep, options.tolerance)?;
+                cache.insert_tag(
+                    body.key,
+                    tag,
+                    display.plan.clone(),
+                    display.plan_edge_ids.clone(),
+                    display.edge_classes.clone(),
+                    display.stats.clone(),
+                );
+                display
+            }
+        };
+        apply_brep_face_colors(body.brep.as_ref(), &mut display.mesh);
+        apply_placement(&mut display.mesh, &body.placement);
+        stats.push(display.stats);
+        meshes.push(display.mesh);
+    }
+    let mesh = if meshes.len() == 1 {
+        meshes.pop().unwrap_or_default()
+    } else {
+        nodecraft_mesh::merge_meshes(meshes)
+    };
+    if mesh.faces.is_empty() {
         return Err("export mesh is empty".into());
     }
-    if display.mesh.vertices.iter().flatten().any(|value| !value.is_finite()) {
+    if mesh.vertices.iter().flatten().any(|value| !value.is_finite()) {
         return Err("export mesh has a non-finite vertex".into());
     }
     if options.require_closed {
         // Plan evaluation shares vertices within a face but not across faces;
         // weld by position before checking that every edge has two faces.
         let point = |index: u32| -> Option<[i64; 3]> {
-            let p = display.mesh.vertices.get(index as usize)?;
+            let p = mesh.vertices.get(index as usize)?;
             Some(p.map(|value| (f64::from(value) * 1.0e6).round() as i64))
         };
         let mut edges = std::collections::HashMap::<[[i64; 3]; 2], usize>::new();
-        for face in &display.mesh.faces {
+        for face in &mesh.faces {
             let Some(points) = face.map(point).into_iter().collect::<Option<Vec<_>>>() else {
                 continue;
             };
@@ -296,7 +381,7 @@ pub fn export_mesh(
             return Err(format!("export mesh is not closed at edge {edge:?} ({count} faces)"));
         }
     }
-    Ok(ExportMesh { mesh: display.mesh, stats: display.stats })
+    Ok(ExportMesh { mesh, stats })
 }
 
 /// Write a Part as STEP through CADIR. The exact format writes the realized B-reps;
@@ -604,16 +689,15 @@ pub fn plan_part_with_qualities(
     // Keyed by body and quality: one geometry key is planned once per level and
     // every instance of that body reuses the same plan Arc. A scatter of one
     // shape therefore shares GPU meshes at each level.
-    let mut pending: BTreeMap<(BodyKey, u64, Option<u8>), (DisplayQuality, Vec<usize>)> =
+    let mut pending: BTreeMap<(BodyKey, PlanCacheTag), (DisplayQuality, Vec<usize>)> =
         BTreeMap::new();
     for (index, body) in part.bodies.iter().enumerate() {
         let quality = by_body.get(&body.key).copied().unwrap_or(default);
         if let Some(cached) = cache.get(body.key, quality) {
             planned[index] = Some(cached);
         } else {
-            let (tolerance, detail) = quality.key();
             pending
-                .entry((body.key, tolerance, detail))
+                .entry((body.key, quality.key()))
                 .or_insert_with(|| (quality, Vec::new()))
                 .1
                 .push(index);
@@ -650,17 +734,25 @@ pub fn plan_part_with_qualities(
                         for (quality, indices) in chunk {
                             let Some(index) = indices.first() else { continue };
                             let body = &part.bodies[*index];
-                            let (tolerance, detail) = match *quality {
-                                DisplayQuality::Full(tolerance) => (tolerance, None),
-                                DisplayQuality::Preview(detail) => {
-                                    (DEFAULT_TOLERANCE, Some(detail))
+                            let data = match *quality {
+                                DisplayQuality::Full(tolerance) => nodecraft_layers::plan_kernel(
+                                    body.brep.as_ref(),
+                                    tolerance,
+                                    None,
+                                )?,
+                                DisplayQuality::Preview(detail) => nodecraft_layers::plan_kernel(
+                                    body.brep.as_ref(),
+                                    DEFAULT_TOLERANCE,
+                                    Some(detail),
+                                )?,
+                                DisplayQuality::Spatial { base_chord, field } => {
+                                    nodecraft_layers::plan_kernel_spatial(
+                                        body.brep.as_ref(),
+                                        base_chord,
+                                        &field,
+                                    )?
                                 }
                             };
-                            let data = nodecraft_layers::plan_kernel(
-                                body.brep.as_ref(),
-                                tolerance,
-                                detail,
-                            )?;
                             out.push((
                                 body.key,
                                 *quality,
@@ -692,8 +784,7 @@ pub fn plan_part_with_qualities(
                 data.edge_classes.clone(),
                 data.stats.clone(),
             );
-            let (tolerance, detail) = quality.key();
-            if let Some((_, indices)) = pending.get(&(key, tolerance, detail)) {
+            if let Some((_, indices)) = pending.get(&(key, quality.key())) {
                 for &index in indices {
                     planned[index] = Some(data.clone());
                 }
@@ -929,7 +1020,7 @@ fn apply_brep_face_colors(brep: &nodecraft_solidcore::Brep, mesh: &mut nodecraft
                 .rsplit_once("face:")
                 .and_then(|(_, tail)| tail.parse::<usize>().ok())
                 .and_then(|index| by_face.get(&index).copied())
-                .unwrap_or([0.32, 0.34, 0.37])
+                .unwrap_or(DEFAULT_FACE_COLOUR)
         })
         .collect();
 }
@@ -1291,6 +1382,66 @@ mod tests {
     }
 
     #[test]
+    fn export_mesh_does_not_reuse_sampled_display_plan_at_same_tolerance() {
+        let brep = cylinder_brep([0.0, 0.0, 0.0], 10.0, 30.0);
+        let part = ExactPart {
+            bodies: vec![ExactBody {
+                key: BodyKey::new(42, 0),
+                brep: Arc::new(brep),
+                placement: Placement::identity(),
+                material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
+            }],
+            datums: Vec::new(),
+        };
+        let mut cache = PlanCache::new(4);
+        let _display = mesh_part(&part, DisplayQuality::Full(0.2), &mut cache).expect("display");
+        assert_eq!(cache.len(), 1);
+        let hits_before = cache.hits();
+        let export =
+            export_mesh(&part, ExportOptions { tolerance: 0.2, require_closed: true }, &mut cache)
+                .expect("export");
+        assert!(!export.mesh.faces.is_empty());
+        assert_eq!(cache.hits(), hits_before, "export must not reuse a sampled display plan");
+        assert_eq!(cache.len(), 2, "export must store under its own cache tag");
+        // Repeated export at the same tolerance hits the export entry.
+        let _export2 =
+            export_mesh(&part, ExportOptions { tolerance: 0.2, require_closed: true }, &mut cache)
+                .expect("export 2");
+        assert_eq!(cache.hits(), hits_before + 1);
+    }
+
+    #[test]
+    fn spatial_quality_is_part_of_plan_cache_key_and_plannable() {
+        let brep = cylinder_brep([0.0, 0.0, 0.0], 10.0, 500.0);
+        let key = BodyKey::new(99, 0);
+        let part = ExactPart {
+            bodies: vec![ExactBody {
+                key,
+                brep: Arc::new(brep),
+                placement: Placement::identity(),
+                material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
+            }],
+            datums: Vec::new(),
+        };
+        let field = SpatialFieldSpec::quantized([0.0, -40.0, 10.0], 4.0, 0.0014, 24.0, 1.5, 12.0)
+            .expect("field");
+        let spatial = DisplayQuality::Spatial { base_chord: 0.8, field };
+        assert_eq!(spatial.base_tolerance(), Some(0.8));
+        assert_eq!(DisplayQuality::Preview(2).base_tolerance(), None);
+
+        let mut cache = PlanCache::new(4);
+        let first = plan_part(&part, spatial, &mut cache).expect("spatial plan");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(key, DisplayQuality::Full(0.8)).is_none());
+        let second = plan_part(&part, spatial, &mut cache).expect("cached spatial plan");
+        assert!(Arc::ptr_eq(&first.plans[0].plan, &second.plans[0].plan));
+    }
+
+    #[test]
     fn plan_instance_carries_provenance_and_face_origins() {
         let brep = box_brep([-5.0, -5.0, -5.0], [10.0, 10.0, 10.0]);
         let face_count = brep.faces().count();
@@ -1340,5 +1491,27 @@ mod tests {
             colours[1..].iter().all(|&c| c == DEFAULT_FACE_COLOUR),
             "unauthored faces on a partially coloured body must use sRGB DEFAULT_FACE_COLOUR"
         );
+    }
+
+    #[test]
+    fn plan_cache_promotes_recently_accessed_entries_for_lru_eviction() {
+        let brep = Arc::new(box_brep([-5.0, -5.0, -5.0], [10.0, 10.0, 10.0]));
+        let quality = DisplayQuality::Full(0.35);
+        let tess = tessellate_body(&brep, quality).expect("tessellate");
+        let plan = Arc::new(tess.plan);
+        let mut cache = PlanCache::new(2);
+        let key_a = BodyKey::new(1, 0);
+        let key_b = BodyKey::new(2, 0);
+        let key_c = BodyKey::new(3, 0);
+
+        cache.insert(key_a, quality, Arc::clone(&plan), Vec::new(), Vec::new(), tess.stats.clone());
+        cache.insert(key_b, quality, Arc::clone(&plan), Vec::new(), Vec::new(), tess.stats.clone());
+        // Touch A so B becomes least recently used.
+        assert!(cache.get(key_a, quality).is_some());
+        cache.insert(key_c, quality, Arc::clone(&plan), Vec::new(), Vec::new(), tess.stats);
+
+        assert!(cache.get(key_a, quality).is_some(), "recently accessed A must stay cached");
+        assert!(cache.get(key_b, quality).is_none(), "least recently used B must be evicted");
+        assert!(cache.get(key_c, quality).is_some(), "newly inserted C must stay cached");
     }
 }

@@ -251,6 +251,7 @@ pub struct BackdropRenderer {
     composite: wgpu::RenderPipeline,
     sharp: wgpu::RenderPipeline,
     bind_scene: wgpu::BindGroup,
+    external_bind: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     params: wgpu::Buffer,
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -486,6 +487,7 @@ impl BackdropRenderer {
             composite,
             sharp,
             bind_scene,
+            external_bind: None,
             params,
             bgl,
             sampler,
@@ -623,7 +625,12 @@ impl BackdropRenderer {
             hatch: Default::default(),
             sky: [0.0, 1.0, 0.0, 0.0],
         };
-        let external_bind = external_source.map(|(view, _)| self.bind_source(device, view));
+        if let Some((view, _)) = external_source
+            && self.external_bind.as_ref().is_none_or(|(cached, _)| cached != view)
+        {
+            let bind = self.bind_source(device, view);
+            self.external_bind = Some((view.clone(), bind));
+        }
         if external_source.is_none() {
             self.renderer.prepare(device, queue, encoder, &backdrop);
             crate::gpu_profiler::render_pass(
@@ -709,7 +716,11 @@ impl BackdropRenderer {
                 }
             };
 
-        let bind_scene = external_bind.as_ref().unwrap_or(&self.bind_scene);
+        let bind_scene = if external_source.is_some() {
+            self.external_bind.as_ref().map_or(&self.bind_scene, |(_, bind)| bind)
+        } else {
+            &self.bind_scene
+        };
         if radius_pt <= f32::EPSILON {
             let u =
                 BlurUniform { crop: source_crop, gauss: [0.0, 0.0, 0.0, GLASS_SATURATION], tint };

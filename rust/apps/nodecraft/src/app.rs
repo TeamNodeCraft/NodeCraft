@@ -691,7 +691,7 @@ fn dim_breakpoint_mesh(breakpoint: &Mesh) -> Mesh {
         mesh.face_groups = (0..mesh.faces.len()).map(|index| format!("face:{index}")).collect();
     }
     let colors = if mesh.face_colors.is_empty() {
-        vec![[0.32, 0.34, 0.37]; mesh.faces.len()]
+        vec![nodecraft_display::DEFAULT_FACE_COLOUR; mesh.faces.len()]
     } else {
         mesh.face_colors.clone()
     };
@@ -1056,6 +1056,7 @@ pub struct NodeCraftApp {
     provenance_menu_saved_trace: Option<(Option<String>, HashSet<String>)>,
     provenance_menu_saved_selection: Option<(HashSet<String>, HashSet<ConnectionKey>)>,
     provenance_menu_last_hovered: Option<String>,
+    provenance_menu_trail: Vec<String>,
     tabs: Vec<DocumentTab>,
     group_tabs: HashMap<u64, GroupTab>,
     graph_tab_icon: Option<(egui::Color32, egui::TextureHandle)>,
@@ -1104,20 +1105,19 @@ pub struct NodeCraftApp {
     last_pointer: Option<egui::Pos2>,
 }
 
-/// Whether the next mesh result should keep the current camera. A target change
-/// normally refits, but entering/leaving a topology selection explicitly asks to
-/// preserve the view so the inspector edit does not move the 3D viewport.
+/// Whether the next mesh result should keep the current camera.
+///
+/// Only the user alters the 3D viewport camera: once a document's camera has
+/// been initialized, no node evaluation, target switch, eye/breakpoint toggle,
+/// or empty-to-non-empty transition ever refits or moves the camera.
 fn mesh_preserves_camera(
     camera_initialized: bool,
-    had_mesh: bool,
-    same_target: bool,
+    _had_mesh: bool,
+    _same_target: bool,
     requested: bool,
-    explicit_view: bool,
+    _explicit_view: bool,
 ) -> bool {
-    // An explicit breakpoint activation always frames the target's current
-    // geometry; preserving the old camera could leave it off-screen when an
-    // upstream edit (for example a suppression) moved the body.
-    !explicit_view && (requested || (camera_initialized && had_mesh && same_target))
+    camera_initialized || requested
 }
 
 /// Build the atomic command set for resizing an inline graph's body ports.
@@ -1477,7 +1477,7 @@ impl NodeCraftApp {
             node_editor.install_gpu(
                 render_state,
                 crate::gpu_viewport::msaa_samples(),
-                solidcraft_viewport_gpu::depth_format(&render_state.device, true),
+                crate::gpu_viewport::eframe_depth_format(),
             );
         }
         // The profiler slot is cheap while off: it holds device/queue handles
@@ -1670,6 +1670,7 @@ impl NodeCraftApp {
             provenance_menu_saved_trace: None,
             provenance_menu_saved_selection: None,
             provenance_menu_last_hovered: None,
+            provenance_menu_trail: Vec::new(),
             tabs: Vec::new(),
             group_tabs: HashMap::new(),
             graph_tab_icon: None,
@@ -3431,6 +3432,20 @@ impl NodeCraftApp {
         }
     }
 
+    fn delete_frame(&mut self, frame_id: &str) {
+        self.apply_commands(
+            &[Command::RemoveGroup { id: frame_id.to_owned() }],
+            Some("remove-frame"),
+        );
+        if self.selected_group.as_deref() == Some(frame_id) {
+            self.selected_group = None;
+        }
+        if self.editing_group.as_deref() == Some(frame_id) {
+            self.editing_group = None;
+        }
+        self.status = "Deleted frame".to_owned();
+    }
+
     fn convert_frame_to_graph(&mut self, frame_id: &str) {
         let (definition_ids, definition_names) = self.definition_registry();
         let Some(session) = &self.session else { return };
@@ -5181,13 +5196,218 @@ impl NodeCraftApp {
             .unwrap_or_default()
     }
 
+    /// Build the exact provenance highlight set for a picked 3D feature:
+    /// every node in `trail` (up to `up_to` if provided) plus the upstream
+    /// generator chain of the earliest creator node in `trail` (e.g. the
+    /// `Spline` / `Sketch` feeding a `Pipe` or `Extrude`), without pulling in
+    /// unrelated sibling branches merged by downstream `Combine`/`Mirror` nodes.
+    fn provenance_lineage(
+        doc: &GraphDocument,
+        trail: &[String],
+        up_to: Option<&str>,
+    ) -> HashSet<String> {
+        let mut lineage = HashSet::new();
+        let existing: HashSet<&str> = doc.nodes.iter().map(|n| n.id.as_str()).collect();
+        let mut earliest: Option<&str> = None;
+        for id in trail {
+            if existing.contains(id.as_str()) {
+                if earliest.is_none() {
+                    earliest = Some(id.as_str());
+                }
+                lineage.insert(id.clone());
+            }
+            if up_to.is_some_and(|target| target == id.as_str()) {
+                break;
+            }
+        }
+        if let Some(root) = earliest {
+            lineage.extend(nodecraft_node_canvas::canvas::upstream_lineage(doc, root));
+        } else if let Some(target) = up_to
+            && existing.contains(target)
+        {
+            lineage.insert(target.to_owned());
+        }
+        lineage
+    }
+
+    /// Apply any 3D viewport provenance click, miss, or right-click menu state
+    /// to the node editor selection and traced lineage before the node editor
+    /// paints, so both panels update on the exact same frame with zero blank frames.
+    fn sync_viewport_provenance(&mut self) {
+        let quick_actions = self.viewport.take_provenance_quick_actions();
+        if !quick_actions.is_empty() {
+            let mut needs_eval = false;
+            let mut edited_node: Option<String> = None;
+            for action in quick_actions {
+                match action {
+                    crate::viewport::ProvenanceQuickAction::SetValue { node_id, field, value } => {
+                        let coalesce = format!("provenance-quick:{node_id}:{field}");
+                        if self.apply_commands(
+                            &[Command::SetValue { node: node_id.clone(), field, value }],
+                            Some(&coalesce),
+                        ) {
+                            needs_eval = true;
+                            edited_node = Some(node_id);
+                        }
+                    }
+                    crate::viewport::ProvenanceQuickAction::ToggleSuppressed { node_id } => {
+                        if self.toggle_node_suppressed(&node_id) {
+                            edited_node = Some(node_id);
+                        }
+                    }
+                }
+            }
+            if let Some(node_id) = edited_node
+                && let Some(session) = &self.session
+            {
+                let doc = session.document();
+                let lineage =
+                    Self::provenance_lineage(doc, &self.provenance_menu_trail, Some(&node_id));
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(node_id.clone());
+                self.selected_connections.clear();
+                self.selected_group = None;
+                self.node_editor.set_traced_lineage(Some(node_id), lineage);
+                // Commit the quick edit so closing the menu afterwards does not
+                // revert selection or canvas view back to the pre-menu state.
+                self.provenance_menu_saved_view = None;
+                self.provenance_menu_saved_trace = None;
+                self.provenance_menu_saved_selection = None;
+            }
+            if needs_eval {
+                self.evaluate();
+            }
+            self.egui_ctx.request_repaint();
+        }
+        if let Some(pick) = self.viewport.take_provenance_pick()
+            && let Some(session) = &self.session
+        {
+            let doc = session.document();
+            let target = if doc.nodes.iter().any(|n| n.id == pick.primary_node) {
+                Some(pick.primary_node.clone())
+            } else {
+                pick.trail.iter().rev().find(|id| doc.nodes.iter().any(|n| n.id == **id)).cloned()
+            };
+            if let Some(node_id) = target {
+                let lineage = Self::provenance_lineage(doc, &pick.trail, None);
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(node_id.clone());
+                self.selected_connections.clear();
+                self.selected_group = None;
+                self.node_editor.set_traced_lineage(Some(node_id), lineage);
+                self.egui_ctx.request_repaint();
+            }
+        }
+        if self.viewport.take_provenance_miss() {
+            self.selected_nodes.clear();
+            self.selected_connections.clear();
+            self.selected_group = None;
+            self.node_editor.clear_traced_lineage();
+            self.egui_ctx.request_repaint();
+        }
+        if let Some(node_id) = self.viewport.take_provenance_menu_action()
+            && let Some(session) = &self.session
+        {
+            let trail = std::mem::take(&mut self.provenance_menu_trail);
+            self.provenance_menu_saved_view = None;
+            self.provenance_menu_saved_trace = None;
+            self.provenance_menu_saved_selection = None;
+            self.provenance_menu_last_hovered = None;
+            let doc = session.document();
+            if doc.nodes.iter().any(|n| n.id == node_id) {
+                let lineage = Self::provenance_lineage(doc, &trail, Some(&node_id));
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(node_id.clone());
+                self.selected_connections.clear();
+                self.selected_group = None;
+                self.node_editor.set_traced_lineage(Some(node_id.clone()), lineage);
+                if let Some(roi) = NodeEditor::node_roi(doc, &node_id) {
+                    self.node_editor.animate_to_roi_with_max_zoom(
+                        roi,
+                        Some(0.30),
+                        Duration::from_millis(240),
+                    );
+                } else {
+                    self.node_editor.focus_node(&node_id, doc);
+                }
+                self.egui_ctx.request_repaint();
+            }
+        } else if self.viewport.provenance_menu_open() {
+            if self.provenance_menu_saved_view.is_none() {
+                self.provenance_menu_saved_view = Some(self.node_editor.view_state());
+                self.provenance_menu_saved_trace = Some(self.node_editor.traced_state());
+                self.provenance_menu_saved_selection =
+                    Some((self.selected_nodes.clone(), self.selected_connections.clone()));
+                if let Some(pick) = self.viewport.provenance_menu_pick()
+                    && let Some(session) = &self.session
+                {
+                    self.provenance_menu_trail = pick.trail.clone();
+                    let doc = session.document();
+                    let target = if doc.nodes.iter().any(|n| n.id == pick.primary_node) {
+                        Some(pick.primary_node.clone())
+                    } else {
+                        pick.trail
+                            .iter()
+                            .rev()
+                            .find(|id| doc.nodes.iter().any(|n| n.id == **id))
+                            .cloned()
+                    };
+                    if let Some(node_id) = target {
+                        let lineage = Self::provenance_lineage(doc, &pick.trail, None);
+                        self.selected_nodes.clear();
+                        self.selected_connections.clear();
+                        self.selected_group = None;
+                        self.node_editor.set_traced_lineage(Some(node_id), lineage);
+                        self.egui_ctx.request_repaint();
+                    }
+                }
+            }
+            let hovered = self.viewport.hovered_provenance_menu_node().map(str::to_owned);
+            if hovered != self.provenance_menu_last_hovered {
+                self.provenance_menu_last_hovered = hovered.clone();
+                if let Some(node_id) = hovered
+                    && let Some(session) = &self.session
+                {
+                    let doc = session.document();
+                    let lineage =
+                        Self::provenance_lineage(doc, &self.provenance_menu_trail, Some(&node_id));
+                    self.selected_nodes.clear();
+                    self.selected_connections.clear();
+                    self.selected_group = None;
+                    self.node_editor.set_traced_lineage(Some(node_id.clone()), lineage);
+                    if let Some(roi) = NodeEditor::node_roi(doc, &node_id) {
+                        self.node_editor.animate_to_roi_with_max_zoom(
+                            roi,
+                            Some(0.30),
+                            Duration::from_millis(240),
+                        );
+                    }
+                    self.egui_ctx.request_repaint();
+                }
+            }
+        } else if let Some((saved_pan, saved_zoom)) = self.provenance_menu_saved_view.take() {
+            self.provenance_menu_last_hovered = None;
+            self.provenance_menu_trail.clear();
+            if let Some((saved_primary, saved_lineage)) = self.provenance_menu_saved_trace.take() {
+                self.node_editor.set_traced_lineage(saved_primary, saved_lineage);
+            }
+            if let Some((saved_nodes, saved_conns)) = self.provenance_menu_saved_selection.take() {
+                self.selected_nodes = saved_nodes;
+                self.selected_connections = saved_conns;
+            }
+            self.node_editor.animate_to_view(saved_pan, saved_zoom, Duration::from_millis(280));
+            self.egui_ctx.request_repaint();
+        }
+    }
+
     fn sync_selected_faces(&mut self) {
-        let ids = if self.viewport.selection_mode() == crate::viewport::SelectionMode::Face {
-            self.selected_face_references()
-        } else {
-            Vec::new()
-        };
-        self.viewport.set_selected_faces(ids);
+        // In `SelectionMode::Object`, `selected_faces` holds the persistent
+        // provenance face highlight from 3D viewport clicks; only overwrite it
+        // while a feature's face-pick session is active.
+        if self.viewport.selection_mode() == crate::viewport::SelectionMode::Face {
+            let ids = self.selected_face_references();
+            self.viewport.set_selected_faces(ids);
+        }
     }
 
     /// Resolve the evaluated 3D construction plane wired into a `sketch` node's
@@ -7155,6 +7375,7 @@ impl NodeCraftApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
 
+        crate::widgets::sync_locked_number_drag(ctx);
         self.poll_capture(ctx);
     }
 
@@ -7354,30 +7575,33 @@ impl NodeCraftApp {
         if !typing
             && self.editing_sketch.is_none()
             && self.script_editor.is_none()
-            && (!self.selected_nodes.is_empty() || !self.selected_connections.is_empty())
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
-            let removed_nodes = self.selected_nodes.clone();
-            let commands = delete_selection_commands(
-                self.session.as_ref().map(Session::document),
-                &self.selected_nodes,
-                &self.selected_connections,
-            );
-            let (commands, removed_definitions) =
-                self.add_definition_removals(commands, &removed_nodes);
-            let node_count = self.selected_nodes.len();
-            let cable_count = self.selected_connections.len();
-            self.selected_nodes.clear();
-            self.selected_connections.clear();
-            self.viewer_breakpoint = None;
-            if self.apply_commands(&commands, Some("delete-selection")) {
-                self.close_tabs_for_removed_definitions(&removed_definitions);
-                self.evaluate();
-                self.status = format!(
-                    "Deleted {node_count} node{} and {cable_count} cable{}",
-                    if node_count == 1 { "" } else { "s" },
-                    if cable_count == 1 { "" } else { "s" }
+            if !self.selected_nodes.is_empty() || !self.selected_connections.is_empty() {
+                let removed_nodes = self.selected_nodes.clone();
+                let commands = delete_selection_commands(
+                    self.session.as_ref().map(Session::document),
+                    &self.selected_nodes,
+                    &self.selected_connections,
                 );
+                let (commands, removed_definitions) =
+                    self.add_definition_removals(commands, &removed_nodes);
+                let node_count = self.selected_nodes.len();
+                let cable_count = self.selected_connections.len();
+                self.selected_nodes.clear();
+                self.selected_connections.clear();
+                self.viewer_breakpoint = None;
+                if self.apply_commands(&commands, Some("delete-selection")) {
+                    self.close_tabs_for_removed_definitions(&removed_definitions);
+                    self.evaluate();
+                    self.status = format!(
+                        "Deleted {node_count} node{} and {cable_count} cable{}",
+                        if node_count == 1 { "" } else { "s" },
+                        if cable_count == 1 { "" } else { "s" }
+                    );
+                }
+            } else if let Some(gid) = self.selected_group.clone() {
+                self.delete_frame(&gid);
             }
         }
         let theme = crate::theme::get();
@@ -7997,13 +8221,23 @@ impl NodeCraftApp {
                     && (self.viewport.provenance_menu_open()
                         || ui.input(|i| i.pointer.secondary_released()))
                 {
-                    let labels: HashMap<String, String> = session
-                        .document()
-                        .nodes
-                        .iter()
-                        .map(|n| (n.id.clone(), inspector::node_title(n)))
-                        .collect();
+                    let mut labels = HashMap::new();
+                    let mut nodes = HashMap::new();
+                    for n in &session.document().nodes {
+                        let label = inspector::node_title(n);
+                        labels.insert(n.id.clone(), label.clone());
+                        nodes.insert(
+                            n.id.clone(),
+                            crate::viewport::ProvenanceNodeInfo {
+                                label,
+                                node_type: n.node_type.clone(),
+                                suppressed: n.suppressed,
+                                values: n.values.clone(),
+                            },
+                        );
+                    }
                     self.viewport.set_node_labels(labels);
+                    self.viewport.set_provenance_nodes(nodes);
                 }
                 self.viewport.show_with_backdrop_blockers(
                     ui,
@@ -8011,6 +8245,7 @@ impl NodeCraftApp {
                     &[panel_rect, inspector_rect],
                     backdrop_rect,
                 );
+                self.sync_viewport_provenance();
             }
             if !viewport_only
                 && !script_editor_open
@@ -8158,129 +8393,6 @@ impl NodeCraftApp {
                 }
                 self.status = "Edge pick ignored: preview not ready".to_owned();
             }
-        }
-        if let Some(pick) = self.viewport.take_provenance_pick()
-            && let Some(session) = &self.session
-        {
-            let doc = session.document();
-            let target = if doc.nodes.iter().any(|n| n.id == pick.primary_node) {
-                Some(pick.primary_node.clone())
-            } else {
-                pick.trail.iter().rev().find(|id| doc.nodes.iter().any(|n| n.id == **id)).cloned()
-            };
-            if let Some(node_id) = target {
-                let mut lineage = nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
-                for id in &pick.trail {
-                    if doc.nodes.iter().any(|n| n.id == *id) {
-                        lineage.insert(id.clone());
-                    }
-                }
-                self.selected_nodes.clear();
-                self.selected_nodes.insert(node_id.clone());
-                self.selected_connections.clear();
-                self.selected_group = None;
-                self.node_editor.set_traced_lineage(Some(node_id), lineage);
-                self.egui_ctx.request_repaint();
-            }
-        }
-        if self.viewport.take_provenance_miss() {
-            self.node_editor.clear_traced_lineage();
-            self.egui_ctx.request_repaint();
-        }
-        if let Some(node_id) = self.viewport.take_provenance_menu_action()
-            && let Some(session) = &self.session
-        {
-            self.provenance_menu_saved_view = None;
-            self.provenance_menu_saved_trace = None;
-            self.provenance_menu_saved_selection = None;
-            self.provenance_menu_last_hovered = None;
-            let doc = session.document();
-            if doc.nodes.iter().any(|n| n.id == node_id) {
-                let lineage = nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
-                self.selected_nodes.clear();
-                self.selected_nodes.insert(node_id.clone());
-                self.selected_connections.clear();
-                self.selected_group = None;
-                self.node_editor.set_traced_lineage(Some(node_id.clone()), lineage);
-                if let Some(roi) = NodeEditor::node_roi(doc, &node_id) {
-                    self.node_editor.animate_to_roi_with_max_zoom(
-                        roi,
-                        Some(0.30),
-                        Duration::from_millis(240),
-                    );
-                } else {
-                    self.node_editor.focus_node(&node_id, doc);
-                }
-                self.egui_ctx.request_repaint();
-            }
-        } else if self.viewport.provenance_menu_open() {
-            if self.provenance_menu_saved_view.is_none() {
-                self.provenance_menu_saved_view = Some(self.node_editor.view_state());
-                self.provenance_menu_saved_trace = Some(self.node_editor.traced_state());
-                self.provenance_menu_saved_selection =
-                    Some((self.selected_nodes.clone(), self.selected_connections.clone()));
-                if let Some(pick) = self.viewport.provenance_menu_pick()
-                    && let Some(session) = &self.session
-                {
-                    let doc = session.document();
-                    let target = if doc.nodes.iter().any(|n| n.id == pick.primary_node) {
-                        Some(pick.primary_node.clone())
-                    } else {
-                        pick.trail
-                            .iter()
-                            .rev()
-                            .find(|id| doc.nodes.iter().any(|n| n.id == **id))
-                            .cloned()
-                    };
-                    if let Some(node_id) = target {
-                        let mut lineage =
-                            nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
-                        for id in &pick.trail {
-                            if doc.nodes.iter().any(|n| n.id == *id) {
-                                lineage.insert(id.clone());
-                            }
-                        }
-                        self.selected_nodes.clear();
-                        self.selected_connections.clear();
-                        self.selected_group = None;
-                        self.node_editor.set_traced_lineage(Some(node_id), lineage);
-                        self.egui_ctx.request_repaint();
-                    }
-                }
-            }
-            let hovered = self.viewport.hovered_provenance_menu_node().map(str::to_owned);
-            if hovered != self.provenance_menu_last_hovered {
-                self.provenance_menu_last_hovered = hovered.clone();
-                if let Some(node_id) = hovered
-                    && let Some(session) = &self.session
-                {
-                    let doc = session.document();
-                    let lineage = nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
-                    self.selected_nodes.clear();
-                    self.selected_connections.clear();
-                    self.selected_group = None;
-                    self.node_editor.set_traced_lineage(Some(node_id.clone()), lineage);
-                    if let Some(roi) = NodeEditor::node_roi(doc, &node_id) {
-                        self.node_editor.animate_to_roi_with_max_zoom(
-                            roi,
-                            Some(0.30),
-                            Duration::from_millis(240),
-                        );
-                    }
-                    self.egui_ctx.request_repaint();
-                }
-            }
-        } else if let Some((saved_pan, saved_zoom)) = self.provenance_menu_saved_view.take() {
-            self.provenance_menu_last_hovered = None;
-            if let Some((saved_primary, saved_lineage)) = self.provenance_menu_saved_trace.take() {
-                self.node_editor.set_traced_lineage(saved_primary, saved_lineage);
-            }
-            if let Some((saved_nodes, saved_conns)) = self.provenance_menu_saved_selection.take() {
-                self.selected_nodes = saved_nodes;
-                self.selected_connections = saved_conns;
-            }
-            self.node_editor.animate_to_view(saved_pan, saved_zoom, Duration::from_millis(280));
-            self.egui_ctx.request_repaint();
         }
 
         let theme = crate::theme::get();
@@ -8859,10 +8971,7 @@ impl NodeCraftApp {
         if let Some(gid) = group_convert {
             self.convert_frame_to_graph(&gid);
         } else if let Some(gid) = group_delete {
-            self.apply_commands(&[Command::RemoveGroup { id: gid }], Some("remove-frame"));
-            self.selected_group = None;
-            self.editing_group = None;
-            self.status = "Deleted frame".to_owned();
+            self.delete_frame(&gid);
         } else if let Some(group) = group_update {
             let coalesce = format!("frame:{}", group.id);
             self.apply_commands(&[Command::SetGroup { group }], Some(&coalesce));
@@ -8888,6 +8997,8 @@ impl NodeCraftApp {
                     // Selection is independent of the viewer breakpoint. Only the
                     // eye control changes what the engine/viewport evaluates.
                     self.clear_edit_target();
+                    self.node_editor.clear_traced_lineage();
+                    self.viewport.clear_provenance_selection();
                     if !additive {
                         self.selected_nodes.clear();
                         self.selected_nodes.insert(id);
@@ -8986,11 +9097,9 @@ impl NodeCraftApp {
                     self.activate_node(&id);
                 }
                 NodeEditorAction::SetViewerBreakpoint { id } => {
-                    // The eye controls the viewer only; it never mutates selection.
-                    // Activating a breakpoint frames its current geometry, even
-                    // when the same target was already shown implicitly.
-                    self.viewer_breakpoint = Some(id.clone());
-                    self.request_view(id);
+                    // The eye controls which node is displayed only; it never
+                    // mutates selection or moves the 3D viewport camera.
+                    self.viewer_breakpoint = Some(id);
                     self.evaluate();
                 }
                 NodeEditorAction::CleanupLayout { mode } => {
@@ -9180,6 +9289,7 @@ impl NodeCraftApp {
                         self.selected_nodes.clear();
                         self.selected_connections.clear();
                         self.node_editor.clear_traced_lineage();
+                        self.viewport.clear_provenance_selection();
                     }
                 }
                 NodeEditorAction::SetPositions(positions) => {
@@ -12379,16 +12489,16 @@ mod tests {
 
     #[test]
     fn entering_a_topology_selection_keeps_the_viewport_camera() {
-        // Same target: always preserve; different target: only when the selection
-        // transition asked for it.
+        // Once the camera is initialized (or preservation was explicitly requested),
+        // no node or breakpoint evaluation moves the 3D viewport camera; only the
+        // initial uninitialized load frames the scene.
+        assert!(!mesh_preserves_camera(false, false, false, false, false));
         assert!(mesh_preserves_camera(true, true, true, false, false));
-        assert!(!mesh_preserves_camera(true, true, false, false, false));
+        assert!(mesh_preserves_camera(true, true, false, false, false));
         assert!(mesh_preserves_camera(true, true, false, true, false));
         assert!(mesh_preserves_camera(false, false, false, true, false));
-        // Activating the breakpoint frames its current geometry even when the
-        // target did not change, so a moved body cannot stay off-screen.
-        assert!(!mesh_preserves_camera(true, true, true, false, true));
-        assert!(!mesh_preserves_camera(true, true, false, true, true));
+        assert!(mesh_preserves_camera(true, true, true, false, true));
+        assert!(mesh_preserves_camera(true, true, false, true, true));
     }
 
     #[test]

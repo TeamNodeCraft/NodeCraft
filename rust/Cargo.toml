@@ -15,6 +15,7 @@ members = [
   "crates/nodecraft-macos",
   "crates/nodecraft-expr",
   "crates/nodecraft-dock",
+  "crates/nodecraft-node-canvas",
   "crates/nodecraft-color-picker",
   "crates/nodecraft-script-editor",
   "crates/nodecraft-session",

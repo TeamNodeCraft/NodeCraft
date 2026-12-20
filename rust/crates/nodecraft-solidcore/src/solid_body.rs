@@ -170,12 +170,17 @@ impl SolidBody {
                 Ok(())
             }
             Err(error) => {
-                let mapped = map_scx_error(OpKind::Body, error.kind(), &error);
+                let kind = error.kind();
+                let mapped = map_scx_error(OpKind::Body, kind, &error);
                 if matches!(mapped, SessionError::Cancelled) {
                     return Err(mapped);
                 }
                 let reason = error.to_string();
-                self.write_proof(ProofState::Refused(reason.clone()));
+                if matches!(kind, scx_num::error::ErrorKind::Exhausted) {
+                    self.write_proof(ProofState::Undecided(reason));
+                } else {
+                    self.write_proof(ProofState::Refused(reason));
+                }
                 Err(mapped)
             }
         }

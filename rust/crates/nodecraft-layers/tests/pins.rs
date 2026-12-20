@@ -6,12 +6,9 @@
 
 use std::path::Path;
 
-fn revs(text: &str) -> Vec<String> {
+fn revs_for_prefix(text: &str, prefix: &str) -> Vec<String> {
     text.lines()
-        .filter(|line| {
-            let line = line.trim_start();
-            line.starts_with("solidcore")
-        })
+        .filter(|line| line.trim_start().starts_with(prefix))
         .filter_map(|line| {
             let rest = line.split("rev = \"").nth(1)?;
             rest.split('"').next().map(str::to_owned)
@@ -23,7 +20,7 @@ fn revs(text: &str) -> Vec<String> {
 fn workspace_uses_one_solidcore_revision() {
     let rust = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let workspace = std::fs::read_to_string(rust.join("Cargo.toml")).expect("workspace manifest");
-    let revs = revs(&workspace);
+    let revs = revs_for_prefix(&workspace, "solidcore");
     assert!(!revs.is_empty(), "no SolidCore workspace pins found");
     let first = &revs[0];
     assert!(
@@ -31,6 +28,20 @@ fn workspace_uses_one_solidcore_revision() {
         "SolidCore workspace dependencies must share one revision: {revs:?}"
     );
     assert_eq!(first.len(), 40, "SolidCore pin should be a full commit hash");
+}
+
+#[test]
+fn workspace_uses_one_scx_revision() {
+    let rust = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workspace = std::fs::read_to_string(rust.join("Cargo.toml")).expect("workspace manifest");
+    let revs = revs_for_prefix(&workspace, "scx-");
+    assert!(!revs.is_empty(), "no scx-* workspace pins found");
+    let first = &revs[0];
+    assert!(
+        revs.iter().all(|rev| rev == first),
+        "scx-* workspace dependencies must share one revision: {revs:?}"
+    );
+    assert_eq!(first.len(), 40, "scx-* pin should be a full commit hash");
 }
 
 #[test]
@@ -55,19 +66,41 @@ fn member_manifests_do_not_repeat_the_solidcore_pin() {
         }
     }
     assert!(!members.is_empty(), "workspace has no members");
+    let workspace_solidcraft_rev = revs_for_prefix(&workspace, "solidcore").into_iter().next();
+    let forbidden_urls = [
+        "github.com/tangency-labs/solidcore",
+        "github.com/tangency-labs/solidcraft",
+        "github.com/tangency-labs/scx",
+    ];
     let mut offenders = Vec::new();
     for member in members {
         let manifest = rust.join(&member).join("Cargo.toml");
         let Ok(text) = std::fs::read_to_string(&manifest) else { continue };
         for line in text.lines() {
-            if line.contains("github.com/tangency-labs/solidcore") {
-                offenders.push(format!("{}: {}", manifest.display(), line.trim()));
+            if !forbidden_urls.iter().any(|url| line.contains(url)) {
+                continue;
             }
+            // Temporary exception for the 3 solidcraft viewport crates still
+            // declared directly in apps/nodecraft/Cargo.toml; enforce that
+            // they at least match the workspace solidcraft pin until moved to
+            // [workspace.dependencies].
+            let trimmed = line.trim_start();
+            let is_known_app_viewport_dep = member == "apps/nodecraft"
+                && (trimmed.starts_with("solidcraft-geom ")
+                    || trimmed.starts_with("solidcraft-viewport ")
+                    || trimmed.starts_with("solidcraft-viewport-gpu "));
+            if is_known_app_viewport_dep
+                && let Some(expected_rev) = workspace_solidcraft_rev.as_deref()
+                && line.contains(&format!("rev = \"{expected_rev}\""))
+            {
+                continue;
+            }
+            offenders.push(format!("{}: {}", manifest.display(), line.trim()));
         }
     }
     assert!(
         offenders.is_empty(),
-        "member manifests must use `workspace = true` for SolidCore deps:\n{}",
+        "member manifests must use `workspace = true` for upstream kernel deps:\n{}",
         offenders.join("\n")
     );
 }

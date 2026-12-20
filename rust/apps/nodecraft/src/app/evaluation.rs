@@ -849,6 +849,12 @@ pub(super) struct LodState {
     /// The finest bound for each body key: a shared body can be placed several
     /// times, and the finest placement is the one that must not undersample.
     placed: BTreeMap<nodecraft_display::BodyKey, nodecraft_display::BodyBounds>,
+    /// Local bounds and exact placement of the winning (finest) instance per
+    /// `BodyKey`, used to build camera-distance spatial `SizeField` LODs.
+    placements: BTreeMap<
+        nodecraft_display::BodyKey,
+        (nodecraft_display::BodyBounds, nodecraft_exact::Placement),
+    >,
     /// Camera/viewport the installed levels were computed for. Equal to the
     /// next frame's view means nothing moved and no LOD request is needed.
     pub(super) view: Option<nodecraft_display::LodView>,
@@ -875,6 +881,70 @@ impl Default for LodRequest {
     }
 }
 
+fn surface_distance(eye: [f64; 3], bounds: nodecraft_display::BodyBounds) -> f64 {
+    ((eye[0] - bounds.center[0]).powi(2)
+        + (eye[1] - bounds.center[1]).powi(2)
+        + (eye[2] - bounds.center[2]).powi(2))
+    .sqrt()
+        - bounds.radius
+}
+
+/// Choose a body's display quality for `view`. Both `LodState::reconcile` and
+/// `LodState::levels_for_view` route through this single helper so the camera
+/// conversion, hysteresis setup, and spatial near-to-far `SizeField` selection
+/// live in one place.
+fn choose_quality(
+    local_bounds: nodecraft_display::BodyBounds,
+    placement: &nodecraft_exact::Placement,
+    view: nodecraft_display::LodView,
+    current_tolerance: Option<f64>,
+) -> nodecraft_display::DisplayQuality {
+    let camera = nodecraft_display::LodCamera {
+        eye: view.eye,
+        fov_y: view.fov_y,
+        ortho_height: view.ortho_height,
+    };
+    let viewport =
+        nodecraft_display::ViewportSize { width: view.viewport[0], height: view.viewport[1] };
+    let mut params = nodecraft_display::LodParams::new(view.error_px);
+    params.current_tolerance = current_tolerance;
+    nodecraft_display::spatial_quality_for(
+        local_bounds,
+        placement,
+        camera,
+        viewport,
+        view.pixels_per_point,
+        params,
+    )
+}
+
+/// Whether `candidate` demands a finer (or equal-scale closer) LOD than
+/// `existing` for a shared `BodyKey`.
+fn placement_is_finer(
+    candidate: nodecraft_display::BodyBounds,
+    existing: nodecraft_display::BodyBounds,
+    view: Option<nodecraft_display::LodView>,
+) -> bool {
+    if let Some(view) = view {
+        let camera = nodecraft_display::LodCamera {
+            eye: view.eye,
+            fov_y: view.fov_y,
+            ortho_height: view.ortho_height,
+        };
+        let viewport =
+            nodecraft_display::ViewportSize { width: view.viewport[0], height: view.viewport[1] };
+        let cand_px =
+            nodecraft_display::world_per_pixel(candidate, camera, viewport, view.pixels_per_point);
+        let exist_px =
+            nodecraft_display::world_per_pixel(existing, camera, viewport, view.pixels_per_point);
+        let scale = cand_px.max(exist_px).max(1.0);
+        if (cand_px - exist_px).abs() > 1.0e-9 * scale {
+            return cand_px < exist_px;
+        }
+    }
+    candidate.radius < existing.radius
+}
+
 impl LodState {
     /// Reconcile the installed levels with a new exact snapshot.
     ///
@@ -891,6 +961,10 @@ impl LodState {
         let mut seen = std::collections::BTreeSet::new();
         let mut placed: BTreeMap<nodecraft_display::BodyKey, nodecraft_display::BodyBounds> =
             BTreeMap::new();
+        let mut placements: BTreeMap<
+            nodecraft_display::BodyKey,
+            (nodecraft_display::BodyBounds, nodecraft_exact::Placement),
+        > = BTreeMap::new();
         let mut bounds: BTreeMap<nodecraft_display::BodyKey, nodecraft_display::BodyBounds> =
             BTreeMap::new();
         let mut moved = std::collections::BTreeSet::new();
@@ -925,12 +999,14 @@ impl LodState {
                 bounds.insert(key, local);
                 match placed.entry(body.key) {
                     std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        if value.radius < entry.get().radius {
+                        if placement_is_finer(value, *entry.get(), view) {
                             entry.insert(value);
+                            placements.insert(body.key, (local, body.placement.clone()));
                         }
                     }
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert(value);
+                        placements.insert(body.key, (local, body.placement.clone()));
                     }
                 }
             }
@@ -938,32 +1014,25 @@ impl LodState {
         self.levels.retain(|key, _| seen.contains(key));
         self.bounds = bounds;
         self.placed = placed;
+        self.placements = placements;
 
         let mut request = LodRequest::default();
         if let Some(view) = view {
-            let camera = nodecraft_display::LodCamera {
-                eye: view.eye,
-                fov_y: view.fov_y,
-                ortho_height: view.ortho_height,
-            };
-            let viewport = nodecraft_display::ViewportSize {
-                width: view.viewport[0],
-                height: view.viewport[1],
-            };
-            for (key, body_bounds) in &self.placed {
+            let same_view = self.view == Some(view);
+            for (key, (local_bounds, placement)) in &self.placements {
                 let quality = match self.levels.get(key).copied() {
                     // The camera did not move on an edit: keep the installed
                     // level. Hysteresis is for camera moves, not colour edits.
-                    Some(existing) if !moved.contains(key) => existing,
+                    Some(existing) if same_view && !moved.contains(key) => existing,
+                    // The camera moved (or `self.view` was invalidated to retry
+                    // a stale/failed frame): settle via hysteresis against the
+                    // new view instead of stamping stale levels as current.
+                    Some(existing) if !moved.contains(key) => {
+                        choose_quality(*local_bounds, placement, view, existing.base_tolerance())
+                    }
                     // A new body, or one whose placement changed, needs its
                     // level chosen from its current placed bounds.
-                    _ => nodecraft_display::quality_for(
-                        *body_bounds,
-                        camera,
-                        viewport,
-                        view.pixels_per_point,
-                        nodecraft_display::LodParams::new(view.error_px),
-                    ),
+                    _ => choose_quality(*local_bounds, placement, view, None),
                 };
                 self.levels.insert(*key, quality);
                 request.body_quality.insert(*key, quality);
@@ -992,29 +1061,14 @@ impl LodState {
     /// left one rung too fine. Bounds come from the snapshot cache; no geometry
     /// is sampled and no plan is built here.
     pub(super) fn levels_for_view(&mut self, view: nodecraft_display::LodView) -> LodRequest {
-        let camera = nodecraft_display::LodCamera {
-            eye: view.eye,
-            fov_y: view.fov_y,
-            ortho_height: view.ortho_height,
-        };
-        let viewport =
-            nodecraft_display::ViewportSize { width: view.viewport[0], height: view.viewport[1] };
         let mut body_quality = BTreeMap::new();
-        for (key, body_bounds) in &self.placed {
-            let current_tolerance = match self.levels.get(key).copied() {
-                Some(nodecraft_display::DisplayQuality::Full(tolerance)) => Some(tolerance),
-                _ => None,
-            };
-            let quality = nodecraft_display::quality_for(
-                *body_bounds,
-                camera,
-                viewport,
-                view.pixels_per_point,
-                nodecraft_display::LodParams {
-                    current_tolerance,
-                    ..nodecraft_display::LodParams::new(view.error_px)
-                },
-            );
+        for (key, (local_bounds, placement)) in &self.placements {
+            let current_tolerance = self
+                .levels
+                .get(key)
+                .copied()
+                .and_then(nodecraft_display::DisplayQuality::base_tolerance);
+            let quality = choose_quality(*local_bounds, placement, view, current_tolerance);
             body_quality.insert(*key, quality);
         }
         self.levels = body_quality.clone();
@@ -1032,14 +1086,7 @@ impl LodState {
         let mut order: Vec<(f64, nodecraft_display::BodyKey)> = self
             .placed
             .iter()
-            .map(|(key, bounds)| {
-                let distance = ((eye[0] - bounds.center[0]).powi(2)
-                    + (eye[1] - bounds.center[1]).powi(2)
-                    + (eye[2] - bounds.center[2]).powi(2))
-                .sqrt()
-                    - bounds.radius;
-                (distance, *key)
-            })
+            .map(|(key, bounds)| (surface_distance(eye, *bounds), *key))
             .collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         order.into_iter().map(|(_, key)| key).collect()
@@ -2795,5 +2842,86 @@ mod tests {
             matches!(face_snapshot.overlays[0].kind, OverlayKind::SelectedResult),
             "face selection must use the selected result overlay",
         );
+    }
+
+    #[test]
+    fn reconcile_recomputes_levels_when_camera_view_changed_or_was_cleared() {
+        let mut document = GraphDocument::new("reconcile-view-change");
+        document.nodes = vec![nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "sphere".to_owned(),
+            node_type: "primitive".to_owned(),
+            values: serde_json::json!({
+                "primitiveType": "sphere", "radius": 10.0
+            }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        }];
+        let (evaluation, _) = engine_bridge::evaluate_flat_exact(
+            &document,
+            "sphere".to_owned(),
+            nodecraft_engine::EngineCache::new(),
+            None,
+            false,
+            &std::collections::HashSet::new(),
+            None,
+            None,
+            &[],
+            None,
+            false,
+        );
+        let evaluation = evaluation.expect("sphere eval");
+        let snapshot = build_display(&evaluation, None, None, None);
+        let far = nodecraft_display::LodView {
+            eye: [0.0, 0.0, 1000.0],
+            fov_y: std::f64::consts::FRAC_PI_4,
+            ortho_height: 50.0,
+            viewport: [1000.0, 800.0],
+            pixels_per_point: 1.0,
+            error_px: nodecraft_display::LodParams::DEFAULT_ERROR_PX,
+        };
+        let near = nodecraft_display::LodView { eye: [0.0, 0.0, 30.0], ..far };
+        let mut state = LodState::default();
+        let far_req = state.reconcile(&snapshot, Some(far));
+        let key = *far_req.body_quality.keys().next().expect("body key");
+        let far_tol = match far_req.body_quality[&key] {
+            nodecraft_display::DisplayQuality::Full(t)
+            | nodecraft_display::DisplayQuality::Spatial { base_chord: t, .. } => t,
+            nodecraft_display::DisplayQuality::Preview(d) => panic!("unexpected preview {d}"),
+        };
+        // Simulate a failed/stale frame clearing `self.lod.view` while the camera
+        // zoomed in before the next exact snapshot arrived.
+        state.view = None;
+        let near_req = state.reconcile(&snapshot, Some(near));
+        let near_tol = match near_req.body_quality[&key] {
+            nodecraft_display::DisplayQuality::Full(t)
+            | nodecraft_display::DisplayQuality::Spatial { base_chord: t, .. } => t,
+            nodecraft_display::DisplayQuality::Preview(d) => panic!("unexpected preview {d}"),
+        };
+        assert!(
+            near_tol < far_tol,
+            "reconcile must recompute when view changed (near={near_tol}, far={far_tol})"
+        );
+        assert_eq!(state.view, Some(near));
+    }
+
+    #[test]
+    fn reconcile_picks_closest_placement_for_shared_body_key() {
+        let far = nodecraft_display::BodyBounds { center: [0.0, 0.0, 500.0], radius: 10.0 };
+        let near = nodecraft_display::BodyBounds { center: [0.0, 0.0, 20.0], radius: 10.0 };
+        let view = nodecraft_display::LodView {
+            eye: [0.0, 0.0, 0.0],
+            fov_y: std::f64::consts::FRAC_PI_4,
+            ortho_height: 50.0,
+            viewport: [1000.0, 800.0],
+            pixels_per_point: 1.0,
+            error_px: nodecraft_display::LodParams::DEFAULT_ERROR_PX,
+        };
+        assert!(
+            placement_is_finer(near, far, Some(view)),
+            "equal-scale instance closer to the eye must win over a far instance"
+        );
+        assert!(!placement_is_finer(far, near, Some(view)));
     }
 }

@@ -119,7 +119,11 @@ impl DisplayService {
         if std::env::var_os("NODECRAFT_TIMELINE").is_some() {
             eprintln!("[display {}] plan start", request.revision);
         }
-        let mut frame = DisplayFrame { revision: request.revision, ..DisplayFrame::default() };
+        let mut frame = DisplayFrame {
+            revision: request.revision,
+            snapshot_id: request.snapshot_id,
+            ..DisplayFrame::default()
+        };
         for (target, part) in &request.snapshot.breakpoint {
             if request.feature_ghost {
                 let display = crate::mesh_part_with_features_and_qualities(
@@ -258,7 +262,7 @@ mod tests {
         let frame = service
             .plan(&DisplayRequest {
                 revision: 7,
-                snapshot_id: 7,
+                snapshot_id: 42,
                 quality: DisplayQuality::Full(0.35),
                 body_quality: BTreeMap::new(),
                 body_priority: Vec::new(),
@@ -267,6 +271,7 @@ mod tests {
             })
             .expect("display frame");
         assert_eq!(frame.revision, 7);
+        assert_eq!(frame.snapshot_id, 42);
         assert_eq!(frame.breakpoint.len(), 1);
         assert_eq!(frame.overlays.len(), 1);
         assert!(!frame.breakpoint["look"].plans.is_empty());

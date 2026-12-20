@@ -233,7 +233,9 @@ impl EngineCache {
     }
 
     pub fn remove_failure(&mut self, key: &CacheKey) {
-        self.failures.remove(key);
+        if self.failures.remove(key).is_some() {
+            self.failure_order.retain(|existing| existing != key);
+        }
     }
 
     #[must_use]
@@ -348,5 +350,16 @@ mod tests {
             cache.insert_failure((format!("node-{index}"), String::new()), "failed".into());
         }
         assert_eq!(cache.failure_entries(), FAILURE_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn remove_failure_cleans_failure_order() {
+        let mut cache = EngineCache::new();
+        let key = ("n".to_owned(), "k".to_owned());
+        cache.insert_failure(key.clone(), "boom".into());
+        assert_eq!(cache.failure_order.len(), 1);
+        cache.remove_failure(&key);
+        assert!(cache.failure(&key).is_none());
+        assert!(cache.failure_order.is_empty(), "failure_order must not retain removed keys");
     }
 }

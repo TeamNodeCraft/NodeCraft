@@ -765,6 +765,18 @@ fn push_spline_or_line(fit: Vec<Point3>, pieces: &mut Vec<PathPiece>) {
 }
 
 fn sketch_to_point_path(path: &SketchOutput) -> Result<PointPath, String> {
+    if let Some(fit) = path.path_3d_fit_world() {
+        let fit3: Vec<Point3> = fit.into_iter().map(pt3).collect();
+        if fit3.len() < 2 {
+            return Err("Path curve contains fewer than two points.".into());
+        }
+        let mut pieces = Vec::new();
+        push_spline_or_line(fit3, &mut pieces);
+        if pieces.is_empty() {
+            return Err("Path curve contains no geometry.".into());
+        }
+        return Ok(PointPath { pieces });
+    }
     if let Some(pts) = path.path_3d_world() {
         let pts3: Vec<Point3> = pts.into_iter().map(pt3).collect();
         if pts3.len() < 2 {
@@ -905,6 +917,114 @@ fn point_path_start_frame(
         .ok_or_else(|| "Path start frame is degenerate.".to_owned())
 }
 
+/// Try sweeping `region` along an exact analytic `HelixSpec` via
+/// `scx_paths::sweep_helix` (powered by `scx_make::screw`), avoiding slow
+/// multi-turn spline resampling.
+fn try_sweep_analytic_helix(
+    kernel: &mut crate::kernel_pool::Kernel,
+    region: &nodecraft_solidcore::scx_planar::Region,
+    path: &SketchOutput,
+    end_scale: f64,
+    twist_rad: f64,
+    custom_plane: Option<nodecraft_solidcore::scx_num::frame::Frame>,
+) -> Option<Result<SolidBody, String>> {
+    use nodecraft_solidcore::scx_num::frame::Frame;
+    let spec = path.helix?;
+    if (end_scale - 1.0).abs() > 1.0e-6 || twist_rad.abs() > 1.0e-6 {
+        return None;
+    }
+    // Check that `path`'s transform is a rigid / uniform-scale right-handed frame.
+    let x = Vec3::new(path.rotation[0][0], path.rotation[1][0], path.rotation[2][0]);
+    let y = Vec3::new(path.rotation[0][1], path.rotation[1][1], path.rotation[2][1]);
+    let z = Vec3::new(path.rotation[0][2], path.rotation[1][2], path.rotation[2][2]);
+    let sx = x.length();
+    let sy = y.length();
+    let sz = z.length();
+    if sx <= 1.0e-9 || (sx - sy).abs() > 1.0e-5 * sx || (sx - sz).abs() > 1.0e-5 * sx {
+        return None;
+    }
+    let scale = sx;
+    let det = x.cross(y).dot(z);
+    if det.abs() <= 1.0e-9 {
+        return None;
+    }
+    let mirrored = det < 0.0;
+    let effective_cw = spec.clockwise ^ mirrored;
+
+    let ux = x * (1.0 / scale);
+    let uy = y * (1.0 / scale);
+    let uz = z * (1.0 / scale);
+    let axis_origin = pt3(path.offset);
+    let pitch_mag = (spec.height * scale) / spec.turns;
+    let (axis, pitch) = if effective_cw { (-uz, -pitch_mag) } else { (uz, pitch_mag) };
+
+    let dr = (spec.top_radius - spec.radius) * scale;
+    let law_buf = [(0.0, 0.0), (spec.turns, dr)];
+    let law: &[(f64, f64)] = if dr.abs() > 1.0e-6 { &law_buf } else { &[] };
+    let helix = scx_paths::Helix { pitch, turns: spec.turns, law };
+
+    let sign = if spec.clockwise { -1.0 } else { 1.0 };
+    let start_pt = pt3(path.point_3d([spec.radius, 0.0, 0.0]));
+
+    // When `custom_plane` is provided, use it directly. Otherwise:
+    // - For cylindrical helices (`dr == 0`), try the tangent-normal frame first
+    //   for an exact perpendicular cross-section.
+    // - If coils overlap (`Screw(Coils)`) or the helix is conical (`dr != 0`),
+    //   use the meridian plane (containing the helix axis) so `scx_make::screw`
+    //   builds the exact analytic union of overlapping turns (`meeting.rs`) and
+    //   supports radial `law` in milliseconds.
+    let res = match custom_plane {
+        Some(plane) => kernel
+            .with_cx(|cx| scx_paths::sweep_helix(region, &plane, axis_origin, axis, &helix, cx)),
+        None => {
+            let meridian_plane = Frame::new(start_pt, uy * sign, ux)?;
+            if dr.abs() > 1.0e-6 {
+                kernel.with_cx(|cx| {
+                    scx_paths::sweep_helix(region, &meridian_plane, axis_origin, axis, &helix, cx)
+                })
+            } else {
+                let tan_local = uy * (sign * spec.radius * std::f64::consts::TAU)
+                    + uz * (spec.height / spec.turns);
+                let tan = tan_local.normalized()?;
+                let tangent_plane = Frame::new(start_pt, tan.as_vec(), ux)?;
+                match kernel.with_cx(|cx| {
+                    scx_paths::sweep_helix(region, &tangent_plane, axis_origin, axis, &helix, cx)
+                }) {
+                    Ok(made) => Ok(made),
+                    Err(first_err) => {
+                        // Retry in the meridian plane so `scx_make::screw::meeting`
+                        // can build the exact solid union of overlapping coils.
+                        kernel
+                            .with_cx(|cx| {
+                                scx_paths::sweep_helix(
+                                    region,
+                                    &meridian_plane,
+                                    axis_origin,
+                                    axis,
+                                    &helix,
+                                    cx,
+                                )
+                            })
+                            .map_err(|_| first_err)
+                    }
+                }
+            }
+        }
+    };
+
+    match res {
+        Ok(made) => Some(Ok(SolidBody::new(Brep::new(made.body)))),
+        Err(err) => {
+            let msg = format!("{err:?}");
+            Some(Err(format!(
+                "Helix sweep refused ({msg}); pitch is {pitch_mag:.2} mm ({} turns over {:.2} mm height)",
+                spec.turns,
+                spec.height * scale
+            )))
+        }
+    }
+}
+
 fn pipe_along_path(
     kernel: &mut crate::kernel_pool::Kernel,
     path: &SketchOutput,
@@ -918,9 +1038,6 @@ fn pipe_along_path(
         let pieces = sketch_to_pieces(path)?;
         return loft_pipe_fallback(kernel, &pieces, outer_radius, wall_thickness, end_scale);
     }
-
-    let point_path = sketch_to_point_path(path)?;
-    let frame = point_path_start_frame(&point_path)?;
 
     let mut sketch = crate::sketch::Sketch::new();
     let c = sketch
@@ -939,6 +1056,15 @@ fn pipe_along_path(
     let geometry = profile.record_geometry()?;
     let region = crate::record_region_to_scx(&geometry.region)?;
 
+    if let Some(helix_result) =
+        try_sweep_analytic_helix(kernel, &region, path, end_scale, 0.0, None)
+    {
+        return helix_result;
+    }
+
+    let point_path = sketch_to_point_path(path)?;
+    let frame = point_path_start_frame(&point_path)?;
+
     let shape = scx_make::Shape {
         orientation: scx_make::Orientation::Perpendicular,
         twist: 0.0,
@@ -947,6 +1073,19 @@ fn pipe_along_path(
     let path_frame = scx_make::PathFrame::Shaped(shape);
 
     let mut budget = Budget::unlimited();
+    // Workaround for upstream `scx-paths` (`path_sweep.rs:992-998`): for a
+    // hollow region along a free-form spline path, `scx_paths::sweep_point_path`
+    // samples dense `pin_stations` NURBS skins with coplanar end caps and runs
+    // `BooleanOp::Subtract`, which can stall for 13+ seconds on tight 3D bends.
+    // Routing hollow free-form pipes through `loft_pipe_fallback` (smooth
+    // 28-station parallel-transport skin + end-extended bore cut) produces the
+    // same ring-free B-Rep in ~0.8s (~16x faster).
+    let has_freeform = point_path.pieces.iter().any(|p| matches!(p, PathPiece::Spline { .. }));
+    if wall_thickness > 1.0e-6 && has_freeform {
+        let pieces = sketch_to_pieces(path)?;
+        return loft_pipe_fallback(kernel, &pieces, outer_radius, wall_thickness, end_scale);
+    }
+
     let made = kernel
         .with_cx(|cx| {
             scx_paths::sweep_point_path_with(
@@ -973,6 +1112,21 @@ fn sweep_sketches(
 ) -> Result<SolidBody, String> {
     let geometry = profile.record_geometry()?;
     let region = crate::record_region_to_scx(&geometry.region)?;
+
+    if shape.orientation == scx_make::Orientation::Perpendicular {
+        let custom_plane =
+            if align_profile { None } else { Some(crate::record_plane_to_frame(&geometry.plane)?) };
+        if let Some(helix_result) = try_sweep_analytic_helix(
+            kernel,
+            &region,
+            path,
+            shape.end_scale,
+            shape.twist,
+            custom_plane,
+        ) {
+            return helix_result;
+        }
+    }
 
     let point_path = sketch_to_point_path(path)?;
     let plane = if align_profile {
@@ -1505,6 +1659,86 @@ mod tests {
         assert!(
             (vol - expected).abs() / expected < 0.02,
             "expected hollow tube volume ~{expected:.1}, got {vol:.1}"
+        );
+    }
+
+    #[test]
+    fn helix_nine_turns_pipe_uses_analytic_sweep_helix() {
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["pipe"],
+            "nodes": [
+                {
+                    "id": "helix",
+                    "type": "helix",
+                    "cache": {"key": "helix"},
+                    "values": {"turns": 9.0, "height": 120.0}
+                },
+                {
+                    "id": "pipe",
+                    "type": "pipe",
+                    "cache": {"key": "pipe"},
+                    "values": {"diameter": 9.0}
+                }
+            ],
+            "connections": [
+                {"from": "helix", "to": "pipe", "in": "path", "out": "shape"}
+            ]
+        }))
+        .expect("request");
+        let started = std::time::Instant::now();
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        let elapsed = started.elapsed();
+        assert!(out.response.node_errors.is_empty(), "errors: {:?}", out.response.node_errors);
+        let brep = &out.exact_parts["pipe"].bodies[0].brep;
+        let vol = volume(brep);
+        assert!(vol > 1000.0, "expected positive 9-turn helix pipe volume, got {vol}");
+        // Analytic `scx_paths::sweep_helix` produces 1 continuous helical wall + 2 caps = 3 faces.
+        let faces = brep.faces().count();
+        assert!(faces <= 4, "expected analytic helix pipe (<=4 faces), got {faces} faces");
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "analytic 9-turn helix pipe should be fast, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn helix_overlapping_coils_unions_fast_via_meridian_plane() {
+        // Default helix height is 20 mm; 9 turns gives pitch 2.22 mm < 9 mm pipe diameter.
+        // Retrying in the meridian plane lets `scx_make::screw::meeting` build the exact
+        // solid union of overlapping coils quickly instead of refusing or stalling.
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["pipe"],
+            "nodes": [
+                {
+                    "id": "helix",
+                    "type": "helix",
+                    "cache": {"key": "helix"},
+                    "values": {"turns": 9.0}
+                },
+                {
+                    "id": "pipe",
+                    "type": "pipe",
+                    "cache": {"key": "pipe"},
+                    "values": {"diameter": 9.0}
+                }
+            ],
+            "connections": [
+                {"from": "helix", "to": "pipe", "in": "path", "out": "shape"}
+            ]
+        }))
+        .expect("request");
+        let started = std::time::Instant::now();
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        let elapsed = started.elapsed();
+        assert!(out.response.node_errors.is_empty(), "errors: {:?}", out.response.node_errors);
+        let brep = &out.exact_parts["pipe"].bodies[0].brep;
+        let vol = volume(brep);
+        assert!(vol > 1000.0, "expected positive overlapping-coil volume, got {vol}");
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "overlapping-coil analytic helix union should be fast, took {elapsed:?}"
         );
     }
 }

@@ -141,12 +141,15 @@ impl NodeCraftApp {
                                     }
                                 }
                             } else {
-                                egui::ComboBox::from_id_salt("theme-preset")
-                                    .width(combo_width)
-                                    .popup_style(egui::style::StyleModifier::from(crate::theme::menu_style))
-                                    .selected_text(crate::theme::active_name())
-                                    .show_ui(ui, |ui| {
-                                        for preset in crate::theme::available_themes() {
+                                let presets = crate::theme::available_themes();
+                                crate::widgets::choice_dropdown(
+                                    ui,
+                                    "theme-preset",
+                                    &crate::theme::active_name(),
+                                    combo_width,
+                                    presets.len(),
+                                    |ui| {
+                                        for preset in presets {
                                             if ui
                                                 .selectable_label(
                                                     selected_theme.id == preset.id,
@@ -165,7 +168,8 @@ impl NodeCraftApp {
                                                 }
                                             }
                                         }
-                                    });
+                                    },
+                                );
                             }
                             let can_reset = theme != crate::theme::active_defaults();
                             let reset = theme_revert_button(ui, can_reset)
@@ -224,12 +228,17 @@ impl NodeCraftApp {
                         content.add_space(8.0);
                         content.horizontal(|ui| {
                             ui.label("Cable routing");
-                            egui::ComboBox::from_id_salt("cable-routing")
-                                .selected_text(match cable_routing {
-                                    CableRouting::J => "j-routing",
-                                    CableRouting::Bezier => "bezier-routing",
-                                })
-                                .show_ui(ui, |ui| {
+                            let routing_label = match cable_routing {
+                                CableRouting::J => "j-routing",
+                                CableRouting::Bezier => "bezier-routing",
+                            };
+                            crate::widgets::choice_dropdown(
+                                ui,
+                                "cable-routing",
+                                routing_label,
+                                ui.spacing().combo_width,
+                                2,
+                                |ui| {
                                     ui.selectable_value(
                                         &mut cable_routing,
                                         CableRouting::J,
@@ -240,7 +249,8 @@ impl NodeCraftApp {
                                         CableRouting::Bezier,
                                         "bezier-routing",
                                     );
-                                });
+                                },
+                            );
                         });
                         content.small(
                             "Bezier routing keeps the original smooth cable curves.",

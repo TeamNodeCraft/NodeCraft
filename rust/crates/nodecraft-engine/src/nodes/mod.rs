@@ -71,7 +71,9 @@ mod sweep;
 mod thicken;
 mod translate;
 
-pub(crate) use primitive::{primitive_brep, primitive_brep_with_kernel};
+#[cfg(test)]
+pub(crate) use primitive::primitive_brep;
+pub(crate) use primitive::primitive_brep_with_kernel;
 
 /// A borrowed view of one graph node.
 ///
@@ -307,7 +309,7 @@ pub(crate) struct ExportMember {
 /// chain would apply them. The node turns them into one `union_all`; it never
 /// sees the flat request, the intermediate ids, or why the run was foldable.
 pub(crate) struct UnionRun {
-    operands: Vec<Result<std::sync::Arc<Part>, String>>,
+    pub(crate) operands: Vec<Result<std::sync::Arc<Part>, String>>,
 }
 
 impl UnionRun {
@@ -923,6 +925,199 @@ impl PartEval for EnginePartEval<'_, '_, '_> {
 
     fn record_error(&mut self, message: String) {
         self.eval.errors.insert(self.node_id.clone(), message);
+    }
+}
+
+/// Snapshot of one ready node's pre-resolved inputs for parallel evaluation on a
+/// [`KernelPool`](crate::kernel_pool::KernelPool) worker thread.
+pub(crate) struct ParallelNodeInputs {
+    pub node: Node,
+    pub incoming: Vec<(String, String)>,
+    pub upstream_parts: HashMap<String, Result<std::sync::Arc<Part>, String>>,
+    pub input_states: HashMap<String, InputState>,
+    pub union_run: Option<UnionRun>,
+}
+
+/// Side-effect-free output produced by evaluating one [`BuiltinNode`] on a worker thread.
+pub(crate) struct ParallelNodeOutcome {
+    pub part: Result<Part, String>,
+    pub warnings: Vec<String>,
+    pub published_sketches: Vec<(String, std::sync::Arc<SketchOutput>)>,
+    pub diagnostics: Vec<NodeDiagnostic>,
+    pub non_fatal_error: Option<String>,
+    pub cached_brep: Option<std::sync::Arc<Brep>>,
+    #[cfg(test)]
+    pub worker_thread_id: std::thread::ThreadId,
+}
+
+struct ParallelPartEval<'k> {
+    kernel: &'k mut crate::kernel_pool::Kernel,
+    inputs: &'k ParallelNodeInputs,
+    union_run: Option<UnionRun>,
+    warnings: Vec<String>,
+    published_sketches: Vec<(String, std::sync::Arc<SketchOutput>)>,
+    diagnostics: Vec<NodeDiagnostic>,
+    non_fatal_error: Option<String>,
+    cached_brep: Option<std::sync::Arc<Brep>>,
+}
+
+impl ParallelPartEval<'_> {
+    fn upstream_part(&self, source: &str) -> Result<std::sync::Arc<Part>, String> {
+        self.inputs
+            .upstream_parts
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("upstream node {source:?} was not evaluated")))
+    }
+}
+
+impl PartEval for ParallelPartEval<'_> {
+    fn input_part(&mut self, ports: &[&str]) -> Result<Option<std::sync::Arc<Part>>, String> {
+        let Some((_, source)) =
+            self.inputs.incoming.iter().find(|(port, _)| ports.iter().any(|p| p == port))
+        else {
+            return Ok(None);
+        };
+        self.upstream_part(source).map(Some)
+    }
+
+    fn step_import(&mut self, _node: NodeView<'_>) -> Result<Option<StepImport>, String> {
+        Err("step_import must run on the coordinator thread".into())
+    }
+
+    fn export_input(&mut self, _node: NodeView<'_>) -> ExportInput {
+        ExportInput::missing("export_input must run on the coordinator thread")
+    }
+
+    fn input_state(&mut self, port: &str) -> InputState {
+        self.inputs.input_states.get(port).copied().unwrap_or(InputState::Unconnected)
+    }
+
+    fn union_run(&mut self, _node: NodeView<'_>) -> Option<UnionRun> {
+        self.union_run.take()
+    }
+
+    fn cached_brep(&mut self, _node: NodeView<'_>) -> Result<std::sync::Arc<Brep>, String> {
+        let brep = std::sync::Arc::new(crate::nodes::primitive_brep_with_kernel(
+            self.kernel,
+            &self.inputs.node,
+        )?);
+        self.cached_brep = Some(brep.clone());
+        Ok(brep)
+    }
+
+    fn input_parts(&mut self, port: &str) -> Vec<Result<std::sync::Arc<Part>, String>> {
+        self.inputs
+            .incoming
+            .iter()
+            .filter(|(in_port, _)| in_port == port)
+            .map(|(_, from)| self.upstream_part(from))
+            .collect()
+    }
+
+    fn input_sketch(&mut self, port: &str) -> Result<Option<std::sync::Arc<SketchOutput>>, String> {
+        let Some((_, source)) = self.inputs.incoming.iter().find(|(in_port, _)| in_port == port)
+        else {
+            return Ok(None);
+        };
+        let part = self.upstream_part(source)?;
+        match validated_section(&part, &format!("Sketch input {source}"))? {
+            SectionValue::Sketches(sketches) => {
+                exactly_one_sketch(sketches, &format!("Sketch input {source}")).map(Some)
+            }
+            SectionValue::Body => Ok(None),
+        }
+    }
+
+    fn input_sections(&mut self, port: &str) -> Vec<InputSection> {
+        self.inputs
+            .incoming
+            .iter()
+            .filter(|(in_port, _)| in_port == port)
+            .map(|(_, from)| {
+                let part = self.upstream_part(from).and_then(|part| {
+                    match validated_section(&part, &format!("Section {from}"))? {
+                        SectionValue::Sketches(sketches) => {
+                            exactly_one_sketch(sketches, &format!("Section {from}"))?;
+                            Ok(part)
+                        }
+                        SectionValue::Body => Ok(part),
+                    }
+                });
+                InputSection { from: from.clone(), part }
+            })
+            .collect()
+    }
+
+    fn input_profile(&mut self, ports: &[&str]) -> Result<ProfileInput, String> {
+        let Some((_, source)) =
+            self.inputs.incoming.iter().find(|(port, _)| ports.iter().any(|p| p == port))
+        else {
+            return Err("Profile input has no connected source".into());
+        };
+        let part = self.upstream_part(source)?;
+        match validated_section(&part, &format!("Profile input {source}"))? {
+            SectionValue::Sketches(sketches) => Ok(ProfileInput::Sketches(sketches)),
+            SectionValue::Body => Ok(ProfileInput::Body(part)),
+        }
+    }
+
+    fn publish_sketch(&mut self, node: NodeView<'_>, sketch: std::sync::Arc<SketchOutput>) {
+        self.published_sketches.push((node.id.to_owned(), sketch));
+    }
+
+    fn execute_warned(&mut self, task: ExactNodeTask) -> Result<TaskResult, String> {
+        nodecraft_solidcore::validating(nodecraft_solidcore::Validation::EachNode, || {
+            task.run_warned(self.kernel)
+        })
+    }
+
+    fn warn(&mut self, warnings: Vec<String>) {
+        if !warnings.is_empty() {
+            self.warnings.extend(warnings);
+        }
+    }
+
+    fn record_diagnostics(&mut self, diagnostics: Vec<NodeDiagnostic>) {
+        if !diagnostics.is_empty() {
+            self.diagnostics.extend(diagnostics);
+        }
+    }
+
+    fn record_error(&mut self, message: String) {
+        self.non_fatal_error = Some(message);
+    }
+}
+
+/// Evaluate a single ready [`BuiltinNode`] directly on a [`KernelPool`] worker thread.
+pub(crate) fn evaluate_node_on_worker(
+    kernel: &mut crate::kernel_pool::Kernel,
+    mut inputs: ParallelNodeInputs,
+) -> ParallelNodeOutcome {
+    let union_run = inputs.union_run.take();
+    let mut ctx = ParallelPartEval {
+        kernel,
+        inputs: &inputs,
+        union_run,
+        warnings: Vec::new(),
+        published_sketches: Vec::new(),
+        diagnostics: Vec::new(),
+        non_fatal_error: None,
+        cached_brep: None,
+    };
+    let part = match find(&inputs.node.node_type) {
+        Some(builtin) => builtin.evaluate(NodeView::from(&inputs.node), &mut ctx),
+        None => Err(format!("exact Part evaluation does not support {:?}", inputs.node.node_type)),
+    };
+    ParallelNodeOutcome {
+        part,
+        warnings: ctx.warnings,
+        published_sketches: ctx.published_sketches,
+        diagnostics: ctx.diagnostics,
+        non_fatal_error: ctx.non_fatal_error,
+        cached_brep: ctx.cached_brep,
+        #[cfg(test)]
+        worker_thread_id: std::thread::current().id(),
     }
 }
 

@@ -174,20 +174,16 @@ fn run() -> Result<(), String> {
     if args.time && cfg!(debug_assertions) {
         eprintln!("warning: --time in a debug build; timings are not release-representative");
     }
-    let raw_text = std::fs::read_to_string(&args.graph)
-        .map_err(|error| format!("{}: {error}", args.graph.display()))?;
-    let raw_json: Value = serde_json::from_str(&raw_text)
-        .map_err(|error| format!("{}: {error}", args.graph.display()))?;
+    let (loaded, mut raw_json) = store::load_with_envelope(&args.graph)?;
     let viewed: Vec<String> = raw_json
         .get("viewedNodes")
         .and_then(Value::as_object)
         .map(|values| values.values().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
 
-    let loaded = store::load(&args.graph)?;
     let (edited, flat) = prepare_flat_document(loaded, Some(&args.graph), &args.patches)?;
     if args.save {
-        store::save_atomic(&args.graph, &edited)?;
+        store::save_atomic_value(&args.graph, &mut raw_json, &edited)?;
     }
     let mut nodes: Vec<Value> = flat
         .nodes
@@ -270,7 +266,15 @@ fn run() -> Result<(), String> {
             targets = vec!["__cli_export".into()];
         }
     }
-    let request = json!({"requestId":1,"targets":targets,"meshTargets":if args.mesh { targets.clone() } else { Vec::<String>::new() },"nodes":nodes,"connections":connections,"binaryMesh":true});
+    let request = json!({
+        "requestId": 1,
+        "targets": targets,
+        "meshTargets": if args.mesh { targets.clone() } else { Vec::<String>::new() },
+        "nodes": nodes,
+        "connections": connections,
+        "binaryMesh": true,
+        "runExporters": args.export.is_some(),
+    });
     if args.check {
         return run_exact_check(&args, request, &original_targets);
     }
@@ -283,18 +287,29 @@ fn run() -> Result<(), String> {
         .stderr(stderr)
         .spawn()
         .map_err(|error| format!("{}: {error}", worker.display()))?;
-    child
-        .stdin
-        .as_mut()
-        .ok_or("worker stdin")?
-        .write_all(format!("{}\n", request).as_bytes())
-        .map_err(|error| error.to_string())?;
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().ok_or("worker stdout")?)
-        .read_line(&mut line)
-        .map_err(|error| error.to_string())?;
-    let response: Value =
-        serde_json::from_str(&line).map_err(|error| format!("bad worker response: {error}"))?;
+    {
+        let mut stdin = child.stdin.take().ok_or("worker stdin")?;
+        stdin.write_all(format!("{request}\n").as_bytes()).map_err(|error| error.to_string())?;
+    }
+    let mut reader = BufReader::new(child.stdout.take().ok_or("worker stdout")?);
+    let response: Value = loop {
+        let mut line = String::new();
+        let bytes = reader.read_line(&mut line).map_err(|error| error.to_string())?;
+        if bytes == 0 {
+            let _ = child.wait();
+            return Err("worker exited without sending a response".into());
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let frame: Value =
+            serde_json::from_str(&line).map_err(|error| format!("bad worker response: {error}"))?;
+        if frame.get("type").and_then(Value::as_str) == Some("evaluation-progress") {
+            continue;
+        }
+        break frame;
+    };
+    let _ = child.wait();
     if let Some(path) = &args.log {
         let errors =
             response.get("nodeErrors").and_then(Value::as_object).cloned().unwrap_or_default();

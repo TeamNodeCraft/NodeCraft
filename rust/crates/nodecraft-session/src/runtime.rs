@@ -24,7 +24,6 @@ pub struct GraphRuntime {
     /// Runtime importer-source hashes, keyed by node id. They are folded into
     /// node identities on every evaluation but never stored in the document.
     source_hashes: BTreeMap<String, String>,
-    revision: u64,
     request_id: u64,
     view_targets: Vec<String>,
     selected: Option<String>,
@@ -41,7 +40,6 @@ impl GraphRuntime {
             cache: EngineCache::new(),
             hashes,
             source_hashes: BTreeMap::new(),
-            revision: 1,
             request_id: 1,
             view_targets: Vec::new(),
             selected: None,
@@ -116,7 +114,7 @@ impl GraphRuntime {
     }
     #[must_use]
     pub fn revision(&self) -> u64 {
-        self.revision
+        self.session.revision()
     }
     #[must_use]
     pub fn session(&self) -> &Session {
@@ -248,7 +246,6 @@ impl GraphRuntime {
             true,
         );
         self.cache = output.cache.clone();
-        self.revision += 1;
         self.hashes = current_hashes;
         Ok(RuntimeEvaluation { output, dirty_nodes: dirty, meshes })
     }

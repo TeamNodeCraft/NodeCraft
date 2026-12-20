@@ -1231,17 +1231,21 @@ impl NodeCallback {
         resources: &egui_wgpu::CallbackResources,
     ) {
         // Egui paint callbacks are not scissored automatically; without this
-        // the GPU cards/cables escape the floating panel rectangle.
+        // the GPU cards/cables escape the floating panel rectangle. Clamp to
+        // the render target bounds so wgpu validation never rejects an
+        // out-of-bounds scissor rect during window resizes.
         let clip = info.clip_rect_in_pixels();
-        if clip.width_px <= 0 || clip.height_px <= 0 {
+        let [screen_w, screen_h] = info.screen_size_px;
+        let left = (clip.left_px.max(0) as u32).min(screen_w);
+        let top = (clip.top_px.max(0) as u32).min(screen_h);
+        let right = (clip.left_px.saturating_add(clip.width_px).max(0) as u32).min(screen_w);
+        let bottom = (clip.top_px.saturating_add(clip.height_px).max(0) as u32).min(screen_h);
+        let width = right.saturating_sub(left);
+        let height = bottom.saturating_sub(top);
+        if width == 0 || height == 0 {
             return;
         }
-        pass.set_scissor_rect(
-            clip.left_px.max(0) as u32,
-            clip.top_px.max(0) as u32,
-            clip.width_px as u32,
-            clip.height_px as u32,
-        );
+        pass.set_scissor_rect(left, top, width, height);
         if let Some(renderer) = resources.get::<Arc<Mutex<NodeRenderer>>>() {
             if let Ok(renderer) = renderer.lock() {
                 if let Some(bb) = &renderer.backdrop_buffer {
@@ -1286,8 +1290,9 @@ impl NodeCallback {
             }
         }
         if let Some(glyphon) = resources.get::<Arc<Mutex<GlyphonState>>>() {
-            if let Ok(glyphon) = glyphon.lock() {
+            if let Ok(mut glyphon) = glyphon.lock() {
                 let _ = glyphon.renderer.render(&glyphon.atlas, &glyphon.viewport, pass);
+                glyphon.atlas.trim();
             }
         }
     }

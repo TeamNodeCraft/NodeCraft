@@ -528,4 +528,19 @@ mod tests {
         crate::kernel_pool::set_current_revision_token(crate::kernel_pool::RevisionToken::new());
         let _ = std::fs::remove_dir_all(&directory);
     }
+
+    /// A suppressed exporter must never prove its input or write a STEP file,
+    /// even when `runExporters == true` and it is listed in `targets`.
+    #[test]
+    fn suppressed_exporter_does_not_write() {
+        let directory =
+            std::env::temp_dir().join(format!("sn-export-suppressed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut request = export_request(&directory, true, &["e"]);
+        request.nodes.iter_mut().find(|n| n.id == "e").expect("exporter").suppressed = true;
+        let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        assert!(!directory.join("once.step").exists(), "suppressed exporter wrote a file");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

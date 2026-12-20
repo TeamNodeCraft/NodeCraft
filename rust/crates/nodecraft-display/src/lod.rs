@@ -334,58 +334,130 @@ fn first_choice(pixel: f64, error_px: f64, allowed: (usize, usize)) -> usize {
     clamp_index(index, allowed)
 }
 
-/// One hysteresis step. `refine_px` and `coarsen_px` are physical pixels,
-/// converted once by [`quality_for`].
+/// Hysteresis decision. Keeps the exact `refine_px`/`coarsen_px` deadband
+/// (in physical pixels, converted once by [`quality_for`]); once outside the
+/// deadband, jumps directly to [`first_choice`] (clamped to `allowed`) instead
+/// of crawling one ladder rung at a time.
 fn hysteresis(
     current: f64,
     pixel: f64,
+    error_px: f64,
     refine_px: f64,
     coarsen_px: f64,
     allowed: (usize, usize),
 ) -> usize {
     let index = ladder_index(current);
     let projected = current / pixel;
-    let moved = if projected > refine_px {
-        index.saturating_sub(1)
-    } else if projected < coarsen_px {
-        (index + 1).min(LOD_LADDER.len() - 1)
+    if projected > refine_px || projected < coarsen_px {
+        first_choice(pixel, error_px, allowed)
     } else {
-        index
-    };
-    clamp_index(moved, allowed)
+        clamp_index(index, allowed)
+    }
 }
 
-/// Step hysteresis until it reaches its fixed point (`LOD_LADDER[index]` is
-/// unchanged by one more step). The refine/coarsen band is wider than one
-/// ladder doubling, so a step never overshoots into a reversal and this
-/// converges in a few iterations. The ladder-length bound only stops a
-/// pathological parameter set from looping forever.
-fn settled_hysteresis(
-    current: f64,
-    pixel: f64,
-    refine_px: f64,
-    coarsen_px: f64,
-    allowed: (usize, usize),
-) -> usize {
-    let mut index = ladder_index(current);
-    for _ in 0..LOD_LADDER.len() {
-        let next = hysteresis(LOD_LADDER[index], pixel, refine_px, coarsen_px, allowed);
-        if next == index {
-            return index;
-        }
-        index = next;
+/// Minimum `far_depth / near_depth` ratio in perspective view that triggers a
+/// camera-distance spatial [`crate::SpatialFieldSpec`].
+pub const SPATIAL_MIN_DEPTH_RATIO: f64 = 1.8;
+
+/// Minimum projected diameter (logical pixels) before spatial refinement is
+/// activated for a body spanning near-to-far.
+pub const SPATIAL_MIN_PROJECTED_PX: f64 = 160.0;
+
+/// Target maximum triangle/segment edge length (logical pixels) used by
+/// [`spatial_quality_for`] on the near side of a large near-to-far body.
+/// 64 logical px keeps total vertex counts compact while concentrating 85–95%
+/// of triangles on the camera-facing end of large near-to-far bodies.
+pub const SPATIAL_TARGET_EDGE_PX: f64 = 64.0;
+
+/// Choose display quality for one body, using a camera-distance spatial
+/// [`crate::SpatialFieldSpec`] when a large body spans near-to-far in a
+/// perspective view.
+///
+/// `local_bounds` is the body's unplaced bounding sphere from [`body_bounds`];
+/// `placement` is the body's composed placement transform. Orthographic views,
+/// tiny or distant bodies, and bodies whose depth ratio is below
+/// [`SPATIAL_MIN_DEPTH_RATIO`] fall back directly to [`quality_for`].
+#[must_use]
+pub fn spatial_quality_for(
+    local_bounds: BodyBounds,
+    placement: &nodecraft_exact::Placement,
+    camera: LodCamera,
+    viewport: ViewportSize,
+    pixels_per_point: f64,
+    params: LodParams,
+) -> DisplayQuality {
+    let pixels_per_point = pixels_per_point.max(1.0e-9);
+    let world_bounds = local_bounds.placed(placement);
+    let Some(tangent) = perspective_tangent(camera.fov_y) else {
+        return quality_for(world_bounds, camera, viewport, pixels_per_point, params);
+    };
+    let radius = nonnegative_radius(world_bounds.radius);
+    if radius <= 1.0e-9 {
+        return quality_for(world_bounds, camera, viewport, pixels_per_point, params);
     }
-    index
+    let projected_px = projected_diameter_px(world_bounds, camera, viewport, pixels_per_point);
+    if projected_px < SPATIAL_MIN_PROJECTED_PX * pixels_per_point {
+        return quality_for(world_bounds, camera, viewport, pixels_per_point, params);
+    }
+    let dist = distance3(camera.eye, world_bounds.center);
+    let near_depth = (dist - radius).max(radius * 0.05).max(1.0e-6);
+    let far_depth = (dist + radius).max(near_depth);
+    if far_depth / near_depth < SPATIAL_MIN_DEPTH_RATIO {
+        return quality_for(world_bounds, camera, viewport, pixels_per_point, params);
+    }
+
+    let matrix = placement.matrix();
+    let scale = matrix.determinant().abs().cbrt();
+    if !scale.is_finite() || scale <= 1.0e-12 {
+        return quality_for(world_bounds, camera, viewport, pixels_per_point, params);
+    }
+    let local_eye = matrix.inverse().apply_point(camera.eye);
+    if !local_eye.iter().all(|v| v.is_finite()) {
+        return quality_for(world_bounds, camera, viewport, pixels_per_point, params);
+    }
+
+    let height_px = viewport_height_px(viewport, pixels_per_point);
+    let world_per_px_at_unit_depth = finite_positive(2.0 * tangent / height_px, 1.0);
+    let allowed = allowed_range(&params);
+    let effective_error_px = sanitize_tolerance(params.error_px, LodParams::DEFAULT_ERROR_PX);
+    let error_px = effective_error_px * pixels_per_point;
+
+    // Coarse base chord governs the far portion where the spatial field returns None.
+    let far_pixel = finite_positive(far_depth * world_per_px_at_unit_depth, 1.0);
+    let base_chord = LOD_LADDER[first_choice(far_pixel, error_px, allowed)];
+
+    // Fine floor protects against microscopic triangles when the camera is very close.
+    let near_pixel = finite_positive(near_depth * world_per_px_at_unit_depth, 1.0);
+    let near_chord = LOD_LADDER[first_choice(near_pixel, error_px, allowed)];
+    let local_radius = nonnegative_radius(local_bounds.radius).max(radius / scale);
+
+    let target_edge_px = SPATIAL_TARGET_EDGE_PX * pixels_per_point;
+    let eye_step_mm = (near_depth * 0.1).min(radius * 0.05).max(1.0e-3) / scale;
+    let min_edge_mm = (local_radius * 0.004).max(near_chord * 4.0 / scale).max(1.0e-3);
+    let mid_depth = 0.5 * (near_depth + far_depth);
+    let max_edge_mm = (target_edge_px * mid_depth * world_per_px_at_unit_depth) / scale;
+
+    match crate::SpatialFieldSpec::quantized(
+        local_eye,
+        eye_step_mm,
+        world_per_px_at_unit_depth,
+        target_edge_px,
+        min_edge_mm,
+        max_edge_mm,
+    ) {
+        Some(field) => DisplayQuality::Spatial { base_chord, field },
+        None => quality_for(world_bounds, camera, viewport, pixels_per_point, params),
+    }
 }
 
 /// Choose the tolerance for one body from its projected size.
 ///
 /// The first choice is the finest plan that keeps the projected error within
-/// `params.error_px` logical pixels. Once a level exists, hysteresis settles to
-/// the rung it would converge on after repeated one-rung steps: a fast zoom
-/// that stops must reach the same level as a slow zoom, not stay one rung too
-/// fine. Bodies smaller than `params.tiny_body_px` logical pixels always take
-/// the coarsest allowed rung.
+/// `params.error_px` logical pixels. Once a level exists, hysteresis keeps it
+/// inside the `refine_error_px`/`coarsen_error_px` deadband and jumps directly
+/// to `first_choice` once outside the deadband so rapid zooms never lag one
+/// rung at a time. Bodies smaller than `params.tiny_body_px` logical pixels
+/// always take the coarsest allowed rung.
 ///
 /// This is the one unit-conversion site: the logical budgets are multiplied by
 /// `pixels_per_point` here, then every comparison below is in physical pixels
@@ -422,7 +494,7 @@ pub fn quality_for(
     }
     let index = match params.current_tolerance {
         Some(current) if current.is_finite() && current > 0.0 => {
-            settled_hysteresis(current, pixel, refine_px, coarsen_px, allowed)
+            hysteresis(current, pixel, error_px, refine_px, coarsen_px, allowed)
         }
         _ => first_choice(pixel, error_px, allowed),
     };
@@ -439,6 +511,7 @@ mod tests {
     fn tolerance(quality: DisplayQuality) -> f64 {
         match quality {
             DisplayQuality::Full(tolerance) => tolerance,
+            DisplayQuality::Spatial { base_chord, .. } => base_chord,
             DisplayQuality::Preview(detail) => panic!("LOD chose preview detail {detail}"),
         }
     }
@@ -525,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_zoom_out_lands_on_the_slow_zoom_fixed_point() {
+    fn fast_zoom_out_and_in_jump_directly_to_first_choice() {
         let radius = 10.0;
         let body = bounds(radius);
         let view = viewport_height(1000.0);
@@ -535,36 +608,31 @@ mod tests {
         let start_depth = distance_for_ideal(start_ideal, radius) - radius;
         let end_depth = distance_for_ideal(end_ideal, radius) - radius;
 
-        // Slow zoom: many small view changes, one decision each.
-        let mut current = None;
-        for step in 0..80 {
-            let t = f64::from(step) / 79.0;
-            let depth = start_depth * (end_depth / start_depth).powf(t);
-            let quality = quality_for(
-                body,
-                perspective_at(depth + radius),
-                view,
-                1.0,
-                LodParams { current_tolerance: current, ..params },
-            );
-            current = Some(tolerance(quality));
-        }
-        let slow = current.expect("slow zoom reached a level");
-
-        // Fast zoom: one 16x view change from the close-up. Hysteresis must
-        // settle to the same fixed point in this single decision.
-        let fast = tolerance(quality_for(
+        // Fast zoom-out: one 16x view change jumps directly to first_choice (LOD_LADDER[4]).
+        let fast_out = tolerance(quality_for(
             body,
             perspective_at(end_depth + radius),
             view,
             1.0,
             LodParams { current_tolerance: Some(LOD_LADDER[0]), ..params },
         ));
-        assert_eq!(fast, slow, "one fast zoom-out must match the slow sequence");
-        // The fixed point is the hysteresis band's choice, not first_choice:
-        // 0.05 projects to `0.5 * DEFAULT_ERROR_PX`, still above the coarsen
-        // edge (`DEFAULT_ERROR_PX * COARSEN_ERROR_RATIO`).
-        assert_eq!(fast, LOD_LADDER[3]);
+        let expected_out =
+            tolerance(quality_for(body, perspective_at(end_depth + radius), view, 1.0, params));
+        assert_eq!(fast_out, expected_out, "fast zoom-out must jump directly to first_choice");
+        assert_eq!(fast_out, LOD_LADDER[4]);
+
+        // Fast zoom-in: one 16x view change jumps directly to first_choice (LOD_LADDER[0]).
+        let fast_in = tolerance(quality_for(
+            body,
+            perspective_at(start_depth + radius),
+            view,
+            1.0,
+            LodParams { current_tolerance: Some(LOD_LADDER[4]), ..params },
+        ));
+        let expected_in =
+            tolerance(quality_for(body, perspective_at(start_depth + radius), view, 1.0, params));
+        assert_eq!(fast_in, expected_in, "fast zoom-in must jump directly to first_choice");
+        assert_eq!(fast_in, LOD_LADDER[0]);
     }
 
     #[test]
@@ -992,6 +1060,66 @@ mod tests {
             let mirrored = original.transformed(std::slice::from_ref(&mirror));
             assert_close(mirrored.center, reference_transform(original.center, &mirror));
             assert_eq!(mirrored.radius, original.radius);
+        }
+    }
+
+    #[test]
+    fn spatial_quality_for_triggers_only_on_large_near_to_far_perspective_bodies() {
+        let local = BodyBounds { center: [0.0, 0.0, 250.0], radius: 250.0 };
+        let placement = nodecraft_exact::Placement::identity();
+        let view = ViewportSize { width: 1280.0, height: 800.0 };
+        let fov_60 = std::f64::consts::FRAC_PI_3;
+        let params = LodParams::default();
+
+        // Near one end of a 500 mm span: far/near ratio is huge and projected diameter is large.
+        let near_cam = LodCamera { eye: [0.0, -40.0, 10.0], fov_y: fov_60, ortho_height: 0.0 };
+        let spatial = spatial_quality_for(local, &placement, near_cam, view, 1.0, params);
+        let DisplayQuality::Spatial { base_chord, field } = spatial else {
+            panic!("expected spatial quality for near-to-far perspective view, got {spatial:?}");
+        };
+        assert!(LOD_LADDER.contains(&base_chord), "base_chord {base_chord} must be on LOD_LADDER");
+        let near_target = field.target_edge_at(scx_num::vector3d::Point3::new(0.0, 0.0, 10.0));
+        let far_target = field.target_edge_at(scx_num::vector3d::Point3::new(0.0, 0.0, 500.0));
+        assert!(near_target.is_some(), "near end must request spatial refinement");
+        assert!(far_target.is_none(), "far end must defer to base_chord");
+
+        // Small camera nudge must hit the exact same quantized SpatialFieldSpec.
+        let nudged_cam = LodCamera { eye: [0.2, -40.3, 10.1], fov_y: fov_60, ortho_height: 0.0 };
+        let nudged = spatial_quality_for(local, &placement, nudged_cam, view, 1.0, params);
+        assert_eq!(nudged, spatial, "small camera nudge must reuse the same spatial key");
+
+        // Orthographic view always falls back to Full.
+        let ortho = LodCamera { eye: [0.0, -40.0, 10.0], fov_y: 0.0, ortho_height: 400.0 };
+        assert!(matches!(
+            spatial_quality_for(local, &placement, ortho, view, 1.0, params),
+            DisplayQuality::Full(_)
+        ));
+
+        // Distant perspective view (far/near < 1.8) always falls back to Full.
+        let far_cam = LodCamera { eye: [0.0, -2000.0, 250.0], fov_y: fov_60, ortho_height: 0.0 };
+        assert!(matches!(
+            spatial_quality_for(local, &placement, far_cam, view, 1.0, params),
+            DisplayQuality::Full(_)
+        ));
+
+        // Placed/scaled body maps eye into body-local space.
+        let moved = nodecraft_exact::Placement::from_ops([
+            DisplayTransform::Place { offset: [100.0, 0.0, 0.0], rotation: [0.0; 3] },
+            DisplayTransform::Scale { factor: 2.0 },
+        ]);
+        let world_eye = [100.0 * 2.0, -80.0, 20.0];
+        let moved_cam = LodCamera { eye: world_eye, fov_y: fov_60, ortho_height: 0.0 };
+        let moved_q = spatial_quality_for(local, &moved, moved_cam, view, 1.0, params);
+        let DisplayQuality::Spatial { field: moved_field, .. } = moved_q else {
+            panic!("expected spatial quality for scaled/placed body, got {moved_q:?}");
+        };
+        let eye_local = moved_field.eye();
+        let expected_local = moved.matrix().inverse().apply_point(world_eye);
+        for axis in 0..3 {
+            assert!(
+                (eye_local[axis] - expected_local[axis]).abs() <= moved_field.eye_step_mm(),
+                "axis {axis}: local eye {eye_local:?} vs expected {expected_local:?}"
+            );
         }
     }
 }

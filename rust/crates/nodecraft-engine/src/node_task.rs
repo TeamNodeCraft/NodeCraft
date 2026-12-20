@@ -248,7 +248,7 @@ impl ExactNodeTask {
                     .map_err(|error| format!("extrude: {error}"))
             }
             Self::Chamfer { body, values } => {
-                let (brep, _) = run_edge_session(kernel, &body, &values)?;
+                let (brep, _) = run_edge_session(kernel, "chamfer", &body, &values)?;
                 Ok(NodeOutput::Shape(SolidBody::new(brep)))
             }
             Self::SurfaceLoft { sections, ruled } => {
@@ -279,7 +279,7 @@ impl ExactNodeTask {
                 Ok(NodeOutput::Shape(SolidBody::new(brep)))
             }
             Self::Fillet { body, values } => {
-                let (brep, _) = run_edge_session(kernel, &body, &values)?;
+                let (brep, _) = run_edge_session(kernel, "fillet", &body, &values)?;
                 Ok(NodeOutput::Shape(SolidBody::new(brep)))
             }
             Self::BooleanLists { op, a, b } => {
@@ -329,7 +329,11 @@ impl ExactNodeTask {
             }
             Self::Realize { body, placement } => {
                 let brep = nodecraft_exact::realize_brep(body.brep(), &placement)?;
-                Ok(NodeOutput::Shape(SolidBody::new(brep)))
+                let realized = SolidBody::new(brep);
+                if placement.is_rigid() {
+                    realized.carry_proof_from(&body);
+                }
+                Ok(NodeOutput::Shape(realized))
             }
             Self::FaceLoft { bottom, top, ruled, cap_ends } => {
                 crate::loft_breps(kernel, bottom, top, ruled, cap_ends)
@@ -456,11 +460,12 @@ fn boolean_shape(kernel: &mut Kernel, results: Vec<SolidBody>) -> Result<NodeOut
 /// Fillet/chamfer the node's selected edges directly through `scx-blend` on this worker kernel.
 fn run_edge_session(
     kernel: &mut Kernel,
+    contract_type: &str,
     source: &SolidBody,
     values: &serde_json::Value,
 ) -> Result<(Brep, Vec<String>), String> {
     source.prove().map_err(|error| format!("blend: {error}"))?;
-    let default_tangent_chain = crate::contract_bool("fillet", values, "tangentChain");
+    let default_tangent_chain = crate::contract_bool(contract_type, values, "tangentChain");
     let mut values = values.clone();
     if let Some(obj) = values.as_object_mut() {
         if !obj.contains_key("tangentChain") {
@@ -488,14 +493,14 @@ fn run_script_task(
 impl ExactNodeTask {
     /// Run a task that can produce warnings (fillet/chamfer, script, and a Boolean whose result
     /// is empty); every other task is delegated to `run` and has no warnings.
-    fn run_warned(self, kernel: &mut Kernel) -> Result<TaskResult, String> {
+    pub(crate) fn run_warned(self, kernel: &mut Kernel) -> Result<TaskResult, String> {
         match self {
             Self::Fillet { body, values } => {
-                let (brep, warnings) = run_edge_session(kernel, &body, &values)?;
+                let (brep, warnings) = run_edge_session(kernel, "fillet", &body, &values)?;
                 Ok(TaskResult { output: NodeOutput::Shape(SolidBody::new(brep)), warnings })
             }
             Self::Chamfer { body, values } => {
-                let (brep, warnings) = run_edge_session(kernel, &body, &values)?;
+                let (brep, warnings) = run_edge_session(kernel, "chamfer", &body, &values)?;
                 Ok(TaskResult { output: NodeOutput::Shape(SolidBody::new(brep)), warnings })
             }
             Self::BooleanLists { op, a, b } => {
@@ -531,6 +536,12 @@ pub(crate) fn execute_exact_warned(
     // error), but no validity/volume-sign proof is taken. The background proof queue (or a
     // blocking caller: export, check, an orientation-dependent operation) proves each body
     // once, off this path. Direct `OpsSession` callers keep `EachStep`.
+    if crate::kernel_pool::is_on_worker_thread() {
+        let mut kernel = Kernel::new();
+        return nodecraft_solidcore::validating(nodecraft_solidcore::Validation::EachNode, || {
+            task.run_warned(&mut kernel)
+        });
+    }
     shared_pool().execute(seed, move |kernel| {
         nodecraft_solidcore::validating(nodecraft_solidcore::Validation::EachNode, || {
             task.run_warned(kernel)
@@ -614,7 +625,7 @@ mod tests {
             "length": 1.0,
             "edges": [{"center": edge.midpoint}],
         });
-        let error = run_edge_session(&mut kernel, &body, &values)
+        let error = run_edge_session(&mut kernel, "fillet", &body, &values)
             .expect_err("an inside-out body must be refused before the blend");
         assert!(error.contains("do not face out"), "the proof names the refusal: {error}");
         assert!(body.refused().is_some(), "the refusal is remembered");

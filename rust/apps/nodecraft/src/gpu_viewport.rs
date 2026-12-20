@@ -83,7 +83,7 @@ fn fs() -> @location(0) vec4<f32> {
 }
 "#;
 
-/// MSAA used by the egui pass and all custom viewport/node pipelines.
+/// MSAA used by the egui window surface (chosen before the adapter is queried).
 ///
 /// macOS defaults to 4x; other platforms default to 1x because the surface
 /// sample count is chosen before the adapter is queried. Set NODECRAFT_MSAA=4
@@ -96,6 +96,41 @@ pub fn msaa_samples() -> u32 {
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|samples| matches!(samples, 1 | 4))
         .unwrap_or(if cfg!(target_os = "macos") { 4 } else { 1 })
+}
+
+/// Pure helper for [`scene_msaa_samples`]: chooses 4x MSAA whenever both colour
+/// and depth-stencil formats advertise `MULTISAMPLE_X4` (and any explicit
+/// `NODECRAFT_MSAA` override permits it), falling back to 1x otherwise.
+fn scene_msaa_samples_for_flags(
+    color_flags: wgpu::TextureFormatFeatureFlags,
+    depth_flags: wgpu::TextureFormatFeatureFlags,
+    env_override: Option<u32>,
+) -> u32 {
+    let supports_4x = color_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4)
+        && depth_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+    match env_override {
+        Some(1) => 1,
+        Some(4) | None if supports_4x => 4,
+        _ => 1,
+    }
+}
+
+/// Best supported MSAA sample count for NodeCraft's offscreen 3D `SceneTarget`
+/// and `capture_offscreen`. Probed directly from the GPU adapter so Windows,
+/// Linux, and macOS all get 4x MSAA whenever the hardware supports it, while
+/// software/restricted adapters fall back cleanly to 1x.
+fn scene_msaa_samples(
+    adapter: &wgpu::Adapter,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+) -> u32 {
+    let env_override = std::env::var("NODECRAFT_MSAA")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|samples| matches!(samples, 1 | 4));
+    let color_flags = adapter.get_texture_format_features(color_format).flags;
+    let depth_flags = adapter.get_texture_format_features(depth_format).flags;
+    scene_msaa_samples_for_flags(color_flags, depth_flags, env_override)
 }
 
 /// The scene pass's color attachment and resolve target. wgpu rejects a resolve
@@ -862,6 +897,13 @@ fn vs(in: In) -> Out {
     let world = model * vec4<f32>(in.position, 1.0);
     var out: Out;
     out.position = u.view_proj * world;
+    // Deterministic per-body clip-space micro-bias to eliminate Z-fighting
+    // between superimposed/coplanar bodies (e.g. mating flange & pipe bores).
+    // `u.back.w` carries the depth-away sign (-1 for reversed-Z, +1 for standard-Z,
+    // 0 = disabled), so bodies always bias away from the camera and never occlude
+    // edge ribbons drawn on top.
+    let body_slot = f32(in.body & 31u);
+    out.position.z += body_slot * clamp(u.back.w, -1.0, 1.0) * 2.5e-6 * out.position.w;
     out.normal = (normal_matrix * vec4<f32>(in.normal, 0.0)).xyz;
     out.world = world.xyz;
     // The face id buffer is the pick encoding; its low 20 bits are the B-rep
@@ -941,51 +983,6 @@ fn eval_pbr(
     let specular = (distribution * geometry) / max(4.0 * nv * nl, 1.0e-4);
     let diffuse = base * (1.0 - metallic) * (1.0 / 3.14159265);
     return (diffuse * (vec3<f32>(1.0) - fresnel) + specular * fresnel) * nl;
-}
-
-// Procedural studio softbox environment sampled along the reflection vector.
-// Smoothstep widths widen and peak intensity tapers with roughness so glossy
-// and metallic CAD surfaces pick up crisp softbox bands while matte parts stay
-// rich and never wash out.
-fn sample_studio_ibl(dir: vec3<f32>, roughness: f32, key_dir: vec3<f32>) -> vec3<f32> {
-    let d = normalize(dir);
-    let soft = 0.04 + roughness * 0.55;
-
-    // Ground bounce (z < 0) and deep studio dome gradient (z >= 0).
-    let ground_col = mix(
-        vec3<f32>(0.03, 0.032, 0.038),
-        vec3<f32>(0.085, 0.09, 0.10),
-        clamp(d.z + 1.0, 0.0, 1.0),
-    );
-    let sky_col = mix(
-        vec3<f32>(0.07, 0.075, 0.085),
-        vec3<f32>(0.15, 0.16, 0.18),
-        clamp(d.z, 0.0, 1.0),
-    );
-    let horizon_mix = smoothstep(-0.04 - roughness * 0.25, 0.04 + roughness * 0.25, d.z);
-    var col = mix(ground_col, sky_col, horizon_mix);
-
-    // Dark studio horizon band for crisp contrast across metallic silhouettes.
-    let horizon_band = 1.0 - smoothstep(0.0, 0.14 + roughness * 0.22, abs(d.z - 0.02));
-    col = mix(col, col * 0.42, horizon_band * (1.0 - roughness * 0.7));
-
-    // Key softbox aligned with the shared studio key light direction.
-    let key_box = smoothstep(0.72 - soft * 0.65, 0.92 - soft * 0.25, dot(d, key_dir));
-    // Overhead studio softbox panel.
-    let overhead_box = smoothstep(0.55 - soft * 0.55, 0.85 - soft * 0.15, d.z);
-    // Cool soft side fill strip (opposite front-right).
-    let fill_dir = normalize(vec3<f32>(0.28, -0.90, 0.34));
-    let fill_strip = smoothstep(0.60 - soft * 0.55, 0.88 - soft * 0.20, dot(d, fill_dir));
-    // Subtle rim strip behind-top for edge separation.
-    let rim_dir = normalize(vec3<f32>(0.55, 0.68, 0.48));
-    let rim_strip = smoothstep(0.78 - soft * 0.45, 0.94 - soft * 0.15, dot(d, rim_dir));
-
-    let box_gain = mix(1.0, 0.32, roughness);
-    let boxes = key_box * vec3<f32>(1.0, 0.98, 0.94) * 1.45
-        + overhead_box * vec3<f32>(0.95, 0.97, 1.0) * 0.78
-        + fill_strip * vec3<f32>(0.82, 0.89, 1.0) * 0.42
-        + rim_strip * vec3<f32>(0.92, 0.95, 1.0) * 0.65;
-    return col + boxes * box_gain;
 }
 
 fn sample_shadow(world: vec3<f32>, n: vec3<f32>, light_dir: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -2246,8 +2243,12 @@ impl ObjectRenderer {
     }
 
     fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uniforms: &ObjectUniforms) {
-        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(uniforms));
-        let mut ghost = *uniforms;
+        // ObjectRenderer binds the 1x1 dummy shadow texture; zero shadow_params[0]
+        // so fallback/CPU-mesh geometry is never permanently shadowed.
+        let mut obj = *uniforms;
+        obj.shadow_params[0] = 0.0;
+        queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&obj));
+        let mut ghost = obj;
         ghost.params[0] = self.ghost_alpha;
         queue.write_buffer(&self.ghost_uniforms, 0, bytemuck::bytes_of(&ghost));
         if let Some(chunks) = self.pending.take() {
@@ -2329,12 +2330,12 @@ impl ObjectRenderer {
             for pipeline in [&self.transparent_back_pipeline, &self.transparent_front_pipeline] {
                 pass.set_pipeline(pipeline);
                 for (index, draw) in self.draws.iter().enumerate() {
-                    emit(draw, pass, index);
+                    if !draw.ghost {
+                        emit(draw, pass, index);
+                    }
                 }
             }
-            return;
-        }
-        if draw_opaque {
+        } else if draw_opaque {
             pass.set_pipeline(&self.pipeline);
             for (index, draw) in self.draws.iter().enumerate() {
                 if !draw.ghost {
@@ -2342,7 +2343,7 @@ impl ObjectRenderer {
                 }
             }
         }
-        // Ghost layer: blended, depth-test-disabled, after the opaque scene.
+        // Ghost layer: blended, depth-test-disabled, after the opaque/translucent scene.
         pass.set_pipeline(&self.ghost_pipeline);
         pass.set_bind_group(0, &self.ghost_bind_group, &[]);
         for (index, draw) in self.draws.iter().enumerate() {
@@ -2611,6 +2612,7 @@ impl GridRenderer {
         format: wgpu::TextureFormat,
         samples: u32,
         depth: wgpu::TextureFormat,
+        reversed: bool,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport-grid"),
@@ -2672,7 +2674,7 @@ impl GridRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                depth_compare: Some(depth_compare(reversed, wgpu::CompareFunction::LessEqual)),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -2749,6 +2751,7 @@ impl AxisRenderer {
         format: wgpu::TextureFormat,
         samples: u32,
         depth: wgpu::TextureFormat,
+        reversed: bool,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport-axis"),
@@ -2810,7 +2813,7 @@ impl AxisRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: depth,
                 depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                depth_compare: Some(depth_compare(reversed, wgpu::CompareFunction::LessEqual)),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -2863,9 +2866,110 @@ fn fs(in: V) -> @location(0) vec4<f32> {
 }
 "#;
 
-struct BlitPipeline {
+struct BlitShared {
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
-    bind_group: wgpu::BindGroup,
+}
+
+impl BlitShared {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        depth: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewport-blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("viewport-blit-layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("viewport-blit-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("viewport-blit-pipeline-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("viewport-blit-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            // Match egui's depth attachment; the blit neither tests nor writes.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: samples,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { bgl, sampler, pipeline }
+    }
+
+    fn bind(&self, device: &wgpu::Device, resolve_view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("viewport-blit-bind"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(resolve_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
 }
 
 pub(crate) struct SceneTarget {
@@ -2875,7 +2979,7 @@ pub(crate) struct SceneTarget {
     resolve_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     ssao_depth_view: wgpu::TextureView,
-    blit: BlitPipeline,
+    blit_bind_group: Option<wgpu::BindGroup>,
 }
 
 impl SceneTarget {
@@ -2885,6 +2989,7 @@ impl SceneTarget {
         format: wgpu::TextureFormat,
         depth: wgpu::TextureFormat,
         samples: u32,
+        blit: Option<&BlitShared>,
     ) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
@@ -2934,92 +3039,7 @@ impl SceneTarget {
             view_formats: &[],
         });
         let ssao_depth_view = ssao_depth_texture.create_view(&Default::default());
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("viewport-blit"),
-            source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("viewport-blit-layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("viewport-blit-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewport-blit-bind"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&resolve_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("viewport-blit-pipeline-layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewport-blit-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            // Match egui's depth attachment; the blit neither tests nor writes.
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
-        });
+        let blit_bind_group = blit.map(|shared| shared.bind(device, &resolve_view));
         Self {
             size,
             color_view,
@@ -3027,7 +3047,7 @@ impl SceneTarget {
             resolve_view,
             depth_view,
             ssao_depth_view,
-            blit: BlitPipeline { pipeline, bind_group },
+            blit_bind_group,
         }
     }
 }
@@ -3412,7 +3432,6 @@ pub struct GpuViewport {
     /// walking every vertex again.
     display_bounds: Aabb3,
     bounds: Aabb3,
-    #[allow(dead_code)] // Kept for future resource creation after GPU init.
     device: wgpu::Device,
     queue: wgpu::Queue,
     clear: Arc<ViewportClear>,
@@ -3434,27 +3453,38 @@ pub struct GpuViewport {
     chrome_visible: bool,
     background: [u8; 4],
     target_format: wgpu::TextureFormat,
+    scene_samples: u32,
     reversed_depth: bool,
     /// Mirrors Settings > Diagnostics so the callback can skip all profiler
     /// resources with a plain bool check when the switch is off.
     profiler_enabled: bool,
 }
 
+/// Depth-stencil format of eframe's main window render pass (`depth_buffer: 24`,
+/// `stencil_buffer: 8` in `main.rs`). Pipelines that paint directly into eframe's
+/// `paint()` pass (the viewport blit, window target, and node canvas) must match
+/// this format even when the offscreen 3D `SceneTarget` uses `Depth32FloatStencil8`.
+pub(crate) fn eframe_depth_format() -> wgpu::TextureFormat {
+    wgpu::TextureFormat::Depth24PlusStencil8
+}
+
 impl GpuViewport {
     /// Install the SolidCraft renderer into eframe's wgpu callback resources.
     pub fn install(rs: &RenderState) -> Option<Self> {
+        let scene_depth = depth_format(&rs.device, true);
+        let scene_samples = scene_msaa_samples(&rs.adapter, rs.target_format, scene_depth);
         let scene = GpuTarget {
             format: rs.target_format,
-            depth: Some(depth_format(&rs.device, true)),
-            samples: msaa_samples(),
+            depth: Some(scene_depth),
+            samples: scene_samples,
             tess: false,
             oit: false,
             edges: false,
         };
         let window = GpuTarget {
             format: rs.target_format,
-            depth: Some(depth_format(&rs.device, true)),
-            samples: msaa_samples(),
+            depth: Some(scene_depth),
+            samples: scene_samples,
             tess: false,
             oit: false,
             edges: false,
@@ -3540,7 +3570,7 @@ impl GpuViewport {
                 bias: wgpu::DepthBiasState::default(),
             }),
             multisample: wgpu::MultisampleState {
-                count: msaa_samples(),
+                count: scene_samples,
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
@@ -3553,48 +3583,61 @@ impl GpuViewport {
             buffer: clear_buffer,
         });
         rs.renderer.write().callback_resources.insert(clear.clone());
+        let reversed_depth = reversed_depth(Some(scene_depth));
+        let blit_shared = Arc::new(BlitShared::new(
+            &rs.device,
+            rs.target_format,
+            eframe_depth_format(),
+            msaa_samples(),
+        ));
+        rs.renderer.write().callback_resources.insert(blit_shared);
         let grid_renderer = Arc::new(GridRenderer::install(
             &rs.device,
             rs.target_format,
-            msaa_samples(),
-            depth_format(&rs.device, true),
+            scene_samples,
+            scene_depth,
+            reversed_depth,
         ));
         rs.renderer.write().callback_resources.insert(grid_renderer.clone());
         let axis_renderer = Arc::new(AxisRenderer::install(
             &rs.device,
             rs.target_format,
-            msaa_samples(),
-            depth_format(&rs.device, true),
+            scene_samples,
+            scene_depth,
+            reversed_depth,
         ));
         rs.renderer.write().callback_resources.insert(axis_renderer.clone());
-        let reversed_depth = reversed_depth(Some(depth_format(&rs.device, true)));
         let shadow_catcher = Arc::new(Mutex::new(ShadowCatcherRenderer::install(
             &rs.device,
             rs.target_format,
-            msaa_samples(),
-            depth_format(&rs.device, true),
+            scene_samples,
+            scene_depth,
             reversed_depth,
         )));
         rs.renderer.write().callback_resources.insert(shadow_catcher.clone());
         let studio_ibl =
             Arc::new(crate::gpu_ibl::StudioIbl::new(&rs.device, &rs.queue, STUDIO_KEY_LIGHT_DIR));
         rs.renderer.write().callback_resources.insert(studio_ibl.clone());
-        let ssao_pass =
-            Arc::new(Mutex::new(crate::gpu_ssao::SsaoPass::new(&rs.device, rs.target_format)));
+        let ssao_pass = Arc::new(Mutex::new(crate::gpu_ssao::SsaoPass::new(
+            &rs.device,
+            rs.target_format,
+            scene_depth,
+            scene_samples,
+        )));
         rs.renderer.write().callback_resources.insert(ssao_pass.clone());
         let section_cap = Arc::new(Mutex::new(crate::gpu_section::SectionCapRenderer::new(
             &rs.device,
             rs.target_format,
-            msaa_samples(),
-            depth_format(&rs.device, true),
+            scene_samples,
+            scene_depth,
             reversed_depth,
         )));
         rs.renderer.write().callback_resources.insert(section_cap.clone());
         let object = Arc::new(Mutex::new(ObjectRenderer::install_with_ibl(
             &rs.device,
             rs.target_format,
-            msaa_samples(),
-            depth_format(&rs.device, true),
+            scene_samples,
+            scene_depth,
             reversed_depth,
             &studio_ibl,
         )));
@@ -3602,8 +3645,8 @@ impl GpuViewport {
         let plan = Arc::new(Mutex::new(crate::gpu_plan::PlanState::new_with_ibl(
             &rs.device,
             rs.target_format,
-            msaa_samples(),
-            depth_format(&rs.device, true),
+            scene_samples,
+            scene_depth,
             reversed_depth,
             &studio_ibl,
         )));
@@ -3657,6 +3700,7 @@ impl GpuViewport {
             chrome_visible: true,
             background: crate::theme::get().viewport_background,
             target_format: rs.target_format,
+            scene_samples,
             reversed_depth,
             profiler_enabled: false,
         })
@@ -4166,11 +4210,20 @@ impl GpuViewport {
         if let Some(display) = display {
             let mesh: &CraftMesh = &display.mesh;
             if include_pbr {
-                let surface = OpaqueSurface::new(Vec3::new(0.32, 0.34, 0.37), 0.0, 0.44, 1.62)
-                    .unwrap_or_else(|_| {
-                        OpaqueSurface::new(Vec3::new(0.6, 0.6, 0.6), 0.0, 0.44, 1.5)
-                            .expect("fallback surface")
-                    });
+                let surface = OpaqueSurface::new(
+                    Vec3::new(
+                        f64::from(DEFAULT_FACE_COLOUR[0]),
+                        f64::from(DEFAULT_FACE_COLOUR[1]),
+                        f64::from(DEFAULT_FACE_COLOUR[2]),
+                    ),
+                    0.0,
+                    0.44,
+                    1.62,
+                )
+                .unwrap_or_else(|_| {
+                    OpaqueSurface::new(Vec3::new(0.6, 0.6, 0.6), 0.0, 0.44, 1.5)
+                        .expect("fallback surface")
+                });
                 let face_ids = view.face_colours.then(|| ObjectFaceIds::from_display(display));
                 for (triangle_index, triangle) in mesh
                     .triangles
@@ -4324,6 +4377,7 @@ impl GpuViewport {
         let eye = camera.eye().to_f32();
         let back = camera.back().to_f32();
         let (right, up, _) = camera.basis();
+        let gpu_vp = gpu_view_proj(view_proj, self.reversed_depth);
         let (grid, axis) = if draw_grid {
             let theme = crate::theme::get();
             let grid = GridUniforms {
@@ -4343,7 +4397,7 @@ impl GpuViewport {
                     [u[0], u[1], u[2], 0.0]
                 },
                 back: [back[0], back[1], back[2], 0.0],
-                view_proj,
+                view_proj: gpu_vp,
                 inv_view_proj: invert4x4(view_proj),
                 params: [
                     camera.half_height() as f32,
@@ -4372,7 +4426,7 @@ impl GpuViewport {
                 ],
             };
             let axis = AxisUniforms {
-                view_proj,
+                view_proj: gpu_vp,
                 start: [0.0, 0.0, 0.0, 1.0],
                 end: [0.0, 0.0, self.grid_extent as f32, 1.0],
                 colour: colour(theme.axis_z, 230.0 / 255.0),
@@ -4381,7 +4435,7 @@ impl GpuViewport {
         } else {
             (None, None)
         };
-        let (shadow_view_proj, shadow_bias) = if self.view.shadows {
+        let (shadow_view_proj, shadow_bias) = if view.shadows {
             shadow_matrix_for_bounds(
                 [bounds.min.x, bounds.min.y, bounds.min.z],
                 [bounds.max.x, bounds.max.y, bounds.max.z],
@@ -4390,7 +4444,6 @@ impl GpuViewport {
         } else {
             (identity_matrix(), 0.0)
         };
-        let gpu_vp = gpu_view_proj(view_proj, self.reversed_depth);
         let shadow_params =
             [if view.shadows { 1.0 } else { 0.0 }, shadow_bias, 1.0 / SHADOW_MAP_SIZE as f32, 0.78];
         let shadow_catcher = shadow_catcher_for_camera(
@@ -4421,7 +4474,9 @@ impl GpuViewport {
         let clip_plane = section_spec.map_or([0.0; 4], |s| s.plane);
         let object = ObjectUniforms {
             view_proj: gpu_vp,
-            back: [back[0], back[1], back[2], 0.0],
+            // `back.w` encodes the depth-away sign for per-body Z-fighting bias
+            // (-1.0 for reversed-Z where far = 0.0, +1.0 for standard-Z where far = 1.0).
+            back: [back[0], back[1], back[2], if self.reversed_depth { -1.0 } else { 1.0 }],
             eye: [eye[0], eye[1], eye[2], if camera.fov > 0.0 { 1.0 } else { 0.0 }],
             params: [
                 if view.translucent { 0.34 } else { 1.0 },
@@ -4488,13 +4543,14 @@ impl GpuViewport {
             capture_view.grid,
             capture_view,
         );
-        let samples = msaa_samples();
+        let samples = self.scene_samples;
         let target = SceneTarget::new(
             &self.device,
             size,
             self.target_format,
             depth_format(&self.device, true),
             samples,
+            None,
         );
         let plan_active = self.plan.lock().map(|plan| plan.is_available()).unwrap_or(false);
 
@@ -4562,6 +4618,50 @@ impl GpuViewport {
             );
         }
 
+        let mut ssao_ready = false;
+        if plan_active
+            && let Some((ssao_vp, ssao_radius, is_perspective)) = pass_uniforms.ssao_camera
+            && let Ok(plan) = self.plan.lock()
+            && let Ok(mut ssao) = self.ssao_pass.lock()
+        {
+            plan.prepare_camera_depth(&self.queue, &pass_uniforms.object, ssao_vp);
+            let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("viewport-offscreen-ssao-depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.ssao_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            plan.paint_camera_depth(&mut depth_pass);
+            drop(depth_pass);
+            let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
+                ssao_vp,
+                invert4x4(ssao_vp),
+                ssao_radius,
+                is_perspective,
+                w,
+                h,
+            );
+            ssao.compute(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &target.ssao_depth_view,
+                ssao_uniforms,
+                w,
+                h,
+            );
+            ssao_ready = true;
+        }
+
         let (view, resolve_target) =
             scene_color_attachment(samples, &target.color_view, &target.resolve_view);
         {
@@ -4580,7 +4680,7 @@ impl GpuViewport {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &target.depth_view,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
+                            load: wgpu::LoadOp::Clear(if self.reversed_depth { 0.0 } else { 1.0 }),
                             store: wgpu::StoreOp::Discard,
                         }),
                         stencil_ops: Some(wgpu::Operations {
@@ -4623,6 +4723,9 @@ impl GpuViewport {
             if draw_shadow_catcher && let Ok(sc) = self.shadow_catcher.lock() {
                 sc.paint(&mut scene_pass);
             }
+            if ssao_ready && let Ok(ssao) = self.ssao_pass.lock() {
+                ssao.paint_composite(&mut scene_pass);
+            }
             if let Ok(mut plan) = self.plan.lock() {
                 plan.paint_edges_with_override(
                     &mut scene_pass,
@@ -4637,49 +4740,6 @@ impl GpuViewport {
             if pass_uniforms.axis.is_some() {
                 self.axis_renderer.paint(&mut scene_pass);
             }
-        }
-
-        if plan_active
-            && let Some((ssao_vp, ssao_radius, is_perspective)) = pass_uniforms.ssao_camera
-            && let Ok(plan) = self.plan.lock()
-            && let Ok(mut ssao) = self.ssao_pass.lock()
-        {
-            plan.prepare_camera_depth(&self.queue, &pass_uniforms.object, ssao_vp);
-            let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("viewport-offscreen-ssao-depth"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.ssao_depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            plan.paint_camera_depth(&mut depth_pass);
-            drop(depth_pass);
-            let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
-                ssao_vp,
-                invert4x4(ssao_vp),
-                ssao_radius,
-                is_perspective,
-                w,
-                h,
-            );
-            ssao.render(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &target.ssao_depth_view,
-                &target.resolve_view,
-                ssao_uniforms,
-                w,
-                h,
-            );
         }
 
         let padded_bytes_per_row = align_up_256(w * 4);
@@ -4846,6 +4906,8 @@ impl GpuViewport {
             backdrop_blur_scale,
             backdrop_crop,
             target_format: self.target_format,
+            scene_samples: self.scene_samples,
+            reversed_depth: self.reversed_depth,
             scene: self.scene.clone(),
             plan: self.plan.clone(),
             display_swap: self.display_swap.clone(),
@@ -4882,7 +4944,6 @@ pub struct GpuCallback {
     pub object: ObjectUniforms,
     pub background: [u8; 4],
     pub view: ViewSettings,
-    #[allow(dead_code)] // Reserved for GPU chrome rendering.
     pub chrome_visible: bool,
     /// The frame handed to the renderer. The target scene of a staged pair is
     /// activated inside `prepare`, so its key is set here before that upload.
@@ -4894,6 +4955,8 @@ pub struct GpuCallback {
     pub backdrop_blur_scale: [f32; 4],
     pub backdrop_crop: [f32; 4],
     pub target_format: wgpu::TextureFormat,
+    pub scene_samples: u32,
+    pub reversed_depth: bool,
     pub scene: Arc<Mutex<Option<SceneTarget>>>,
     pub plan: Arc<Mutex<crate::gpu_plan::PlanState>>,
     /// Display payload staged with the plan set. It activates in the same
@@ -5026,7 +5089,7 @@ impl GpuCallback {
             };
             renderer.prepare(device, queue, encoder, &frame);
         }
-        let samples = msaa_samples();
+        let samples = self.scene_samples;
         let size =
             [frame.size_px[0].round().max(1.0) as u32, frame.size_px[1].round().max(1.0) as u32];
         let clear = resources.get::<Arc<ViewportClear>>();
@@ -5037,6 +5100,8 @@ impl GpuCallback {
         let shadow_catcher = resources.get::<Arc<Mutex<ShadowCatcherRenderer>>>();
         let ssao_pass = resources.get::<Arc<Mutex<crate::gpu_ssao::SsaoPass>>>();
         let section_cap = resources.get::<Arc<Mutex<crate::gpu_section::SectionCapRenderer>>>();
+        let blit_shared = resources.get::<Arc<BlitShared>>();
+        let plan_transform = drawn.plan_transform().unwrap_or_else(identity_matrix);
         let mut draw_shadow_catcher = false;
         let mut external_view = None;
         if let (Some(clear), Some(object), Some(renderer), Some(grid), Some(axis)) =
@@ -5050,6 +5115,7 @@ impl GpuCallback {
                         self.target_format,
                         depth_format(device, true),
                         samples,
+                        blit_shared.map(Arc::as_ref),
                     ));
                 }
                 if let Some(target) = scene.as_ref() {
@@ -5087,108 +5153,30 @@ impl GpuCallback {
                             draw_shadow_catcher = true;
                         }
                     }
-                    let (view, resolve_target) =
-                        scene_color_attachment(samples, &target.color_view, &target.resolve_view);
-                    crate::gpu_profiler::render_pass(
-                        profiler.as_deref_mut(),
-                        crate::gpu_profiler::pass::SCENE,
-                        encoder,
-                        wgpu::RenderPassDescriptor {
-                            label: Some(crate::gpu_profiler::pass::SCENE),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view,
-                                depth_slice: None,
-                                resolve_target,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: Some(
-                                wgpu::RenderPassDepthStencilAttachment {
-                                    view: &target.depth_view,
-                                    depth_ops: Some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(1.0),
-                                        store: wgpu::StoreOp::Discard,
-                                    }),
-                                    stencil_ops: Some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(0),
-                                        store: wgpu::StoreOp::Discard,
-                                    }),
-                                },
-                            ),
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        },
-                        |pass| {
-                            pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-                            pass.set_pipeline(&clear.pipeline);
-                            pass.set_bind_group(0, &clear.bind_group, &[]);
-                            pass.draw(0..3, 0..1);
-                            if plan_active && let Ok(plan) = self.plan.lock() {
-                                plan.paint(pass);
-                                if self.view.clip_enabled
-                                    && self.view.clip_cap
-                                    && let Some(spec) = self.section_spec.as_ref()
-                                    && let Some(cap_res) = section_cap
-                                    && let Ok(cap) = cap_res.lock()
-                                {
-                                    cap.prepare(
-                                        queue,
-                                        self.object.view_proj,
-                                        identity_matrix(),
-                                        spec,
-                                        [0.24, 0.27, 0.31, 1.0],
-                                    );
-                                    cap.begin_stencil_mask(pass);
-                                    plan.paint_stencil_geometry(pass);
-                                    cap.paint_cap(pass);
-                                }
-                            }
-                            if let Ok(object) = object.lock() {
-                                object.paint(
-                                    pass,
-                                    self.view.translucent && !plan_active,
-                                    !plan_active,
-                                );
-                            }
-                            // Subtle studio ground shadow catcher: depth-tested
-                            // against the solids so only the floor receives the
-                            // soft shadow, drawn before edges and the grid so
-                            // lines stay crisp.
-                            if draw_shadow_catcher
-                                && let Some(sc_renderer) = shadow_catcher
-                                && let Ok(sc) = sc_renderer.lock()
-                            {
-                                sc.paint(pass);
-                            }
-                            if let Ok(mut plan) = self.plan.lock() {
-                                plan.paint_edges(pass, plan_active);
-                            }
-                            renderer.paint(
-                                &frame,
-                                pass,
-                                [0.0, 0.0, size[0] as f32, size[1] as f32],
-                            );
-                            // The axis lines belong to the XY ground grid: the
-                            // grid toggle hides the grid shader's X/Y axes and
-                            // the world Z axis together.
-                            if self.grid.is_some() {
-                                grid.paint(pass);
-                            }
-                            if self.axis.is_some() {
-                                axis.paint(pass);
-                            }
-                        },
-                    );
+                    if plan_active
+                        && self.view.clip_enabled
+                        && self.view.clip_cap
+                        && let Some(spec) = self.section_spec.as_ref()
+                        && let Some(cap_res) = section_cap
+                        && let Ok(cap) = cap_res.lock()
+                    {
+                        cap.prepare(
+                            queue,
+                            self.object.view_proj,
+                            plan_transform,
+                            spec,
+                            [0.24, 0.27, 0.31, 1.0],
+                        );
+                    }
+                    let mut ssao_ready = false;
                     if plan_active
                         && let Some((ssao_vp, ssao_radius, is_perspective)) = self.ssao_camera
                         && let Some(ssao_res) = ssao_pass
                         && let Ok(plan) = self.plan.lock()
                         && let Ok(mut ssao) = ssao_res.lock()
                     {
-                        plan.prepare_camera_depth(queue, &self.object, ssao_vp);
+                        let depth_uniforms = self.object.with_extra(plan_transform);
+                        plan.prepare_camera_depth(queue, &depth_uniforms, ssao_vp);
                         let mut depth_pass =
                             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("viewport-ssao-depth"),
@@ -5217,17 +5205,117 @@ impl GpuCallback {
                             size[0],
                             size[1],
                         );
-                        ssao.render(
+                        ssao.compute(
                             device,
                             queue,
                             encoder,
                             &target.ssao_depth_view,
-                            &target.resolve_view,
                             ssao_uniforms,
                             size[0],
                             size[1],
                         );
+                        ssao_ready = true;
                     }
+                    let (view, resolve_target) =
+                        scene_color_attachment(samples, &target.color_view, &target.resolve_view);
+                    crate::gpu_profiler::render_pass(
+                        profiler.as_deref_mut(),
+                        crate::gpu_profiler::pass::SCENE,
+                        encoder,
+                        wgpu::RenderPassDescriptor {
+                            label: Some(crate::gpu_profiler::pass::SCENE),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: Some(
+                                wgpu::RenderPassDepthStencilAttachment {
+                                    view: &target.depth_view,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(if self.reversed_depth {
+                                            0.0
+                                        } else {
+                                            1.0
+                                        }),
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
+                                    stencil_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(0),
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
+                                },
+                            ),
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        },
+                        |pass| {
+                            pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
+                            pass.set_pipeline(&clear.pipeline);
+                            pass.set_bind_group(0, &clear.bind_group, &[]);
+                            pass.draw(0..3, 0..1);
+                            if plan_active && let Ok(plan) = self.plan.lock() {
+                                plan.paint(pass);
+                                if self.view.clip_enabled
+                                    && self.view.clip_cap
+                                    && self.section_spec.is_some()
+                                    && let Some(cap_res) = section_cap
+                                    && let Ok(cap) = cap_res.lock()
+                                {
+                                    cap.begin_stencil_mask(pass);
+                                    plan.paint_stencil_geometry(pass);
+                                    cap.paint_cap(pass);
+                                }
+                            }
+                            if let Ok(object) = object.lock() {
+                                object.paint(
+                                    pass,
+                                    self.view.translucent && !plan_active,
+                                    !plan_active,
+                                );
+                            }
+                            // Subtle studio ground shadow catcher: depth-tested
+                            // against the solids so only the floor receives the
+                            // soft shadow, drawn before edges and the grid so
+                            // lines stay crisp.
+                            if draw_shadow_catcher
+                                && let Some(sc_renderer) = shadow_catcher
+                                && let Ok(sc) = sc_renderer.lock()
+                            {
+                                sc.paint(pass);
+                            }
+                            // Composite SSAO onto shaded faces before crisp edges,
+                            // grid, and axes so line overlays stay unmodulated.
+                            if ssao_ready
+                                && let Some(ssao_res) = ssao_pass
+                                && let Ok(ssao) = ssao_res.lock()
+                            {
+                                ssao.paint_composite(pass);
+                            }
+                            if let Ok(mut plan) = self.plan.lock() {
+                                plan.paint_edges(pass, plan_active);
+                            }
+                            renderer.paint(
+                                &frame,
+                                pass,
+                                [0.0, 0.0, size[0] as f32, size[1] as f32],
+                            );
+                            // The axis lines belong to the XY ground grid: the
+                            // grid toggle hides the grid shader's X/Y axes and
+                            // the world Z axis together.
+                            if self.grid.is_some() {
+                                grid.paint(pass);
+                            }
+                            if self.axis.is_some() {
+                                axis.paint(pass);
+                            }
+                        },
+                    );
                 }
             }
         }
@@ -5270,6 +5358,7 @@ impl GpuCallback {
                         eye: [0.0; 4],
                         params: [0.0; 4],
                         extra_model: identity_matrix(),
+                        clip_plane: self.object.clip_plane(),
                     };
                     let plan_state = self.plan.lock().ok();
                     let object_state = resources
@@ -5302,19 +5391,22 @@ impl GpuCallback {
                 }
             }
         }
-        if let Some(backdrop) = resources.get_mut::<Arc<Mutex<BackdropRenderer>>>() {
-            if let Ok(mut backdrop) = backdrop.lock() {
-                backdrop.prepare(
-                    device,
-                    queue,
-                    encoder,
-                    &frame,
-                    drawn.backdrop_view_proj(),
-                    self.backdrop_blur_scale,
-                    external_view.as_ref().map(|view| (view, self.backdrop_crop)),
-                    profiler.as_deref_mut(),
-                );
-            }
+        let needs_backdrop =
+            self.chrome_visible && self.backdrop_crop[2] > 0.0 && self.backdrop_crop[3] > 0.0;
+        if needs_backdrop
+            && let Some(backdrop) = resources.get_mut::<Arc<Mutex<BackdropRenderer>>>()
+            && let Ok(mut backdrop) = backdrop.lock()
+        {
+            backdrop.prepare(
+                device,
+                queue,
+                encoder,
+                &frame,
+                drawn.backdrop_view_proj(),
+                self.backdrop_blur_scale,
+                external_view.as_ref().map(|view| (view, self.backdrop_crop)),
+                profiler.as_deref_mut(),
+            );
         }
         Vec::new()
     }
@@ -5323,10 +5415,12 @@ impl GpuCallback {
         &self,
         info: egui::PaintCallbackInfo,
         pass: &mut wgpu::RenderPass<'static>,
-        _resources: &egui_wgpu::CallbackResources,
+        resources: &egui_wgpu::CallbackResources,
     ) {
+        let Some(blit) = resources.get::<Arc<BlitShared>>() else { return };
         let Some(scene) = self.scene.lock().ok() else { return };
         let Some(scene) = scene.as_ref() else { return };
+        let Some(bind_group) = scene.blit_bind_group.as_ref() else { return };
         let viewport = info.viewport_in_pixels();
         pass.set_viewport(
             viewport.left_px as f32,
@@ -5336,8 +5430,8 @@ impl GpuCallback {
             0.0,
             1.0,
         );
-        pass.set_pipeline(&scene.blit.pipeline);
-        pass.set_bind_group(0, &scene.blit.bind_group, &[]);
+        pass.set_pipeline(&blit.pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -6789,6 +6883,7 @@ mod tests {
             eye: [10.0, 0.0, 200.0, 1.0],
             params: [0.0; 4],
             extra_model: identity_matrix(),
+            clip_plane: [0.0; 4],
         };
         let frame = crate::gpu_pick::PickFrame {
             request: None,
@@ -6954,6 +7049,7 @@ mod tests {
             eye: [0.0; 4],
             params: [0.0; 4],
             extra_model: identity_matrix(),
+            clip_plane: [0.0; 4],
         };
         let mut picker = crate::gpu_pick::PickRenderer::install(
             &device,
@@ -7860,7 +7956,7 @@ mod tests {
         assert!(obj.contains("u.key_light.xyz"));
         assert!(!obj.contains("vec3<f32>(-5.0, 7.0, 8.0)"));
         assert!(obj.contains("decode_srgb(in.colour)"));
-        assert!(obj.contains("sample_studio_ibl("));
+        assert!(obj.contains("textureSampleLevel(env_cube"));
         assert!(obj.contains("in.material.y"));
         assert!(obj.contains("in.material.z"));
         assert!(obj.contains("in.material.w > 0.5"));
@@ -7998,5 +8094,16 @@ mod tests {
         assert!(!custom.shadows);
         assert!(!custom.edges);
         assert!(custom.grid);
+    }
+
+    #[test]
+    fn scene_msaa_probes_4x_and_falls_back_cleanly() {
+        let x4 = wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4;
+        let none = wgpu::TextureFormatFeatureFlags::empty();
+        assert_eq!(scene_msaa_samples_for_flags(x4, x4, None), 4);
+        assert_eq!(scene_msaa_samples_for_flags(x4, none, None), 1);
+        assert_eq!(scene_msaa_samples_for_flags(none, x4, None), 1);
+        assert_eq!(scene_msaa_samples_for_flags(x4, x4, Some(1)), 1);
+        assert_eq!(scene_msaa_samples_for_flags(none, none, Some(4)), 1);
     }
 }

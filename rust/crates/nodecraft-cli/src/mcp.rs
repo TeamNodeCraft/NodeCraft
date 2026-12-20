@@ -33,8 +33,19 @@ fn post_control(endpoint: &str, payload: &Value) -> Result<String, String> {
     stream.write_all(&body).map_err(|e| e.to_string())?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).map_err(|e| e.to_string())?;
-    let split = response.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(0);
-    Ok(String::from_utf8_lossy(&response[split..]).into_owned())
+    let (header_bytes, body_bytes) = match response.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => (&response[..i], &response[i + 4..]),
+        None => (&response[..], &[][..]),
+    };
+    let status_line = std::str::from_utf8(header_bytes).unwrap_or("").lines().next().unwrap_or("");
+    let status_code =
+        status_line.split_whitespace().nth(1).and_then(|code| code.parse::<u16>().ok());
+    let body_text = String::from_utf8_lossy(body_bytes).into_owned();
+    match status_code {
+        Some(200..=299) => Ok(body_text),
+        Some(code) => Err(format!("control server returned HTTP {code}: {body_text}")),
+        None => Err(format!("invalid HTTP response from control server: {status_line:?}")),
+    }
 }
 
 fn tool_list() -> Value {
@@ -175,6 +186,9 @@ pub fn run_stdio() -> Result<(), String> {
                 )?;
             }
             "notifications/initialized" => {}
+            "ping" => {
+                write_reply(&mut stdout, &json!({"jsonrpc": "2.0", "id": id, "result": {}}))?;
+            }
             "tools/list" => {
                 write_reply(
                     &mut stdout,

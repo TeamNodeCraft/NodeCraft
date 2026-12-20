@@ -235,13 +235,17 @@ impl Affine3 {
         ]
     }
 
-    /// Inverse of a rigid/reflected affine transform.
+    /// Inverse of a non-singular affine transform. Returns [`Self::IDENTITY`]
+    /// if the linear part is singular or non-finite.
     #[must_use]
     pub fn inverse(self) -> Self {
         let r = self.linear();
         let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
             - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
             + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        if !det.is_finite() || det.abs() < 1.0e-12 {
+            return Self::IDENTITY;
+        }
         let inv_det = 1.0 / det;
         let inv = [
             [
@@ -368,6 +372,16 @@ impl DisplayTransform {
     pub fn is_mirror(self) -> bool {
         matches!(self, Self::Mirror { .. })
     }
+
+    /// Whether this operation has a negative linear determinant (mirror or negative uniform scale).
+    #[must_use]
+    pub fn flips_orientation(self) -> bool {
+        match self {
+            Self::Mirror { .. } => true,
+            Self::Scale { factor } => factor < 0.0,
+            Self::Place { .. } => false,
+        }
+    }
 }
 
 /// One shared link in a body's placement chain.
@@ -448,7 +462,8 @@ impl Placement {
             None => local.matrix(),
         };
         let rigid = parent.as_ref().is_none_or(|node| node.rigid) && local.is_rigid_place();
-        let mirrored = parent.as_ref().is_some_and(|node| node.mirrored) ^ local.is_mirror();
+        let mirrored =
+            parent.as_ref().is_some_and(|node| node.mirrored) ^ local.flips_orientation();
         let depth = parent.as_ref().map_or(1, |node| node.depth + 1);
         placement_stats::note_composition();
         Self(Some(Arc::new(PlacementNode {
@@ -976,6 +991,16 @@ mod tests {
         let scaled = Placement::identity().then(DisplayTransform::Scale { factor: 2.0 });
         assert!(!scaled.is_rigid());
         assert!(!scaled.has_mirror());
+
+        let neg_scaled = Placement::identity().then(DisplayTransform::Scale { factor: -1.0 });
+        assert!(!neg_scaled.is_rigid());
+        assert!(neg_scaled.has_mirror(), "negative uniform scale flips orientation");
+
+        let double_neg = neg_scaled.then(DisplayTransform::Scale { factor: -2.0 });
+        assert!(!double_neg.has_mirror(), "two negative scales restore orientation");
+
+        let singular = Affine3::from_scale(0.0);
+        assert_eq!(singular.inverse(), Affine3::IDENTITY);
     }
 
     #[test]

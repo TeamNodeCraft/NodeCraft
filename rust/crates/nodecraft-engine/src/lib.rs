@@ -223,6 +223,18 @@ impl SketchTransform {
     }
 }
 
+/// Exact parameters of a 3D helix in local sketch space so `Pipe` and `Sweep`
+/// can invoke `scx_paths::sweep_helix` directly instead of resampling into a
+/// polyline/spline approximation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HelixSpec {
+    pub radius: f64,
+    pub top_radius: f64,
+    pub height: f64,
+    pub turns: f64,
+    pub clockwise: bool,
+}
+
 #[derive(Clone, Debug)]
 struct SketchOutput {
     sketch: crate::sketch::Sketch,
@@ -233,6 +245,12 @@ struct SketchOutput {
     /// through `self.matrix().apply_point(p)` so 3D curves (such as `helix`)
     /// share the exact same transform path as 2D sketch geometry.
     path_3d: Option<Vec<[f64; 3]>>,
+    /// Exact 3D interpolating fit points (when this curve is an open fit-point
+    /// 3D spline) so exact sweeps (`scx_paths::PathPiece::Spline`) build one
+    /// minimal cubic span per user interval instead of resampling display chords.
+    path_3d_fit: Option<Vec<[f64; 3]>>,
+    /// Exact analytic helix parameters when this sketch was produced by `helix`.
+    helix: Option<HelixSpec>,
 }
 
 impl SketchOutput {
@@ -244,16 +262,32 @@ impl SketchOutput {
             offset: [0.0; 3],
             rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             path_3d: None,
+            path_3d_fit: None,
+            helix: None,
         }
     }
 
-    fn from_path_3d(points: Vec<[f64; 3]>) -> Self {
+    fn from_helix_3d(points: Vec<[f64; 3]>, spec: HelixSpec) -> Self {
         Self {
             sketch: crate::sketch::Sketch::new(),
             profiles: Vec::new(),
             offset: [0.0; 3],
             rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             path_3d: Some(points),
+            path_3d_fit: None,
+            helix: Some(spec),
+        }
+    }
+
+    fn from_spline_3d(sampled: Vec<[f64; 3]>, fit: Option<Vec<[f64; 3]>>) -> Self {
+        Self {
+            sketch: crate::sketch::Sketch::new(),
+            profiles: Vec::new(),
+            offset: [0.0; 3],
+            rotation: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            path_3d: Some(sampled),
+            path_3d_fit: fit,
+            helix: None,
         }
     }
 
@@ -270,6 +304,8 @@ impl SketchOutput {
             offset: matrix.translation(),
             rotation: matrix.linear(),
             path_3d: self.path_3d.clone(),
+            path_3d_fit: self.path_3d_fit.clone(),
+            helix: self.helix,
         }
     }
 
@@ -290,6 +326,10 @@ impl SketchOutput {
 
     fn path_3d_world(&self) -> Option<Vec<[f64; 3]>> {
         self.path_3d.as_ref().map(|pts| pts.iter().map(|&p| self.point_3d(p)).collect())
+    }
+
+    fn path_3d_fit_world(&self) -> Option<Vec<[f64; 3]>> {
+        self.path_3d_fit.as_ref().map(|pts| pts.iter().map(|&p| self.point_3d(p)).collect())
     }
 
     /// The sketch's exact 2D profile and its right-handed plane.
@@ -1128,7 +1168,8 @@ fn spline_output_from_values(values: &serde_json::Value) -> Result<SketchOutput,
         .round()
         .clamp(1.0, MAX_BEZIER_DEGREE as f64) as usize;
     let sampled = sample_spline_3d(&pts3, degree, control, periodic);
-    Ok(SketchOutput::from_path_3d(sampled))
+    let fit = (!control && !periodic).then_some(pts3);
+    Ok(SketchOutput::from_spline_3d(sampled, fit))
 }
 
 /// Evaluate a 3D B-spline (control-point or globally interpolated fit-point)
@@ -1440,15 +1481,24 @@ pub(crate) use nodecraft_exact::DisplayTransform as BodyTransform;
 /// Content seed for a node when the request omitted its cache key. It hashes
 /// the node's values and upstream content, so raw worker/CLI requests still get
 /// a key that changes when the geometry changes.
-pub(crate) fn node_content_seed(
+pub(crate) fn node_content_seed_memo(
     index: &RequestIndex<'_>,
     id: &str,
     visiting: &mut std::collections::HashSet<String>,
+    memo: &mut HashMap<String, u64>,
 ) -> u64 {
-    if let Some(key) =
-        index.node(id).and_then(|node| node.cache.as_ref()).and_then(|cache| cache.key.as_deref())
+    if let Some(&cached) = memo.get(id) {
+        return cached;
+    }
+    if let Some(key) = index
+        .node(id)
+        .and_then(|node| node.cache.as_ref())
+        .and_then(|cache| cache.key.as_deref())
+        .filter(|key| !key.is_empty())
     {
-        return fnv_seed(key);
+        let seed = fnv_seed(key);
+        memo.insert(id.to_owned(), seed);
+        return seed;
     }
     if !visiting.insert(id.to_owned()) {
         return fnv_seed(id);
@@ -1463,10 +1513,12 @@ pub(crate) fn node_content_seed(
         text.push('|');
         text.push_str(&link.input);
         text.push(':');
-        text.push_str(&node_content_seed(index, &link.from, visiting).to_string());
+        text.push_str(&node_content_seed_memo(index, &link.from, visiting, memo).to_string());
     }
     visiting.remove(id);
-    fnv_seed(&text)
+    let seed = fnv_seed(&text);
+    memo.insert(id.to_owned(), seed);
+    seed
 }
 
 fn exact_part_from(part: &Part, source: u64) -> nodecraft_exact::ExactPart {
@@ -1886,6 +1938,10 @@ struct Eval<'req, 'prog> {
     /// primitive graphs skip the eager exact-BRep build.
     needs_brep: HashSet<String>,
     sketches: HashMap<String, Arc<SketchOutput>>,
+    /// Memoized content seeds per node id so diamond DAGs stay O(V + E).
+    content_seeds: HashMap<String, u64>,
+    #[cfg(test)]
+    parallel_worker_threads: HashSet<std::thread::ThreadId>,
     progress: Option<&'prog mut dyn FnMut(ProgressEvent)>,
     tessellation_diagnostics: Vec<String>,
     /// Display plans for the test-only display pass. Production evaluation is
@@ -1895,6 +1951,25 @@ struct Eval<'req, 'prog> {
 }
 
 impl<'req, 'prog> Eval<'req, 'prog> {
+    pub(crate) fn memoized_content_seed(&mut self, id: &str) -> u64 {
+        let mut visiting = HashSet::new();
+        node_content_seed_memo(&self.index, id, &mut visiting, &mut self.content_seeds)
+    }
+
+    pub(crate) fn node_cache_key_str(&mut self, node: &Node) -> String {
+        if let Some(key) =
+            node.cache.as_ref().and_then(|cache| cache.key.as_deref()).filter(|key| !key.is_empty())
+        {
+            return key.to_owned();
+        }
+        format!("seed:{:016x}", self.memoized_content_seed(&node.id))
+    }
+
+    pub(crate) fn node_cache_key(&mut self, node: &Node) -> (String, String) {
+        let key = self.node_cache_key_str(node);
+        (node.id.clone(), key)
+    }
+
     fn new(request: &'req Request, progress: Option<&'prog mut dyn FnMut(ProgressEvent)>) -> Self {
         let index = RequestIndex::new(request);
         let folded_into_union = exact_eval::union_run_intermediates(&index);
@@ -1926,6 +2001,9 @@ impl<'req, 'prog> Eval<'req, 'prog> {
             bypassed: HashSet::new(),
             needs_brep,
             sketches: HashMap::new(),
+            content_seeds: HashMap::new(),
+            #[cfg(test)]
+            parallel_worker_threads: HashSet::new(),
             progress,
             warnings: BTreeMap::new(),
             tessellation_diagnostics: Vec::new(),
@@ -2294,15 +2372,12 @@ fn evaluate_mode(
     eval.imports = imports;
     eval.cache = cache;
     eval.cache.ensure_part_capacity(request.nodes.len());
-    // The exact pre-pass warms the target closure before its serial exact loop.
-    // For wide graphs this dispatches independent branches across the exact
-    // pool; serial graphs are rejected by the workload profile inside prewarm.
-    // The display pass consumes the warmed B-reps from the shared cache.
+    let bench_order = bench_support::phase_clock();
+    let evaluation_order = evaluation_order_for_targets(&request);
+    let evaluation_order_set: HashSet<String> = evaluation_order.iter().cloned().collect();
+    let order_ms = bench_support::phase_elapsed_ms(bench_order);
     let bench_prewarm = bench_support::phase_clock();
-    if exact_only {
-        eval.prewarm_primitives();
-    }
-    let prewarm_ms = if exact_only { bench_support::phase_elapsed_ms(bench_prewarm) } else { 0.0 };
+    let prewarm_ms = bench_support::phase_elapsed_ms(bench_prewarm);
     // Evaluate the target closure once in topological order. Downstream nodes only
     // consume already-computed outputs; no branch/target can re-enter a node.
     let bench_walk = bench_support::phase_clock();
@@ -2321,43 +2396,43 @@ fn evaluate_mode(
         mesh_required.extend(ancestors_of(&request, target));
     }
     let walk_ms = bench_support::phase_elapsed_ms(bench_walk);
-    let bench_order = bench_support::phase_clock();
-    let evaluation_order = evaluation_order_for_targets(&request);
-    let order_ms = bench_support::phase_elapsed_ms(bench_order);
     let bench_loop = bench_support::phase_clock();
-    for node_id in evaluation_order {
-        if eval.folded_into_union.contains(&node_id) {
-            // A Union intermediate whose run is fused into the Union above it; the top node
-            // builds this body in one `union_all` when it is evaluated.
-            continue;
-        }
-        if exact_only {
-            let Some(current) = eval.index.node(&node_id) else { continue };
-            if part_supported(&current.node_type) {
-                eval.evaluate_part_only(&node_id);
-            } else if crate::nodes::output_kind(crate::nodes::NodeView::from(current))
-                == crate::nodes::OutputKind::Effect
-            {
-                // Export side effects run in the effect pass below. The exact
-                // pass only exposes the exporter's input Part.
-                let source = eval.index.incoming(&node_id).next().map(|link| link.from.clone());
-                if let Some(source) = source {
-                    eval.evaluate_part_only(&source);
+    let ran_parallel = exact_only && eval.try_evaluate_exact_parallel(&evaluation_order);
+    if !ran_parallel {
+        for node_id in &evaluation_order {
+            if eval.folded_into_union.contains(node_id) {
+                // A Union intermediate whose run is fused into the Union above it; the top node
+                // builds this body in one `union_all` when it is evaluated.
+                continue;
+            }
+            if exact_only {
+                let Some(current) = eval.index.node(node_id) else { continue };
+                if part_supported(&current.node_type) {
+                    eval.evaluate_part_only(node_id);
+                } else if crate::nodes::output_kind(crate::nodes::NodeView::from(current))
+                    == crate::nodes::OutputKind::Effect
+                {
+                    // Export side effects run in the effect pass below. The exact
+                    // pass only exposes the exporter's input Part.
+                    let source = eval.index.incoming(node_id).next().map(|link| link.from.clone());
+                    if let Some(source) = source {
+                        eval.evaluate_part_only(&source);
+                    }
                 }
+                continue;
             }
-            continue;
-        }
-        #[cfg(test)]
-        if mesh_required.contains(&node_id) {
-            eval.evaluate(&node_id);
-        } else if part_targets.contains(&node_id) {
-            if mesh_targets.contains(&node_id) {
-                eval.evaluate_part_display(&node_id);
+            #[cfg(test)]
+            if mesh_required.contains(node_id) {
+                eval.evaluate(node_id);
+            } else if part_targets.contains(node_id) {
+                if mesh_targets.contains(node_id) {
+                    eval.evaluate_part_display(node_id);
+                } else {
+                    eval.evaluate_part_only(node_id);
+                }
             } else {
-                eval.evaluate_part_only(&node_id);
+                eval.evaluate(node_id);
             }
-        } else {
-            eval.evaluate(&node_id);
         }
     }
     let loop_ms = bench_support::phase_elapsed_ms(bench_loop);
@@ -2397,18 +2472,17 @@ fn evaluate_mode(
             None => empty_targets.push(id.clone()),
         }
     }
-    let exact_parts: BTreeMap<String, nodecraft_exact::ExactPart> = eval
-        .parts
-        .iter()
-        .map(|(id, part)| {
-            // Plan identity must follow geometry content, not the node id: a
-            // transform changes the B-rep while the id stays the same. The
-            // display plan cache otherwise serves stale geometry for the
-            // breakpoint after an upstream transform edit.
-            let source = node_content_seed(&eval.index, id, &mut std::collections::HashSet::new());
-            (id.clone(), exact_part_from(part.as_ref(), source))
-        })
-        .collect();
+    let mut exact_parts: BTreeMap<String, nodecraft_exact::ExactPart> = BTreeMap::new();
+    let part_ids: Vec<String> = eval.parts.keys().cloned().collect();
+    for id in part_ids {
+        // Plan identity must follow geometry content, not the node id: a
+        // transform changes the B-rep while the id stays the same. The
+        // display plan cache otherwise serves stale geometry for the
+        // breakpoint after an upstream transform edit.
+        let source = eval.memoized_content_seed(&id);
+        let part = &eval.parts[&id];
+        exact_parts.insert(id, exact_part_from(part.as_ref(), source));
+    }
     // Exact export is a blocking boundary: the exporter's realised bodies are proved before
     // the writer runs, so an unknown body is decided now and a refused one is an error.
     if request.run_exporters {
@@ -2418,8 +2492,10 @@ fn evaluate_mode(
             .nodes()
             .iter()
             .filter(|node| {
-                crate::nodes::output_kind(crate::nodes::NodeView::from(*node))
-                    == crate::nodes::OutputKind::Effect
+                !node.suppressed
+                    && evaluation_order_set.contains(&node.id)
+                    && crate::nodes::output_kind(crate::nodes::NodeView::from(*node))
+                        == crate::nodes::OutputKind::Effect
             })
             .collect();
         for exporter in exporters {
@@ -2439,13 +2515,11 @@ fn evaluate_mode(
     if request.run_exporters {
         let token = kernel_pool::current_revision_token();
         if !token.is_cancelled() {
-            let order: HashSet<String> =
-                evaluation_order_for_targets(&request).into_iter().collect();
             let effect_nodes: Vec<Node> = eval
                 .index
                 .nodes()
                 .iter()
-                .filter(|node| order.contains(&node.id))
+                .filter(|node| !node.suppressed && evaluation_order_set.contains(&node.id))
                 .cloned()
                 .collect();
             for node in effect_nodes {
@@ -2537,7 +2611,7 @@ fn evaluate_mode(
         } else {
             let order_started = Instant::now();
             let displayed: HashSet<&str> = request.targets.iter().map(String::as_str).collect();
-            let order = evaluation_order_for_targets(&request);
+            let order = &evaluation_order;
             let order_us = order_started.elapsed().as_micros();
             let mut registered_parts = 0usize;
             let mut registered_bodies = 0usize;
@@ -2551,7 +2625,7 @@ fn evaluate_mode(
                 proof_queue::ProofPriority,
                 &nodecraft_solidcore::SolidBody,
             )> = Vec::new();
-            for id in &order {
+            for id in order {
                 if let Some(part) = eval.parts.get(id) {
                     let bodies = collect_part(id, part, &displayed, &mut registrations);
                     if bodies > 0 {
@@ -5551,7 +5625,7 @@ mod tests {
         assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
         assert_eq!(part_keys(&output.exact_parts, "u2"), part_keys(&output.exact_parts, "u1"));
         // u2 drops its B (tc), so the Union above receives u1's bodies plus td.
-        let mut volume = |parts: &BTreeMap<String, nodecraft_exact::ExactPart>, id: &str| -> f64 {
+        let volume = |parts: &BTreeMap<String, nodecraft_exact::ExactPart>, id: &str| -> f64 {
             parts[id]
                 .bodies
                 .iter()
@@ -7845,7 +7919,7 @@ mod tests {
         let fused_part = fused.exact_parts.get("u3").expect("fused target");
         let chain_part = chain.exact_parts.get("u3").expect("chain target");
         assert_eq!(fused_part.bodies.len(), chain_part.bodies.len(), "body count");
-        let mut volume = |part: &nodecraft_exact::ExactPart| -> f64 {
+        let volume = |part: &nodecraft_exact::ExactPart| -> f64 {
             part.bodies
                 .iter()
                 .map(|body| nodecraft_layers::kernel_volume(&body.brep).expect("volume"))

@@ -111,37 +111,73 @@ pub fn run_levels_with_limit<T: Send + 'static>(
             }
         }
     }
-    let levels = dependency_levels(&by_id)?;
+    // Validate acyclicity upfront so cycles fail before any job runs.
+    let _ = dependency_levels(&by_id)?;
+    let mut remaining_deps: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (id, task) in &by_id {
+        // Deduplicate dependencies so a task listing the same dep twice decrements once.
+        let unique_deps: BTreeSet<&String> = task.dependencies.iter().collect();
+        remaining_deps.insert(id.clone(), unique_deps.len());
+        for dep in unique_deps {
+            dependents.entry(dep.clone()).or_default().push(id.clone());
+        }
+    }
+    let mut ready: VecDeque<String> = remaining_deps
+        .iter()
+        .filter_map(|(id, &count)| (count == 0).then_some(id.clone()))
+        .collect();
+
     let mut results = BTreeMap::new();
     let limit = max_in_flight.max(1);
-    for level in levels {
+    let (done_tx, done_rx) =
+        std::sync::mpsc::channel::<(String, Result<Result<T, String>, String>)>();
+    let mut in_flight = 0usize;
+
+    let unlock_dependents = |completed: &str,
+                             remaining_deps: &mut BTreeMap<String, usize>,
+                             dependents: &BTreeMap<String, Vec<String>>,
+                             ready: &mut VecDeque<String>| {
+        if let Some(children) = dependents.get(completed) {
+            for child in children {
+                if let Some(count) = remaining_deps.get_mut(child) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        ready.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    };
+
+    while !ready.is_empty() || in_flight > 0 {
         if token.is_cancelled() {
             return Err(ScheduleError::Cancelled);
         }
-        let mut pending: VecDeque<String> = level.into();
-        let mut running: VecDeque<(String, std::sync::mpsc::Receiver<_>)> = VecDeque::new();
-        while !pending.is_empty() || !running.is_empty() {
-            while running.len() < limit {
-                let Some(id) = pending.pop_front() else { break };
-                let task = by_id.remove(&id).expect("level task exists");
-                let job = match (task.build)(&results) {
-                    Ok(job) => job,
-                    Err(error) => {
-                        results.insert(id, Err(error));
-                        continue;
-                    }
-                };
-                let receiver = pool.submit(task.seed, token.clone(), job);
-                running.push_back((id, receiver));
+        while in_flight < limit {
+            let Some(id) = ready.pop_front() else { break };
+            let task = by_id.remove(&id).expect("ready task exists");
+            let job = match (task.build)(&results) {
+                Ok(job) => job,
+                Err(error) => {
+                    results.insert(id.clone(), Err(error));
+                    unlock_dependents(&id, &mut remaining_deps, &dependents, &mut ready);
+                    continue;
+                }
+            };
+            if !pool.submit_tagged(task.seed, token.clone(), id, done_tx.clone(), job) {
+                return Err(ScheduleError::WorkerStopped);
             }
-            let Some((id, receiver)) = running.pop_front() else { break };
-            let result = receiver.recv().map_err(|_| ScheduleError::WorkerStopped)?;
-            let result = result.map_err(ScheduleError::Task)?;
-            results.insert(id, result);
-            if token.is_cancelled() {
-                return Err(ScheduleError::Cancelled);
-            }
+            in_flight += 1;
         }
+        if in_flight == 0 {
+            continue;
+        }
+        let (id, result) = done_rx.recv().map_err(|_| ScheduleError::WorkerStopped)?;
+        in_flight -= 1;
+        let result = result.map_err(ScheduleError::Task)?;
+        results.insert(id.clone(), result);
+        unlock_dependents(&id, &mut remaining_deps, &dependents, &mut ready);
         if token.is_cancelled() {
             return Err(ScheduleError::Cancelled);
         }
@@ -269,5 +305,49 @@ mod tests {
             run_levels(&pool, missing, RevisionToken::new()),
             Err(ScheduleError::MissingDependency { .. })
         ));
+    }
+
+    #[test]
+    fn fast_tasks_do_not_stall_behind_a_slow_front_task() {
+        let pool = KernelPool::new(2);
+        let fast_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_release_for_slow = slow_release.clone();
+        let fast_done_for_c = fast_done.clone();
+        let slow_release_for_c = slow_release.clone();
+
+        // With limit=2, "a" (slow) and "b" (fast) start together. "c" depends on "b".
+        // Without head-of-line blocking, "b" completes immediately, freeing a slot so
+        // "c" starts and releases "a". With head-of-line blocking on "a", this would
+        // deadlock (or time out).
+        let tasks = vec![
+            ScheduledTask::leaf("a", 1, move |_| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !slow_release_for_slow.load(std::sync::atomic::Ordering::Acquire) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "slow front task blocked fast task and its dependent from dispatching"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(1u32)
+            }),
+            ScheduledTask::leaf("b", 2, move |_| Ok(2u32)),
+            ScheduledTask::new("c", vec!["b".into()], 3, move |_| {
+                let fast_done = fast_done_for_c.clone();
+                let slow_release = slow_release_for_c.clone();
+                Ok(Box::new(move |_| {
+                    fast_done.store(true, std::sync::atomic::Ordering::Release);
+                    slow_release.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(3u32)
+                }))
+            }),
+        ];
+        let results =
+            run_levels_with_limit(&pool, tasks, RevisionToken::new(), 2).expect("schedule");
+        assert!(fast_done.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(results["a"], Ok(1));
+        assert_eq!(results["b"], Ok(2));
+        assert_eq!(results["c"], Ok(3));
     }
 }

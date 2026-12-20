@@ -1622,7 +1622,12 @@ impl NodeEditor {
                 if response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary)
                 {
-                    self.pan += response.drag_delta();
+                    let delta = response.drag_delta();
+                    if delta != Vec2::ZERO {
+                        self.view_animation = None;
+                        self.pan_animation = None;
+                        self.pan += delta;
+                    }
                 }
                 // Start the lasso on the press, not after egui's drag threshold.
                 // Waiting for drag_started makes the rubber band visibly lag the
@@ -1748,34 +1753,11 @@ impl NodeEditor {
                         self.zoom_about(canvas, anchor, (gesture.wheel.y * 0.0015).exp());
                     } else if gesture.pan != egui::Vec2::ZERO {
                         // Two-finger trackpad movement pans the graph.
+                        self.view_animation = None;
+                        self.pan_animation = None;
                         self.pan += gesture.pan;
                     }
                 }
-
-                // Quantize the nav offset to physical pixels so the retained card
-                // geometry and glyphon labels move on the same pixel grid. Also
-                // refresh the transform after this frame's gesture updates: the
-                // callback otherwise uses last frame's pan while labels use the new
-                // pan, which is the source of the relative jitter.
-                let draw_pan =
-                    Vec2::new((self.pan.x * ppp).round() / ppp, (self.pan.y * ppp).round() / ppp);
-                draw.transform = [
-                    self.zoom,
-                    panel.min.x + draw_pan.x,
-                    panel_canvas(panel).min.y + draw_pan.y,
-                    0.0,
-                ];
-
-                // One viewport test per node per frame. Every remaining loop uses
-                // this list instead of walking the whole graph repeatedly.
-                let visible_nodes: Vec<&nodecraft_session::GraphNode> = document
-                    .nodes
-                    .iter()
-                    .filter(|node| {
-                        node_bounds(node, canvas, draw_pan, self.zoom)
-                            .intersects(canvas.expand(VIEW_BUTTON_RADIUS * self.zoom))
-                    })
-                    .collect();
 
                 if let Some(drag) = &mut self.group_drag {
                     let down = ui.ctx().input(|i| i.pointer.primary_down());
@@ -1814,9 +1796,9 @@ impl NodeEditor {
                 }
 
                 // Keep a node drag alive independently of what is under the
-                // pointer. The egui node widget may no longer be hovered once the
-                // card moves or the pointer leaves the panel; the captured drag
-                // must continue until the primary button is released.
+                // pointer. Run before finalizing `draw_pan` / `draw.transform`
+                // so edge autoscroll takes effect on the same frame without
+                // 1-frame lag between geometry and overlays.
                 if let Some(drag) = &mut self.node_drag {
                     let down = ui.ctx().input(|i| i.pointer.primary_down());
                     if !down {
@@ -1846,13 +1828,21 @@ impl NodeEditor {
                             && detached_from.as_deref() != Some(edit_gid.as_str())
                             && let Some(group) = document.groups.iter().find(|g| g.id == edit_gid)
                         {
+                            let release_pan = Vec2::new(
+                                (self.pan.x * ppp).round() / ppp,
+                                (self.pan.y * ppp).round() / ppp,
+                            );
                             let (outer, _) =
-                                group_rect(group, document, canvas, draw_pan, self.zoom);
+                                group_rect(group, document, canvas, release_pan, self.zoom);
                             let mut selection_box = Rect::NOTHING;
                             for id in &dragged_ids {
                                 if let Some(n) = document.nodes.iter().find(|n| &n.id == id) {
-                                    selection_box = selection_box
-                                        .union(node_bounds(n, canvas, draw_pan, self.zoom));
+                                    selection_box = selection_box.union(node_bounds(
+                                        n,
+                                        canvas,
+                                        release_pan,
+                                        self.zoom,
+                                    ));
                                 }
                             }
                             if selection_box.is_positive() && outer.intersects(selection_box) {
@@ -1880,6 +1870,7 @@ impl NodeEditor {
                         // LMB state, not by the pointer remaining over the canvas.
                         let autoscroll = drag_autoscroll(canvas, pointer);
                         if autoscroll != Vec2::ZERO {
+                            self.view_animation = None;
                             self.pan_animation = None;
                             // The canvas scrolls opposite the node's drag direction:
                             // dragging right reveals graph to the right.
@@ -1967,6 +1958,31 @@ impl NodeEditor {
                         }
                     }
                 }
+
+                // Quantize the nav offset to physical pixels so the retained card
+                // geometry and glyphon labels move on the same pixel grid. Also
+                // refresh the transform after this frame's gesture and autoscroll
+                // updates: the callback otherwise uses last frame's pan while
+                // labels use the new pan, which is the source of relative jitter.
+                let draw_pan =
+                    Vec2::new((self.pan.x * ppp).round() / ppp, (self.pan.y * ppp).round() / ppp);
+                draw.transform = [
+                    self.zoom,
+                    panel.min.x + draw_pan.x,
+                    panel_canvas(panel).min.y + draw_pan.y,
+                    0.0,
+                ];
+
+                // One viewport test per node per frame. Every remaining loop uses
+                // this list instead of walking the whole graph repeatedly.
+                let visible_nodes: Vec<&nodecraft_session::GraphNode> = document
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node_bounds(node, canvas, draw_pan, self.zoom)
+                            .intersects(canvas.expand(VIEW_BUTTON_RADIUS * self.zoom))
+                    })
+                    .collect();
 
                 // Only nodes under the pointer need egui interaction regions.
                 // Creating a widget for every visible node makes the graph cost
@@ -2332,15 +2348,17 @@ impl NodeEditor {
                     }
                 }
 
-                for (text, position, size, label_rect, blockers, fade) in &overlay_texts {
-                    for part in subtract_rects(*label_rect, blockers) {
-                        painter.with_clip_rect(part).text(
-                            *position,
-                            egui::Align2::CENTER_TOP,
-                            text,
-                            egui::FontId::proportional(*size),
-                            fade_color32(self.theme.color(self.theme.text), *fade),
-                        );
+                if self.gpu_ready {
+                    for (text, position, size, label_rect, blockers, fade) in &overlay_texts {
+                        for part in subtract_rects(*label_rect, blockers) {
+                            painter.with_clip_rect(part).text(
+                                *position,
+                                egui::Align2::CENTER_TOP,
+                                text,
+                                egui::FontId::proportional(*size),
+                                fade_color32(self.theme.color(self.theme.text), *fade),
+                            );
+                        }
                     }
                 }
 
@@ -2469,16 +2487,35 @@ impl NodeEditor {
                                 Stroke::new(2.0, self.theme.color(self.theme.accent)),
                             );
                         }
-                        painter.text(
-                            Pos2::new(rect.center().x, rect.max.y - 24.0 * self.zoom),
-                            egui::Align2::CENTER_CENTER,
-                            node_title(&node.node_type).to_uppercase(),
-                            egui::FontId::proportional(11.0 * self.zoom),
-                            {
-                                let fade = self.node_fade_alpha(&node.id, now);
-                                fade_color32(self.theme.color(self.theme.text), fade)
-                            },
-                        );
+                        let text_size = 11.0 * self.zoom;
+                        if text_size >= 7.0 {
+                            let title = node_title(&node.node_type).to_uppercase();
+                            let text_top = rect.max.y - 24.0 * self.zoom;
+                            let text_width = (title.chars().count() as f32 * text_size * 0.62)
+                                .max(text_size * 2.0);
+                            let label_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    rect.center().x - text_width * 0.5,
+                                    text_top - text_size * 0.5,
+                                ),
+                                Vec2::new(text_width, text_size * 1.5),
+                            );
+                            let color = fade_color32(
+                                self.theme.color(self.theme.text),
+                                self.node_fade_alpha(&node.id, now),
+                            );
+                            let blockers =
+                                blockers_by_node.get(&node.id).map(Vec::as_slice).unwrap_or(&[]);
+                            for part in subtract_rects(label_rect, blockers) {
+                                painter.with_clip_rect(part).text(
+                                    Pos2::new(rect.center().x, text_top),
+                                    egui::Align2::CENTER_TOP,
+                                    &title,
+                                    egui::FontId::proportional(text_size),
+                                    color,
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -2684,18 +2721,24 @@ impl NodeEditor {
                     }
                     if let Some(pointer) = minimap.interact_pointer_pos() {
                         if minimap.drag_started() {
+                            self.view_animation = None;
+                            self.pan_animation = None;
                             // Anchor a minimap drag to the viewport's current pan so
                             // grabbing the view rect never jumps it under the cursor.
                             self.minimap_drag = Some((pointer, self.pan));
                         }
                         if minimap.dragged() {
                             if let Some((start_pointer, start_pan)) = self.minimap_drag {
+                                self.view_animation = None;
+                                self.pan_animation = None;
                                 let delta = pointer - start_pointer;
                                 self.pan =
                                     start_pan - Vec2::new(delta.x, delta.y) / scale * self.zoom;
                                 ui.ctx().request_repaint();
                             }
                         } else if minimap.clicked() {
+                            self.view_animation = None;
+                            self.pan_animation = None;
                             let graph = (pointer - offset).to_vec2() / scale;
                             self.pan = canvas.center() - canvas.min - graph * self.zoom;
                             ui.ctx().request_repaint();
@@ -2746,9 +2789,14 @@ impl NodeEditor {
                     std::str::from_utf8(include_bytes!("../../../../vendor/fluent/zoom_fit.svg"))
                         .unwrap_or_default()
                         .replace("#b4b4b4", &fit_icon_colour);
-                let image =
-                    egui::Image::from_bytes("bytes://nodecraft-zoom-fit.svg", svg.into_bytes())
-                        .fit_to_exact_size(Vec2::splat(fit_icon_size));
+                let image = egui::Image::from_bytes(
+                    format!(
+                        "bytes://nodecraft-zoom-fit-{}.svg",
+                        fit_icon_colour.trim_start_matches('#')
+                    ),
+                    svg.into_bytes(),
+                )
+                .fit_to_exact_size(Vec2::splat(fit_icon_size));
                 ui.put(fit_icon, image);
 
                 // Cleanup above fit. Left click runs the current layout mode;
@@ -2799,7 +2847,10 @@ impl NodeEditor {
                         .unwrap_or_default()
                         .replace("#b4b4b4", &cleanup_icon_colour);
                 let image = egui::Image::from_bytes(
-                    "bytes://nodecraft-layout-cleanup.svg",
+                    format!(
+                        "bytes://nodecraft-layout-cleanup-{}.svg",
+                        cleanup_icon_colour.trim_start_matches('#')
+                    ),
                     svg.into_bytes(),
                 )
                 .fit_to_exact_size(Vec2::splat(cleanup_size));
@@ -3129,9 +3180,15 @@ impl NodeEditor {
             }
             ViewAnimationTarget::Direct { pan, zoom } => (pan, zoom),
         };
-        self.zoom =
-            animation.start_zoom * (target_zoom / animation.start_zoom.max(0.001)).powf(eased);
-        self.pan = animation.start_pan + (target_pan - animation.start_pan) * eased;
+        let start_zoom = animation.start_zoom.max(0.001);
+        let target_zoom = target_zoom.max(0.001);
+        let half = canvas.center() - canvas.min;
+        let start_center = (half - animation.start_pan) / start_zoom;
+        let target_center = (half - target_pan) / target_zoom;
+        let zoom = start_zoom * (target_zoom / start_zoom).powf(eased);
+        let center = start_center + (target_center - start_center) * eased;
+        self.zoom = zoom;
+        self.pan = half - center * zoom;
         if progress >= 1.0 {
             self.view_animation = None;
         } else {
@@ -3149,6 +3206,8 @@ impl NodeEditor {
     }
 
     fn zoom_about(&mut self, canvas: Rect, anchor: Pos2, factor: f32) {
+        self.view_animation = None;
+        self.pan_animation = None;
         let next = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         if (next - self.zoom).abs() < f32::EPSILON {
             return;
@@ -3335,7 +3394,7 @@ fn wire_points_for(
     crate::routing::route_for(style, x0, y0, x1, y1, zoom).polyline(64)
 }
 
-fn colorized_icon_svg(source: &[u8], theme_colour: [u8; 4]) -> String {
+pub fn colorized_icon_svg(source: &[u8], theme_colour: [u8; 4]) -> String {
     let colour = hex_colour(theme_colour);
     let mut svg = std::str::from_utf8(source)
         .unwrap_or_default()
@@ -3348,8 +3407,11 @@ fn colorized_icon_svg(source: &[u8], theme_colour: [u8; 4]) -> String {
         .replace("currentColor", &colour);
     // Fluent outline SVGs often rely on the SVG default black fill. Inject the
     // theme colour on the root only when there is no explicit root paint.
-    if let Some(root_end) = svg.find('>') {
-        let root = &svg[..root_end];
+    if let Some(svg_start) = svg.find("<svg")
+        && let Some(rel_end) = svg[svg_start..].find('>')
+    {
+        let root_end = svg_start + rel_end;
+        let root = &svg[svg_start..root_end];
         if !root.contains("fill=") && !root.contains("stroke=") {
             svg.insert_str(root_end, &format!(" fill=\"{colour}\""));
         }
@@ -3357,33 +3419,33 @@ fn colorized_icon_svg(source: &[u8], theme_colour: [u8; 4]) -> String {
     svg
 }
 
-fn icon_for(node: &nodecraft_session::GraphNode) -> (&'static str, &'static [u8]) {
-    if nodecraft_node_contract::is_script_node(&node.node_type) {
+/// Shared source of truth for resolving a node/tool's embedded SVG icon bytes.
+/// Used by both canvas node cards (`icon_for`) and the dock flyout/search menus.
+pub fn icon_for_tool(
+    node_type: &str,
+    primitive: Option<&str>,
+    mode: Option<&str>,
+) -> (&'static str, &'static [u8]) {
+    if nodecraft_node_contract::is_script_node(node_type) {
         return ("scripts", include_bytes!("../../../../vendor/iconify-design/scripts.svg"));
     }
-    let Some(metadata) = nodecraft_node_contract::metadata(&node.node_type) else {
+    let Some(metadata) = nodecraft_node_contract::metadata(node_type) else {
         return ("box", include_bytes!("../../../../vendor/iconify-design/nodes/box.svg"));
     };
     let name = match metadata.icon_kind {
         nodecraft_node_contract::IconKind::Static => metadata.icon,
-        nodecraft_node_contract::IconKind::Primitive => node
-            .values
-            .get("primitiveType")
-            .and_then(|value| value.as_str())
+        nodecraft_node_contract::IconKind::Primitive => primitive
             .and_then(nodecraft_node_contract::primitive_metadata)
             .map_or(metadata.icon, |primitive| primitive.icon),
         nodecraft_node_contract::IconKind::BooleanMode => {
-            let mode = node
-                .values
-                .get("mode")
-                .or_else(|| node.values.get("operation"))
-                .or_else(|| node.values.get("op"))
-                .and_then(|value| value.as_str())
-                .unwrap_or("union");
-            nodecraft_node_contract::boolean_icon(mode)
+            nodecraft_node_contract::boolean_icon(mode.unwrap_or("union"))
         }
     };
-    let bytes: &'static [u8] = match name {
+    (name, icon_bytes_by_name(name))
+}
+
+fn icon_bytes_by_name(name: &str) -> &'static [u8] {
+    match name {
         "box" => include_bytes!("../../../../vendor/iconify-design/nodes/box.svg"),
         "sphere" => include_bytes!("../../../../vendor/iconify-design/nodes/sphere.svg"),
         "cylinder" => include_bytes!("../../../../vendor/iconify-design/nodes/cylinder.svg"),
@@ -3393,26 +3455,40 @@ fn icon_for(node: &nodecraft_session::GraphNode) -> (&'static str, &'static [u8]
         "torus" => include_bytes!("../../../../vendor/iconify-design/nodes/torus.svg"),
         "sketch" => include_bytes!("../../../../vendor/iconify-design/nodes/sketch.svg"),
         "spline" => include_bytes!("../../../../vendor/iconify-design/nodes/spline.svg"),
+        "helix" => include_bytes!("../../../../vendor/iconify-design/nodes/helix.svg"),
         "axis" => include_bytes!("../../../../vendor/iconify-design/nodes/axis.svg"),
         "plane" => include_bytes!("../../../../vendor/iconify-design/nodes/plane.svg"),
         "translate" => include_bytes!("../../../../vendor/iconify-design/nodes/translate.svg"),
+        "scale" => include_bytes!("../../../../vendor/iconify-design/nodes/scale.svg"),
         "mirror" => include_bytes!("../../../../vendor/iconify-design/nodes/butterfly.svg"),
         "intersection" => include_bytes!("../../../../vendor/icons/boolean/intersection.svg"),
         "union" => include_bytes!("../../../../vendor/icons/boolean/union.svg"),
         "subtract" => include_bytes!("../../../../vendor/icons/boolean/subtract-a-b.svg"),
         "subtract-reverse" => include_bytes!("../../../../vendor/icons/boolean/subtract-b-a.svg"),
+        "split" => include_bytes!("../../../../vendor/iconify-design/nodes/split.svg"),
         "combine" => include_bytes!("../../../../vendor/iconify-design/nodes/combine.svg"),
         "chamfer" => include_bytes!("../../../../vendor/iconify-design/nodes/chamfer.svg"),
         "fillet" => include_bytes!("../../../../vendor/iconify-design/nodes/fillet.svg"),
         "look" => include_bytes!("../../../../vendor/iconify-design/nodes/look.svg"),
         "shell" => include_bytes!("../../../../vendor/iconify-design/nodes/shell.svg"),
+        "thicken" => include_bytes!("../../../../vendor/iconify-design/nodes/thicken.svg"),
+        "sheettosolid" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/sheettosolid.svg")
+        }
         "offsetfaces" => include_bytes!("../../../../vendor/iconify-design/nodes/offsetfaces.svg"),
+        "draft" => include_bytes!("../../../../vendor/iconify-design/nodes/draft.svg"),
         "hole" => include_bytes!("../../../../vendor/iconify-design/nodes/hole.svg"),
         "nodegroup" => include_bytes!("../../../../vendor/iconify-design/nodes/group.svg"),
         "extrude" => include_bytes!("../../../../vendor/iconify-design/nodes/extrude.svg"),
+        "revolve" => include_bytes!("../../../../vendor/iconify-design/nodes/revolve.svg"),
+        "sweep" => include_bytes!("../../../../vendor/iconify-design/nodes/sweep.svg"),
+        "pipe" => include_bytes!("../../../../vendor/iconify-design/nodes/pipe.svg"),
         "loft" => include_bytes!("../../../../vendor/iconify-design/nodes/loft.svg"),
         "surfaceloft" => include_bytes!("../../../../vendor/iconify-design/nodes/surfaceloft.svg"),
         "scatter" => include_bytes!("../../../../vendor/iconify-design/nodes/scatter.svg"),
+        "linearpattern" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/linearpattern.svg")
+        }
         "circular-pattern" => {
             include_bytes!("../../../../vendor/iconify-design/nodes/circular-pattern.svg")
         }
@@ -3422,8 +3498,18 @@ fn icon_for(node: &nodecraft_session::GraphNode) -> (&'static str, &'static [u8]
         "export" => include_bytes!("../../../../vendor/iconify-design/nodes/export.svg"),
         "linked" => include_bytes!("../../../../vendor/iconify-design/nodes/linked.svg"),
         _ => include_bytes!("../../../../vendor/iconify-design/nodes/box.svg"),
-    };
-    (name, bytes)
+    }
+}
+
+fn icon_for(node: &nodecraft_session::GraphNode) -> (&'static str, &'static [u8]) {
+    let primitive = node.values.get("primitiveType").and_then(|value| value.as_str());
+    let mode = node
+        .values
+        .get("mode")
+        .or_else(|| node.values.get("operation"))
+        .or_else(|| node.values.get("op"))
+        .and_then(|value| value.as_str());
+    icon_for_tool(&node.node_type, primitive, mode)
 }
 
 fn node_title(node_type: &str) -> &'static str {

@@ -147,11 +147,15 @@ fn run() -> eframe::Result {
 fn wgpu_options_with_timestamps() -> egui_wgpu::WgpuConfiguration {
     let mut options = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
         let base = setup.device_descriptor.clone();
         setup.device_descriptor = std::sync::Arc::new(move |adapter| {
             let mut descriptor = base(adapter);
             if adapter.features().contains(eframe::wgpu::Features::TIMESTAMP_QUERY) {
                 descriptor.required_features |= eframe::wgpu::Features::TIMESTAMP_QUERY;
+            }
+            if adapter.features().contains(eframe::wgpu::Features::DEPTH32FLOAT_STENCIL8) {
+                descriptor.required_features |= eframe::wgpu::Features::DEPTH32FLOAT_STENCIL8;
             }
             descriptor
         });

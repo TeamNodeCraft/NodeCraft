@@ -45,7 +45,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
     #[cfg(test)]
     pub(crate) fn evaluate_part_display(&mut self, node_id: &str) -> Option<Mesh> {
         let node = self.index.node(node_id)?.clone();
-        let node_key = node.cache.as_ref().and_then(|cache| cache.key.clone()).unwrap_or_default();
+        let node_key = self.node_cache_key_str(&node);
         let cache_is_fresh = node_cache_is_fresh(&node);
         let mesh_quality = nodecraft_mesh::display_tolerance();
         // Preview quality is part of the display identity: otherwise a camera
@@ -127,18 +127,26 @@ impl<'req, 'prog> Eval<'req, 'prog> {
 
     /// Evaluate a Part target without producing a mesh (batch/multi-target use).
     pub(crate) fn evaluate_part_only(&mut self, node_id: &str) {
-        let node = self.index.node(node_id);
-        let key = node.and_then(|node| node.cache.as_ref()?.key.clone()).unwrap_or_default();
-        let cache_is_fresh = node.is_some_and(node_cache_is_fresh);
+        let node = self.index.node(node_id).cloned();
+        let cache_key = match &node {
+            Some(node) => self.node_cache_key(node),
+            None => {
+                (node_id.to_owned(), format!("seed:{:016x}", self.memoized_content_seed(node_id)))
+            }
+        };
+        let cache_is_fresh = node.as_ref().is_some_and(node_cache_is_fresh);
         if !self.bypass_cache
             && cache_is_fresh
-            && let Some(part) = self.cache.part(&(node_id.to_owned(), key))
+            && let Some(part) = self.cache.part(&cache_key)
         {
             self.cache.note_part_hit();
             self.cache_hits += 1;
             self.part_cache_hits += 1;
-            // Keep the exact result visible to the display service on a cache hit.
+            // Keep the exact result and its warnings visible on a cache hit.
             self.parts.insert(node_id.to_owned(), part);
+            if let Some(warnings) = self.cache.warnings(&cache_key) {
+                self.warnings.insert(node_id.to_owned(), warnings);
+            }
             return;
         }
         self.cache_misses += 1;
@@ -161,7 +169,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                 self.brep_timings.insert(node_id.into(), started.elapsed().as_secs_f64() * 1000.0);
             }
             Err(error) => {
-                self.errors.insert(node_id.into(), error);
+                self.record_error(node_id, error);
             }
         }
         self.timings.insert(node_id.into(), started.elapsed().as_secs_f64() * 1000.0);

@@ -271,20 +271,31 @@ fn the_old_step_route_is_not_named() {
     );
 }
 
+fn manifest_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            manifest_files(&path, out);
+        } else if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            out.push(path);
+        }
+    }
+}
+
 /// The retired assembly crate is gone from every manifest and product source.
 #[test]
 fn step_assemblies_is_not_named() {
     let rust = rust_root();
     let mut offenders = Vec::new();
     let mut manifests = Vec::new();
-    source_files(&rust.join("crates"), &mut manifests);
-    source_files(&rust.join("apps"), &mut manifests);
+    manifest_files(&rust.join("crates"), &mut manifests);
+    manifest_files(&rust.join("apps"), &mut manifests);
+    assert!(!manifests.is_empty(), "no member Cargo.toml manifests found under {}", rust.display());
     for path in &manifests {
-        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            if text.contains("step-assemblies") || text.contains("step_assemblies") {
-                offenders.push(source_relative(&rust, path));
-            }
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        if text.contains("step-assemblies") || text.contains("step_assemblies") {
+            offenders.push(source_relative(&rust, path));
         }
     }
     let workspace = std::fs::read_to_string(rust.join("Cargo.toml")).expect("workspace manifest");

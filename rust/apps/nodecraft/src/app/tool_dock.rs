@@ -173,6 +173,40 @@ pub(super) fn document_scripts(document: &GraphDocument) -> Vec<DocumentScript> 
     scripts
 }
 
+const MENU_ICON_SIZE: f32 = nodecraft_dock::DockMetrics::DEFAULT.icon_size;
+const MENU_ICON_SLOT: f32 = MENU_ICON_SIZE + 8.0;
+
+fn menu_action_icon(action: &MenuAction) -> (&'static str, &'static [u8]) {
+    match action {
+        MenuAction::Tool(tool) => {
+            nodecraft_node_canvas::canvas::icon_for_tool(tool.node_type, tool.primitive, tool.mode)
+        }
+        MenuAction::Script(_) => nodecraft_node_canvas::canvas::icon_for_tool("script", None, None),
+    }
+}
+
+fn paint_menu_row_icon(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    left_pad: f32,
+    icon_name: &str,
+    source: &'static [u8],
+    colour: [u8; 4],
+) {
+    let uri = format!(
+        "bytes://tool-menu-icon-{icon_name}-{:02x}{:02x}{:02x}{:02x}.svg",
+        colour[0], colour[1], colour[2], colour[3]
+    );
+    let tinted = nodecraft_node_canvas::canvas::colorized_icon_svg(source, colour).into_bytes();
+    let icon_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(rect.min.x + left_pad + MENU_ICON_SIZE * 0.5, rect.center().y),
+        egui::Vec2::splat(MENU_ICON_SIZE),
+    );
+    egui::Image::from_bytes(uri, tinted)
+        .fit_to_exact_size(egui::Vec2::splat(MENU_ICON_SIZE))
+        .paint_at(ui, icon_rect);
+}
+
 #[derive(Clone)]
 enum MenuAction {
     Tool(ToolItem),
@@ -849,8 +883,20 @@ impl NodeCraftApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                 }
+                                let (icon_name, icon_bytes) =
+                                    nodecraft_node_canvas::canvas::icon_for_tool(
+                                        tool.node_type,
+                                        tool.primitive,
+                                        tool.mode,
+                                    );
+                                paint_menu_row_icon(
+                                    ui, rect, 8.0, icon_name, icon_bytes, theme.text,
+                                );
                                 ui.painter().text(
-                                    egui::Pos2::new(rect.min.x + 8.0, rect.center().y),
+                                    egui::Pos2::new(
+                                        rect.min.x + 8.0 + MENU_ICON_SLOT,
+                                        rect.center().y,
+                                    ),
                                     egui::Align2::LEFT_CENTER,
                                     tool.label,
                                     egui::FontId::proportional(13.0),
@@ -1045,9 +1091,9 @@ impl NodeCraftApp {
             })
         };
         let longest = items.iter().map(|item| label_width(&item.label)).fold(0.0_f32, f32::max);
-        // Leave room for the row's text padding but keep long labels readable
-        // without letting the flyout grow across the canvas.
-        let row_width = (longest + 20.0).clamp(140.0, 264.0);
+        // Leave room for the row's leading icon and text padding without
+        // letting the flyout grow across the canvas.
+        let row_width = (longest + 20.0 + MENU_ICON_SLOT).clamp(164.0, 288.0);
         let anchor_y = section_rects
             .iter()
             .find(|(candidate, _)| *candidate == section)
@@ -1152,15 +1198,23 @@ impl NodeCraftApp {
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
                                 }
+                                let (icon_name, icon_bytes) = menu_action_icon(&item.action);
+                                paint_menu_row_icon(
+                                    ui, rect, 8.0, icon_name, icon_bytes, theme.text,
+                                );
+                                let text_left = rect.min.x + 8.0 + MENU_ICON_SLOT;
+                                let right_reserve = if split { chevron_width + 8.0 } else { 10.0 };
+                                let max_label_width =
+                                    (rect.right() - right_reserve - text_left).max(20.0);
                                 let text_width = label_width(&item.label);
-                                let label = if text_width <= row_width - 20.0 {
+                                let label = if text_width <= max_label_width {
                                     item.label.clone()
                                 } else {
                                     let ellipsis = "…";
                                     let mut cut = item.label.as_str();
                                     while !cut.is_empty()
                                         && label_width(&format!("{cut}{ellipsis}"))
-                                            > row_width - 20.0
+                                            > max_label_width
                                     {
                                         let next = cut
                                             .char_indices()
@@ -1171,7 +1225,7 @@ impl NodeCraftApp {
                                     format!("{cut}{ellipsis}")
                                 };
                                 ui.painter().text(
-                                    egui::Pos2::new(rect.min.x + 10.0, rect.center().y),
+                                    egui::Pos2::new(text_left, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
                                     label,
                                     label_font.clone(),
@@ -1221,7 +1275,7 @@ impl NodeCraftApp {
         {
             let submenu_font = egui::FontId::proportional(13.0);
             let longest = tools.iter().map(|tool| label_width(tool.label)).fold(0.0_f32, f32::max);
-            let submenu_width = (longest + 20.0).clamp(140.0, 264.0);
+            let submenu_width = (longest + 20.0 + MENU_ICON_SLOT).clamp(164.0, 288.0);
             let submenu_height = 32.0 + tools.len() as f32 * 28.0;
             let x = menu_response.response.rect.right() + 4.0;
             let y = anchor.top().clamp(
@@ -1258,8 +1312,20 @@ impl NodeCraftApp {
                                     );
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
+                                let (icon_name, icon_bytes) =
+                                    nodecraft_node_canvas::canvas::icon_for_tool(
+                                        tool.node_type,
+                                        tool.primitive,
+                                        tool.mode,
+                                    );
+                                paint_menu_row_icon(
+                                    ui, rect, 8.0, icon_name, icon_bytes, theme.text,
+                                );
                                 ui.painter().text(
-                                    egui::Pos2::new(rect.min.x + 10.0, rect.center().y),
+                                    egui::Pos2::new(
+                                        rect.min.x + 8.0 + MENU_ICON_SLOT,
+                                        rect.center().y,
+                                    ),
                                     egui::Align2::LEFT_CENTER,
                                     tool.label,
                                     submenu_font.clone(),

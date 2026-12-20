@@ -67,7 +67,7 @@ impl BuiltinNode for Chamfer {
 
 #[cfg(test)]
 mod tests {
-    use nodecraft_protocol::{Node, Request};
+    use nodecraft_protocol::Request;
 
     fn request(edges: serde_json::Value) -> Request {
         serde_json::from_value(serde_json::json!({
