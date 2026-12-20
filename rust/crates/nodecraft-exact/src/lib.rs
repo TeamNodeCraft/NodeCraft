@@ -599,6 +599,10 @@ pub struct ExactBody {
     pub placement: Placement,
     /// Optional per-body PBR material override (`[roughness, metallic]`).
     pub material: Option<[f32; 2]>,
+    /// Ordered node IDs this body passed through (earliest originating node to latest).
+    pub provenance: Vec<String>,
+    /// Per-face creator node ID, indexed by B-rep face index.
+    pub face_origins: Vec<Option<String>>,
 }
 
 /// An exact construction axis (origin + unit direction) in world coordinates.
@@ -764,7 +768,14 @@ pub struct ExactPart {
 impl ExactBody {
     #[must_use]
     pub fn new(key: BodyKey, brep: Arc<nodecraft_solidcore::Brep>) -> Self {
-        Self { key, brep, placement: Placement::identity(), material: None }
+        Self {
+            key,
+            brep,
+            placement: Placement::identity(),
+            material: None,
+            provenance: Vec::new(),
+            face_origins: Vec::new(),
+        }
     }
 
     #[must_use]

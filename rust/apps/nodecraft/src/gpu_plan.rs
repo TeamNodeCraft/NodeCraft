@@ -2813,6 +2813,8 @@ mod tests {
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         }
     }
 
@@ -2828,6 +2830,8 @@ mod tests {
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let placements = vec![
             nodecraft_display::Placement::identity(),
@@ -2936,6 +2940,8 @@ mod tests {
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let red = vec![[1.0, 0.0, 0.0]];
         let green = vec![[0.0, 1.0, 0.0]];
@@ -2958,6 +2964,8 @@ mod tests {
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let moved = PlanInstance {
             placement: nodecraft_display::Placement::from_ops([
@@ -2997,6 +3005,8 @@ mod tests {
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let red = [1.0, 0.0, 0.0];
         let green = [0.0, 1.0, 0.0];
@@ -3069,6 +3079,8 @@ mod tests {
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let first = vec![instance(1), instance(2)];
         let again = vec![instance(1), instance(2)];
@@ -3183,6 +3195,8 @@ mod tests {
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         state.set_plans(vec![instance(std::sync::Arc::clone(&old))], true, None, 1);
         state.prepare_chunks(&device, &queue);
@@ -3242,6 +3256,8 @@ mod tests {
             ]),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let red = vec![[0.8, 0.05, 0.05]; faces];
         let green = vec![[0.05, 0.8, 0.05]; faces];
@@ -3347,6 +3363,8 @@ mod tests {
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let mirror =
             nodecraft_display::Placement::from(nodecraft_display::DisplayTransform::Mirror {
@@ -3417,6 +3435,8 @@ mod tests {
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let placements = vec![
             nodecraft_display::Placement::identity(),
@@ -3490,6 +3510,8 @@ mod tests {
                 },
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             })
             .collect();
         state.set_plans(plans, true, None, 1);
@@ -3531,6 +3553,8 @@ mod tests {
             placement: nodecraft_display::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let first = box_plan_sized(10.0);
         state.set_plans(vec![instance(std::sync::Arc::clone(&first), 1)], true, None, 1);
@@ -3736,6 +3760,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             true,
             None,
@@ -3811,6 +3837,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             true,
             None,
@@ -3860,6 +3888,8 @@ mod tests {
             ]),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         state.set_plans(vec![at(0.0)], true, None, 1);
         state.prepare_chunks(&device, &queue);
@@ -3902,6 +3932,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             true,
             None,

@@ -34,7 +34,8 @@ impl BuiltinNode for OffsetFaces {
             solids.iter().map(|solid| solid.brep().faces().count()).collect();
         let openings = resolve_face_references(&references, &body_faces)?;
         let mut bodies = Vec::with_capacity(solids.len());
-        for (body, faces) in solids.into_iter().zip(openings) {
+        for (index, (body, faces)) in solids.into_iter().zip(openings).enumerate() {
+            let source_inst = source.bodies.get(index);
             if faces.is_empty() {
                 bodies.push(crate::BodyInstance {
                     body,
@@ -42,12 +43,15 @@ impl BuiltinNode for OffsetFaces {
                     realized: Default::default(),
                     source: None,
                     source_body: 0,
-                    name: None,
-                    color: None,
-                    material: None,
+                    name: source_inst.and_then(|u| u.name.clone()),
+                    color: source_inst.and_then(|u| u.color),
+                    material: source_inst.and_then(|u| u.material),
+                    provenance: source_inst.map(|u| u.provenance.clone()).unwrap_or_default(),
+                    face_origins: source_inst.map(|u| u.face_origins.clone()).unwrap_or_default(),
                 });
                 continue;
             }
+            let modified_faces = faces.clone();
             let result =
                 ctx.execute_warned(ExactNodeTask::OffsetFaces { body, faces, distance })?;
             let crate::node_task::TaskResult { output, warnings } = result;
@@ -55,15 +59,26 @@ impl BuiltinNode for OffsetFaces {
             let offset = output
                 .into_shape()
                 .ok_or_else(|| "Offset Faces task returned no shape".to_owned())?;
+            let new_face_count = offset.brep().faces().count();
+            let mut face_origins = source_inst
+                .map(|u| crate::inherited_face_origins(&u.face_origins, new_face_count, node.id))
+                .unwrap_or_default();
+            for face_idx in modified_faces {
+                if let Some(slot) = face_origins.get_mut(face_idx) {
+                    *slot = Some(node.id.to_owned());
+                }
+            }
             bodies.push(crate::BodyInstance {
                 body: offset,
                 placement: nodecraft_exact::Placement::identity(),
                 realized: Default::default(),
                 source: None,
                 source_body: 0,
-                name: None,
-                color: None,
-                material: None,
+                name: source_inst.and_then(|u| u.name.clone()),
+                color: source_inst.and_then(|u| u.color),
+                material: source_inst.and_then(|u| u.material),
+                provenance: source_inst.map(|u| u.provenance.clone()).unwrap_or_default(),
+                face_origins,
             });
         }
         Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })

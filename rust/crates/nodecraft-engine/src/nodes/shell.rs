@@ -67,7 +67,9 @@ impl BuiltinNode for Shell {
             }
         }
         let mut bodies = Vec::with_capacity(solids.len());
-        for (solid, openings) in solids.into_iter().zip(openings) {
+        for (index, (solid, openings)) in solids.into_iter().zip(openings).enumerate() {
+            let source_inst = source.bodies.get(index);
+            let opening_set: std::collections::HashSet<usize> = openings.iter().copied().collect();
             let result = ctx.execute_warned(ExactNodeTask::Shell {
                 body: solid,
                 signed_thickness: signed,
@@ -77,15 +79,30 @@ impl BuiltinNode for Shell {
             ctx.warn(warnings);
             let shelled =
                 output.into_shape().ok_or_else(|| "Shell task returned no shape".to_owned())?;
+            let new_face_count = shelled.brep().faces().count();
+            let kept_origins: Vec<Option<String>> = source_inst
+                .map(|u| {
+                    u.face_origins
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !opening_set.contains(i))
+                        .map(|(_, o)| o.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let face_origins =
+                crate::inherited_face_origins(&kept_origins, new_face_count, node.id);
             bodies.push(crate::BodyInstance {
                 body: shelled,
                 placement: nodecraft_exact::Placement::identity(),
                 realized: Default::default(),
                 source: None,
                 source_body: 0,
-                name: None,
-                color: None,
-                material: None,
+                name: source_inst.and_then(|u| u.name.clone()),
+                color: source_inst.and_then(|u| u.color),
+                material: source_inst.and_then(|u| u.material),
+                provenance: source_inst.map(|u| u.provenance.clone()).unwrap_or_default(),
+                face_origins,
             });
         }
         Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })

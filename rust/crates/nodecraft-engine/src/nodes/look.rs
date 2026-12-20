@@ -50,6 +50,8 @@ impl BuiltinNode for Look {
                 name: body.name.clone(),
                 color: Some(color),
                 material: material.or(body.material),
+                provenance: body.provenance.clone(),
+                face_origins: body.face_origins.clone(),
             })
             .collect();
         Ok(Part { bodies, sketches: source.sketches.clone(), datums: source.datums.clone() })
@@ -193,6 +195,21 @@ mod tests {
                 "metallic": -0.5,
             })),
             Some([1.0, 0.0])
+        );
+        // Explicit roughness/metallic values override the preset's defaults.
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({
+                "material": "anodized",
+                "roughness": 0.9,
+            })),
+            Some([0.9, 0.82])
+        );
+        assert_eq!(
+            crate::look::parse_look_material(&serde_json::json!({
+                "material": "chrome",
+                "metallic": 0.1,
+            })),
+            Some([0.07, 0.1])
         );
     }
 

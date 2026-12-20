@@ -164,6 +164,8 @@ impl BuiltinNode for Hole {
                         name: None,
                         color: None,
                         material: None,
+                        provenance: Vec::new(),
+                        face_origins: Vec::new(),
                     });
                 }
                 continue;
@@ -182,6 +184,10 @@ impl BuiltinNode for Hole {
             // Drilled geometry has baked upstream placement and new topology;
             // clear `source` so `stamp_sources` mints a fresh BodyKey for this
             // Hole node instead of aliasing the upstream solid's GPU plan key.
+            let face_count = drilled.brep().faces().count();
+            let face_origins = source_inst
+                .map(|b| crate::inherited_face_origins(&b.face_origins, face_count, node.id))
+                .unwrap_or_default();
             bodies.push(crate::BodyInstance {
                 body: drilled,
                 placement: nodecraft_exact::Placement::identity(),
@@ -191,6 +197,8 @@ impl BuiltinNode for Hole {
                 name: source_inst.and_then(|b| b.name.clone()),
                 color: source_inst.and_then(|b| b.color),
                 material: source_inst.and_then(|b| b.material),
+                provenance: source_inst.map(|b| b.provenance.clone()).unwrap_or_default(),
+                face_origins,
             });
         }
         Ok(Part { bodies, sketches: source.sketches.clone(), datums: source.datums.clone() })

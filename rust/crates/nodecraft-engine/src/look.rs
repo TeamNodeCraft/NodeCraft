@@ -24,26 +24,23 @@ pub(crate) fn parse_look_color(values: &serde_json::Value) -> Result<[f64; 3], S
 /// nodes that only specify `color` keep the viewport defaults.
 pub(crate) fn parse_look_material(values: &serde_json::Value) -> Option<[f32; 2]> {
     let preset = nodecraft_node_contract::resolve_choice("look", values, "material");
-    let [roughness, metallic] = match preset.as_deref() {
-        Some("plastic") => [0.32, 0.0],
-        Some("matte") => [0.78, 0.0],
-        Some("painted") => [0.22, 0.08],
-        Some("anodized") => [0.28, 0.82],
-        Some("brushed_metal") => [0.30, 0.92],
-        Some("chrome") => [0.07, 0.98],
-        Some("rubber") => [0.88, 0.0],
-        _ => {
-            let has_roughness = values.get("roughness").is_some_and(|v| !v.is_null());
-            let has_metallic = values.get("metallic").is_some_and(|v| !v.is_null());
-            if !has_roughness && !has_metallic {
-                return None;
-            }
-            let roughness = nodecraft_node_contract::resolve_number("look", values, "roughness")
-                .unwrap_or(0.42);
-            let metallic =
-                nodecraft_node_contract::resolve_number("look", values, "metallic").unwrap_or(0.0);
-            [roughness, metallic]
+    let explicit_roughness = values
+        .get("roughness")
+        .filter(|v| !v.is_null())
+        .and_then(|_| nodecraft_node_contract::resolve_number("look", values, "roughness"));
+    let explicit_metallic = values
+        .get("metallic")
+        .filter(|v| !v.is_null())
+        .and_then(|_| nodecraft_node_contract::resolve_number("look", values, "metallic"));
+    let [roughness, metallic] = if let Some([pr, pm]) =
+        preset.as_deref().and_then(nodecraft_node_contract::look_material_preset)
+    {
+        [explicit_roughness.unwrap_or(pr), explicit_metallic.unwrap_or(pm)]
+    } else {
+        if explicit_roughness.is_none() && explicit_metallic.is_none() {
+            return None;
         }
+        [explicit_roughness.unwrap_or(0.42), explicit_metallic.unwrap_or(0.0)]
     };
     Some([roughness.clamp(0.045, 1.0) as f32, metallic.clamp(0.0, 1.0) as f32])
 }

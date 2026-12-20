@@ -38,8 +38,14 @@ impl BuiltinNode for Boolean {
         // skipped on purpose. The plan carries the leaf Parts only.
         if let Some(run) = ctx.union_run(node) {
             let mut operands = Vec::new();
+            let mut merged_provenance = Vec::new();
             for operand in run.into_operands() {
                 let part = operand?;
+                for body in &part.bodies {
+                    for id in &body.provenance {
+                        crate::push_provenance(&mut merged_provenance, id);
+                    }
+                }
                 operands.extend(part.realized_bodies()?);
             }
             let result = ctx.execute_warned(ExactNodeTask::BooleanLists {
@@ -52,7 +58,7 @@ impl BuiltinNode for Boolean {
                 .output
                 .into_shapes()
                 .ok_or_else(|| "fused Union task returned no shapes".to_owned())?;
-            return Ok(Part::from_bodies(shapes));
+            return Ok(Part::from_bodies(shapes).with_provenance(merged_provenance));
         }
 
         // Read only the live operands. An inactive operand contributes nothing,
@@ -93,6 +99,9 @@ impl BuiltinNode for Boolean {
                 ));
             }
         }
+        let merged_provenance = crate::merge_provenances(
+            a.bodies.iter().chain(b.bodies.iter()).map(|body| body.provenance.as_slice()),
+        );
         let result = ctx.execute_warned(ExactNodeTask::BooleanLists {
             op,
             a: a.realized_bodies()?,
@@ -103,7 +112,7 @@ impl BuiltinNode for Boolean {
             .output
             .into_shapes()
             .ok_or_else(|| "Boolean task returned no shapes".to_owned())?;
-        Ok(Part::from_bodies(shapes))
+        Ok(Part::from_bodies(shapes).with_provenance(merged_provenance))
     }
 
     fn export_terminal(&self) -> bool {

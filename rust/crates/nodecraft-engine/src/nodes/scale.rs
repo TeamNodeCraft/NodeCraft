@@ -104,6 +104,8 @@ impl BuiltinNode for Scale {
                 name: orig.name.clone(),
                 color: orig.color,
                 material: orig.material,
+                provenance: orig.provenance.clone(),
+                face_origins: orig.face_origins.clone(),
             })
             .collect();
         Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })

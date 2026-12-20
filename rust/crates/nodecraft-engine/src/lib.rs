@@ -1086,6 +1086,217 @@ fn spline_display_mesh(sketch: &crate::sketch::Sketch) -> Mesh {
     mesh
 }
 
+fn spline_output_from_values(values: &serde_json::Value) -> Result<SketchOutput, String> {
+    use crate::sketch::{MAX_BEZIER_DEGREE, MAX_SPLINE_POINTS};
+    let items = values
+        .get("points")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("Spline needs a points array")?;
+    if items.len() < 2 {
+        return Err("Spline needs at least two points".into());
+    }
+    if items.len() > MAX_SPLINE_POINTS {
+        return Err(format!("Spline supports at most {MAX_SPLINE_POINTS} points"));
+    }
+    let mut pts3 = Vec::with_capacity(items.len());
+    let mut has_z = false;
+    for item in items {
+        let x = item.get("x").or_else(|| item.get(0)).and_then(serde_json::Value::as_f64);
+        let y = item.get("y").or_else(|| item.get(1)).and_then(serde_json::Value::as_f64);
+        let z = item
+            .get("z")
+            .or_else(|| item.get(2))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let (Some(x), Some(y)) = (x, y) else {
+            return Err("Spline points need finite x, y, and z values".into());
+        };
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err("Spline points need finite x, y, and z values".into());
+        }
+        if z.abs() > 1.0e-12 {
+            has_z = true;
+        }
+        pts3.push([x, y, z]);
+    }
+    if !has_z {
+        return Ok(SketchOutput::new(spline_sketch_from_values(values)?));
+    }
+    let control = contract_bool("spline", values, "control");
+    let periodic = contract_bool("spline", values, "periodic");
+    let degree = contract_number("spline", values, "degree")
+        .round()
+        .clamp(1.0, MAX_BEZIER_DEGREE as f64) as usize;
+    let sampled = sample_spline_3d(&pts3, degree, control, periodic);
+    Ok(SketchOutput::from_path_3d(sampled))
+}
+
+/// Evaluate a 3D B-spline (control-point or globally interpolated fit-point)
+/// into a smooth polyline for 3D paths (`Sweep`, `Pipe`, `Plane on Path`).
+fn sample_spline_3d(
+    pts: &[[f64; 3]],
+    degree: usize,
+    control: bool,
+    periodic: bool,
+) -> Vec<[f64; 3]> {
+    let n = pts.len();
+    if n < 2 {
+        return pts.to_vec();
+    }
+    let mut work: Vec<[f64; 3]> = pts.to_vec();
+    if periodic && work.first() != work.last() {
+        work.push(work[0]);
+    }
+    let m = work.len();
+    let p = degree.clamp(1, m - 1);
+    if p == 1 {
+        return work;
+    }
+
+    // Chord-length parameterization u_i ∈ [0, 1].
+    let mut params = vec![0.0_f64; m];
+    for i in 1..m {
+        let d =
+            [work[i][0] - work[i - 1][0], work[i][1] - work[i - 1][1], work[i][2] - work[i - 1][2]];
+        params[i] = params[i - 1] + (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    }
+    let total = params[m - 1];
+    if total <= 1.0e-12 {
+        return work;
+    }
+    for u in &mut params {
+        *u /= total;
+    }
+    params[m - 1] = 1.0;
+
+    // Clamped knot vector of length m + p + 1 (averaging interior knots).
+    let mut knots = vec![0.0_f64; m + p + 1];
+    for k in &mut knots[m..] {
+        *k = 1.0;
+    }
+    for j in 1..(m - p) {
+        let sum: f64 = params[j..(j + p)].iter().sum();
+        knots[j + p] = sum / (p as f64);
+    }
+
+    let ctrl = if control {
+        work
+    } else {
+        // Global B-spline interpolation: solve N(params[i]) * C = work[i].
+        let mut mat = vec![vec![0.0_f64; m]; m];
+        for i in 0..m {
+            let basis = bspline_basis_all(m, p, &knots, params[i]);
+            mat[i] = basis;
+        }
+        solve_bspline_system(&mat, &work).unwrap_or(work)
+    };
+
+    let samples = ((m - 1) * 16).clamp(24, 256);
+    let mut out = Vec::with_capacity(samples + 1);
+    for s in 0..=samples {
+        let u = s as f64 / samples as f64;
+        let basis = bspline_basis_all(m, p, &knots, u);
+        let mut pt = [0.0_f64; 3];
+        for (j, &b) in basis.iter().enumerate() {
+            pt[0] += b * ctrl[j][0];
+            pt[1] += b * ctrl[j][1];
+            pt[2] += b * ctrl[j][2];
+        }
+        out.push(pt);
+    }
+    out
+}
+
+fn bspline_basis_all(n: usize, p: usize, knots: &[f64], u: f64) -> Vec<f64> {
+    let mut basis = vec![0.0_f64; n];
+    if u >= 1.0 {
+        basis[n - 1] = 1.0;
+        return basis;
+    }
+    if u <= 0.0 {
+        basis[0] = 1.0;
+        return basis;
+    }
+    for i in 0..n {
+        if knots[i] <= u && u < knots[i + 1] {
+            basis[i] = 1.0;
+        }
+    }
+    for d in 1..=p {
+        let mut next = vec![0.0_f64; n];
+        for i in 0..n {
+            let left_den = knots[i + d] - knots[i];
+            let left =
+                if left_den.abs() > 1.0e-12 { (u - knots[i]) / left_den * basis[i] } else { 0.0 };
+            let right = if i + 1 < n {
+                let right_den = knots[i + d + 1] - knots[i + 1];
+                if right_den.abs() > 1.0e-12 {
+                    (knots[i + d + 1] - u) / right_den * basis[i + 1]
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            next[i] = left + right;
+        }
+        basis = next;
+    }
+    basis
+}
+
+fn solve_bspline_system(mat: &[Vec<f64>], rhs: &[[f64; 3]]) -> Option<Vec<[f64; 3]>> {
+    let n = rhs.len();
+    let mut a: Vec<Vec<f64>> = mat.to_vec();
+    let mut b: Vec<[f64; 3]> = rhs.to_vec();
+    for col in 0..n {
+        let mut pivot = col;
+        let mut max_val = a[col][col].abs();
+        for row in (col + 1)..n {
+            let v = a[row][col].abs();
+            if v > max_val {
+                max_val = v;
+                pivot = row;
+            }
+        }
+        if max_val < 1.0e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..n {
+            let factor = a[row][col] / diag;
+            if factor.abs() < 1.0e-15 {
+                continue;
+            }
+            for k in col..n {
+                a[row][k] -= factor * a[col][k];
+            }
+            for axis in 0..3 {
+                b[row][axis] -= factor * b[col][axis];
+            }
+        }
+    }
+    let mut x = vec![[0.0_f64; 3]; n];
+    for row in (0..n).rev() {
+        let mut sum = b[row];
+        for col in (row + 1)..n {
+            let coeff = a[row][col];
+            for axis in 0..3 {
+                sum[axis] -= coeff * x[col][axis];
+            }
+        }
+        let diag = a[row][row];
+        for axis in 0..3 {
+            x[row][axis] = sum[axis] / diag;
+        }
+    }
+    Some(x)
+}
+
 fn spline_sketch_from_values(values: &serde_json::Value) -> Result<crate::sketch::Sketch, String> {
     use crate::sketch::{CurveKind, MAX_BEZIER_DEGREE, MAX_SPLINE_POINTS, Sketch, Vec2};
     let items = values
@@ -1147,6 +1358,78 @@ struct BodyInstance {
     color: Option<[f64; 3]>,
     /// Optional per-body PBR material override (`[roughness, metallic]`).
     material: Option<[f32; 2]>,
+    /// Ordered node IDs this body passed through (earliest originating node to latest).
+    provenance: Vec<String>,
+    /// Per-face creator node ID, indexed by B-rep face index.
+    face_origins: Vec<Option<String>>,
+}
+
+/// Append `node_id` to `provenance` if not already present, preserving order.
+pub(crate) fn push_provenance(provenance: &mut Vec<String>, node_id: &str) {
+    if !provenance.iter().any(|existing| existing == node_id) {
+        provenance.push(node_id.to_owned());
+    }
+}
+
+/// Merge multiple upstream provenance chains in order, deduplicated.
+pub(crate) fn merge_provenances<'a>(
+    sources: impl IntoIterator<Item = &'a [String]>,
+) -> Vec<String> {
+    let mut merged = Vec::new();
+    for source in sources {
+        for id in source {
+            push_provenance(&mut merged, id);
+        }
+    }
+    merged
+}
+
+/// Carry forward upstream per-face origins across a modifier, tagging any
+/// newly added faces with `node_id`.
+pub(crate) fn inherited_face_origins(
+    upstream: &[Option<String>],
+    new_face_count: usize,
+    node_id: &str,
+) -> Vec<Option<String>> {
+    if upstream.is_empty() {
+        return vec![Some(node_id.to_owned()); new_face_count];
+    }
+    let mut out = Vec::with_capacity(new_face_count);
+    for idx in 0..new_face_count {
+        if let Some(origin) = upstream.get(idx) {
+            out.push(origin.clone());
+        } else {
+            out.push(Some(node_id.to_owned()));
+        }
+    }
+    out
+}
+
+/// Carry forward upstream per-face origins across a Fillet/Chamfer blend,
+/// tagging faces marked in `brep.blend_marks()` with `node_id`.
+pub(crate) fn blend_face_origins(
+    upstream: &[Option<String>],
+    brep: &nodecraft_solidcore::Brep,
+    node_id: &str,
+) -> Vec<Option<String>> {
+    let marked = brep.blend_marks();
+    let face_count = brep.faces().count();
+    if marked.is_empty() {
+        return inherited_face_origins(upstream, face_count, node_id);
+    }
+    let fallback = upstream.first().cloned().flatten();
+    let mut upstream_iter = upstream.iter();
+    let mut out = Vec::with_capacity(face_count);
+    for face in brep.faces() {
+        if marked.contains_key(&face.id()) {
+            out.push(Some(node_id.to_owned()));
+        } else if let Some(origin) = upstream_iter.next() {
+            out.push(origin.clone());
+        } else {
+            out.push(fallback.clone().or_else(|| Some(node_id.to_owned())));
+        }
+    }
+    out
 }
 
 /// One placement operation. The engine has no second placement type: a body's
@@ -1200,6 +1483,8 @@ fn exact_part_from(part: &Part, source: u64) -> nodecraft_exact::ExactPart {
                 brep: body.body.shared(),
                 placement: body.placement.clone(),
                 material: body.material,
+                provenance: body.provenance.clone(),
+                face_origins: body.face_origins.clone(),
             })
             .collect(),
         datums: part.datums.clone(),
@@ -1236,6 +1521,20 @@ impl BodyInstance {
         self.placement = self.placement.then(transform);
         self.realized = Default::default();
     }
+
+    /// Record that this body was created by or passed through `node_id`, and
+    /// ensure `face_origins` covers every face of the body's B-rep.
+    pub(crate) fn stamp_node(&mut self, node_id: &str) {
+        push_provenance(&mut self.provenance, node_id);
+        let face_count = self.body.brep().faces().count();
+        if self.face_origins.is_empty() {
+            self.face_origins = vec![Some(node_id.to_owned()); face_count];
+        } else if self.face_origins.len() < face_count {
+            self.face_origins.resize(face_count, Some(node_id.to_owned()));
+        } else if self.face_origins.len() > face_count {
+            self.face_origins.truncate(face_count);
+        }
+    }
 }
 
 impl Part {
@@ -1257,6 +1556,8 @@ impl Part {
                 name: None,
                 color: None,
                 material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
             }],
             sketches: Vec::new(),
             datums: Vec::new(),
@@ -1282,6 +1583,8 @@ impl Part {
                     name: None,
                     color: None,
                     material: None,
+                    provenance: Vec::new(),
+                    face_origins: Vec::new(),
                 })
                 .collect(),
             sketches: Vec::new(),
@@ -1314,6 +1617,8 @@ impl Part {
                     name: Some(imported.name),
                     color: imported.color,
                     material: None,
+                    provenance: Vec::new(),
+                    face_origins: Vec::new(),
                 }
             })
             .collect();
@@ -1343,7 +1648,9 @@ impl Part {
     fn datum_axis(&self) -> Option<nodecraft_exact::DatumAxis> {
         self.datums.iter().find_map(|datum| match datum {
             nodecraft_exact::Datum::Axis(axis) => Some(*axis),
-            nodecraft_exact::Datum::Plane(_) => None,
+            nodecraft_exact::Datum::Plane(plane) => {
+                Some(nodecraft_exact::DatumAxis { origin: plane.origin, dir: plane.normal })
+            }
         })
     }
 
@@ -1356,6 +1663,19 @@ impl Part {
 
     fn empty() -> Self {
         Self { bodies: Vec::new(), sketches: Vec::new(), datums: Vec::new() }
+    }
+
+    pub(crate) fn stamp_node(&mut self, node_id: &str) {
+        for body in &mut self.bodies {
+            body.stamp_node(node_id);
+        }
+    }
+
+    pub(crate) fn with_provenance(mut self, provenance: Vec<String>) -> Self {
+        for body in &mut self.bodies {
+            body.provenance = provenance.clone();
+        }
+        self
     }
 
     /// Give untagged bodies this node's provenance. Bodies that already carry
@@ -7445,6 +7765,8 @@ mod tests {
             name: None,
             color: None,
             material: None,
+            provenance: Vec::new(),
+            face_origins: Vec::new(),
         };
         let part =
             Part { bodies: vec![body.clone(), body], sketches: Vec::new(), datums: Vec::new() };
@@ -7865,5 +8187,116 @@ mod tests {
                 expected_max[axis]
             );
         }
+    }
+
+    #[test]
+    fn single_chain_provenance_and_face_origins() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["output"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "solid",
+                    "type": "solid",
+                    "cache": {"key": "solid"},
+                    "values": {"primitiveType": "box", "length": 10.0, "width": 10.0, "height": 10.0}
+                },
+                {
+                    "id": "translate",
+                    "type": "translate",
+                    "cache": {"key": "translate"},
+                    "values": {"x": 15.0}
+                },
+                {
+                    "id": "look",
+                    "type": "look",
+                    "cache": {"key": "look"},
+                    "values": {"color": "#3366ff"}
+                },
+                {
+                    "id": "output",
+                    "type": "combine",
+                    "cache": {"key": "output"},
+                    "values": {}
+                }
+            ],
+            "connections": [
+                {"from": "solid", "out": "shape", "to": "translate", "in": "shape"},
+                {"from": "translate", "out": "shape", "to": "look", "in": "shape"},
+                {"from": "look", "out": "shape", "to": "output", "in": "shape"}
+            ]
+        }))
+        .expect("single-chain provenance request");
+
+        let output = evaluate_exact(request, EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("output").expect("output exact part");
+        assert_eq!(part.bodies.len(), 1);
+        let body = &part.bodies[0];
+        assert_eq!(
+            body.provenance,
+            vec!["solid", "translate", "look", "output"],
+            "provenance must preserve earliest-to-latest chain order"
+        );
+        let face_count = body.brep.faces().count();
+        assert_eq!(face_count, 6);
+        assert_eq!(body.face_origins, vec![Some("solid".to_owned()); face_count]);
+    }
+
+    #[test]
+    fn multi_branch_boolean_provenance_includes_both_branches() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["u"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "a",
+                    "type": "primitive",
+                    "cache": {"key": "a"},
+                    "values": {"primitiveType": "box", "length": 20.0, "width": 20.0, "height": 20.0}
+                },
+                {
+                    "id": "b",
+                    "type": "primitive",
+                    "cache": {"key": "b"},
+                    "values": {"primitiveType": "box", "length": 20.0, "width": 20.0, "height": 20.0}
+                },
+                {
+                    "id": "move",
+                    "type": "translate",
+                    "cache": {"key": "move"},
+                    "values": {"x": 10.0}
+                },
+                {
+                    "id": "u",
+                    "type": "boolean",
+                    "cache": {"key": "u"},
+                    "values": {"mode": "union"}
+                }
+            ],
+            "connections": [
+                {"from": "a", "out": "shape", "to": "u", "in": "a"},
+                {"from": "b", "out": "shape", "to": "move", "in": "shape"},
+                {"from": "move", "out": "shape", "to": "u", "in": "b"}
+            ]
+        }))
+        .expect("boolean provenance request");
+
+        let output = evaluate_exact(request, EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("u").expect("boolean exact part");
+        assert_eq!(part.bodies.len(), 1);
+        let body = &part.bodies[0];
+        assert_eq!(
+            body.provenance,
+            vec!["a", "b", "move", "u"],
+            "boolean provenance must include both branches in order plus the boolean node"
+        );
+        assert_eq!(body.face_origins.len(), body.brep.faces().count());
+        assert!(body.face_origins.iter().all(|origin| origin.as_deref() == Some("u")));
     }
 }

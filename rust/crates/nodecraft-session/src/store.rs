@@ -37,8 +37,28 @@ fn canonicalize_all(document: &mut GraphDocument) {
 pub fn load(path: &Path) -> Result<GraphDocument, String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut document: GraphDocument =
+    let raw: serde_json::Value =
         serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    let Some(obj) = raw.as_object() else {
+        return Err(format!(
+            "{}: invalid NodeCraft document: expected JSON object",
+            path.display()
+        ));
+    };
+    if !obj.get("root").is_some_and(serde_json::Value::is_object) {
+        if obj.contains_key("nodes") {
+            return Err(format!(
+                "{}: invalid NodeCraft document: missing \"root\" object (top-level \"nodes\" must be wrapped in \"root\")",
+                path.display()
+            ));
+        }
+        return Err(format!(
+            "{}: invalid NodeCraft document: missing required \"root\" object",
+            path.display()
+        ));
+    }
+    let mut document: GraphDocument =
+        serde_json::from_value(raw).map_err(|error| format!("{}: {error}", path.display()))?;
     crate::groups::migrate_legacy_group_nodes(&mut document)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     canonicalize_all(&mut document);
@@ -1101,6 +1121,17 @@ mod tests {
         save_atomic(&path, &changed).expect("external edit");
         let error = store.save_checked("doc", &path, expected).expect_err("conflict");
         assert!(error.contains("changed on disk"), "{error}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn load_rejects_flat_document_missing_root_object() {
+        let dir = test_dir();
+        let path = dir.join("flat.nodecraft");
+        std::fs::write(&path, r#"{"nodes":[{"id":"a","type":"primitive"}],"connections":[]}"#)
+            .expect("write");
+        let error = load(&path).expect_err("flat document without root must be rejected");
+        assert!(error.contains("missing \"root\" object"), "{error}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

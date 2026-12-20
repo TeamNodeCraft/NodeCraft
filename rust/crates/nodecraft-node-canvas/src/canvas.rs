@@ -162,10 +162,15 @@ struct GroupDrag {
     last_pointer: Pos2,
 }
 
+enum ViewAnimationTarget {
+    Roi { roi: Rect, max_zoom: Option<f32> },
+    Direct { pan: Vec2, zoom: f32 },
+}
+
 struct ViewAnimation {
     started: Instant,
     duration: Duration,
-    roi: Rect,
+    target: ViewAnimationTarget,
     start_pan: Vec2,
     start_zoom: f32,
 }
@@ -344,12 +349,16 @@ pub struct NodeEditor {
     last_viewport: Option<Rect>,
     view_animation: Option<ViewAnimation>,
     pan_animation: Option<PanAnimation>,
+    pending_focus_node: Option<String>,
     node_fades: HashMap<String, Instant>,
     known_nodes: HashSet<String>,
     fade_document: Option<String>,
     glow_pulse: Option<Instant>,
     error_nodes: HashSet<String>,
     warning_nodes: HashSet<String>,
+    traced_primary: Option<String>,
+    traced_lineage: HashSet<String>,
+    hover_preview_node: Option<String>,
     last_selected: HashSet<String>,
     activity: HashMap<String, ActivityGlow>,
     activity_fade_in: Duration,
@@ -409,12 +418,16 @@ impl Default for NodeEditor {
             last_viewport: None,
             view_animation: None,
             pan_animation: None,
+            pending_focus_node: None,
             node_fades: HashMap::new(),
             known_nodes: HashSet::new(),
             fade_document: None,
             glow_pulse: None,
             error_nodes: HashSet::new(),
             warning_nodes: HashSet::new(),
+            traced_primary: None,
+            traced_lineage: HashSet::new(),
+            hover_preview_node: None,
             last_selected: HashSet::new(),
             activity: HashMap::new(),
             activity_fade_in: Duration::from_millis(40),
@@ -633,6 +646,7 @@ impl NodeEditor {
         let target = self.pan + delta;
         if target != self.pan {
             self.view_animation = None;
+            self.pending_focus_node = None;
             self.pan_animation = Some(PanAnimation {
                 started: Instant::now(),
                 duration: Duration::from_millis(220),
@@ -721,6 +735,7 @@ impl NodeEditor {
         self.view_document = None;
         self.view_animation = None;
         self.pan_animation = None;
+        self.pending_focus_node = None;
         self.fit_next = true;
     }
 
@@ -731,21 +746,68 @@ impl NodeEditor {
     pub fn request_fit(&mut self) {
         self.view_animation = None;
         self.pan_animation = None;
+        self.pending_focus_node = None;
         self.fit_next = true;
+    }
+
+    /// Snapshot of the current canvas `(pan, zoom)` for temporary view previews
+    /// that can animate back if the user cancels.
+    #[must_use]
+    pub fn view_state(&self) -> (Vec2, f32) {
+        (self.pan, self.zoom)
+    }
+
+    /// Compute a comfortable graph-space ROI framing a single node and its
+    /// immediate surroundings for `animate_to_roi`.
+    #[must_use]
+    pub fn node_roi(document: &GraphDocument, node_id: &str) -> Option<Rect> {
+        let node = document.nodes.iter().find(|n| n.id == node_id)?;
+        Some(graph_rect(node).expand2(Vec2::new(220.0, 180.0)))
     }
 
     /// Smoothly move the camera from the current view to a fit of `roi`
     /// (graph coordinates). Node positions are animated by the app in parallel.
     pub fn animate_to_roi(&mut self, roi: Rect, duration: Duration) {
+        self.animate_to_roi_with_max_zoom(roi, None, duration);
+    }
+
+    /// Smoothly move the camera to center on `roi`, capping zoom at `max_zoom`
+    /// (e.g. `0.30` for 30%) so the surrounding graph context stays visible.
+    pub fn animate_to_roi_with_max_zoom(
+        &mut self,
+        roi: Rect,
+        max_zoom: Option<f32>,
+        duration: Duration,
+    ) {
         if roi.width() <= 1.0 && roi.height() <= 1.0 {
             return;
         }
         self.fit_next = false;
         self.pan_animation = None;
+        self.pending_focus_node = None;
         self.view_animation = Some(ViewAnimation {
             started: Instant::now(),
             duration,
-            roi,
+            target: ViewAnimationTarget::Roi { roi, max_zoom },
+            start_pan: self.pan,
+            start_zoom: self.zoom,
+        });
+    }
+
+    /// Smoothly animate the camera back to an explicit `(pan, zoom)` view state.
+    pub fn animate_to_view(&mut self, pan: Vec2, zoom: f32, duration: Duration) {
+        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (pan - self.pan).length_sq() < 0.25 && (zoom - self.zoom).abs() < 1e-4 {
+            self.view_animation = None;
+            return;
+        }
+        self.fit_next = false;
+        self.pan_animation = None;
+        self.pending_focus_node = None;
+        self.view_animation = Some(ViewAnimation {
+            started: Instant::now(),
+            duration,
+            target: ViewAnimationTarget::Direct { pan, zoom },
             start_pan: self.pan,
             start_zoom: self.zoom,
         });
@@ -969,6 +1031,80 @@ impl NodeEditor {
         }
     }
 
+    /// Highlight a traced upstream lineage (e.g. from a 3D-to-node reverse lookup).
+    /// `primary` receives the strongest accent ring/glow; nodes in `lineage` and
+    /// cables between them are highlighted along the shared card/cable render path.
+    pub fn set_traced_lineage(&mut self, primary: Option<String>, lineage: HashSet<String>) {
+        if self.traced_primary != primary || self.traced_lineage != lineage {
+            self.traced_primary = primary;
+            self.traced_lineage = lineage;
+            self.geometry_key = None;
+        }
+    }
+
+    /// Clear any active reverse-lookup lineage highlight.
+    pub fn clear_traced_lineage(&mut self) {
+        if self.traced_primary.is_some() || !self.traced_lineage.is_empty() {
+            self.traced_primary = None;
+            self.traced_lineage.clear();
+            self.geometry_key = None;
+        }
+    }
+
+    /// Snapshot of the current traced lineage `(primary, lineage)` so temporary
+    /// previews (such as the 3D right-click provenance menu) can restore it on cancel.
+    #[must_use]
+    pub fn traced_state(&self) -> (Option<String>, HashSet<String>) {
+        (self.traced_primary.clone(), self.traced_lineage.clone())
+    }
+
+    /// Set or clear a subtle hover preview node (e.g. while hovering a 3D body,
+    /// face, edge, or provenance menu entry). Updates only the glow key, never
+    /// forcing a full card/cable geometry rebuild.
+    pub fn set_hover_preview_node(&mut self, node_id: Option<String>) {
+        if self.hover_preview_node != node_id {
+            self.hover_preview_node = node_id;
+        }
+    }
+
+    fn trace_state(&self) -> TraceState<'_> {
+        TraceState {
+            primary: self.traced_primary.as_deref(),
+            lineage: Some(&self.traced_lineage),
+            hover_preview: self.hover_preview_node.as_deref(),
+        }
+    }
+
+    /// Smoothly pan the canvas so `node_id` is centered in the visible canvas
+    /// panel without changing the current zoom level.
+    pub fn focus_node(&mut self, node_id: &str, document: &GraphDocument) {
+        let Some(node) = document.nodes.iter().find(|node| node.id == node_id) else {
+            self.pending_focus_node = None;
+            return;
+        };
+        self.view_animation = None;
+        self.fit_next = false;
+        let Some(viewport) = self.last_viewport else {
+            self.pending_focus_node = Some(node.id.clone());
+            return;
+        };
+        self.pending_focus_node = None;
+        let canvas = self.visible_graph_rect(viewport);
+        let rect = graph_rect(node);
+        let target_pan =
+            canvas.center().to_vec2() - canvas.min.to_vec2() - rect.center().to_vec2() * self.zoom;
+        if target_pan != self.pan {
+            self.pan_animation = Some(PanAnimation {
+                started: Instant::now(),
+                duration: Duration::from_millis(260),
+                start_pan: self.pan,
+                target_pan,
+            });
+        } else {
+            self.pan_animation = None;
+        }
+    }
+
     /// Restart the selected-node glow envelope. Called when evaluation
     /// completes so the pulse follows the result rather than the click.
     pub fn pulse_glow(&mut self) {
@@ -1115,6 +1251,9 @@ impl NodeEditor {
             self.view_animation = None;
             self.fit_graph(fit_canvas, document);
         }
+        if let Some(node_id) = self.pending_focus_node.take() {
+            self.focus_node(&node_id, document);
+        }
         self.tick_view_animation(fit_canvas, ctx);
         self.tick_pan_animation(ctx);
         self.update_insert_preview(ctx, document, panel);
@@ -1179,6 +1318,40 @@ impl NodeEditor {
                 }
             }
         }
+        if !self.trace_state().is_empty() {
+            let trace = self.trace_state();
+            let highlight = self.theme.f32(self.theme.highlight);
+            for node in &document.nodes {
+                if self.error_nodes.contains(&node.id) {
+                    continue;
+                }
+                match trace.node_highlight(&node.id) {
+                    TraceHighlight::Primary => {
+                        shape_glow(
+                            &mut activity_glows,
+                            graph_rect(node),
+                            highlight,
+                            4.0,
+                            0.95,
+                            1.15,
+                            None,
+                        );
+                    }
+                    TraceHighlight::Lineage => {
+                        shape_glow(
+                            &mut activity_glows,
+                            graph_rect(node),
+                            highlight,
+                            4.0,
+                            0.55,
+                            0.95,
+                            None,
+                        );
+                    }
+                    TraceHighlight::None => {}
+                }
+            }
+        }
         if !self.warning_nodes.is_empty() {
             for id in &self.warning_nodes {
                 if let Some(node) = document.nodes.iter().find(|node| &node.id == id) {
@@ -1230,6 +1403,7 @@ impl NodeEditor {
             &self.z_order,
             viewer_breakpoint,
             &self.theme,
+            self.trace_state(),
         );
         let mut key = base_key;
         if !node_fades.is_empty() {
@@ -1251,6 +1425,7 @@ impl NodeEditor {
             &self.error_nodes,
             &self.activity,
             self.clock_start,
+            self.hover_preview_node.as_deref(),
         );
         #[cfg(test)]
         {
@@ -1258,33 +1433,39 @@ impl NodeEditor {
         }
         if self.geometry_key != Some(key) {
             if self.gpu_ready {
-                self.shapes = Some(Arc::new(build_shape_instances(
+                let shapes = build_shape_instances(
                     document,
                     selected_nodes,
                     &self.z_order,
                     viewer_breakpoint,
                     &self.theme,
                     &node_fades,
-                )));
+                    self.trace_state(),
+                );
+                self.shapes = Some(Arc::new(shapes));
                 self.geometry = None;
             } else {
-                self.geometry = Some(Arc::new(build_geometry(
+                let geometry = build_geometry(
                     document,
                     selected_nodes,
                     &self.z_order,
                     viewer_breakpoint,
                     &self.theme,
                     &node_fades,
-                )));
+                    self.trace_state(),
+                );
+                self.geometry = Some(Arc::new(geometry));
                 self.shapes = None;
             }
-            self.cables = Some(Arc::new(build_cables_for(
+            let cables = build_cables_for(
                 self.cable_routing,
                 document,
                 selected_nodes,
                 selected_connections,
                 &self.theme,
-            )));
+                self.trace_state(),
+            );
+            self.cables = Some(Arc::new(cables));
             self.geometry_key = Some(key);
         }
         // Always carry the cached geometry into the callback. egui may prepare a
@@ -2165,9 +2346,14 @@ impl NodeEditor {
 
                 // CPU fallback if the wgpu node pipeline could not initialize.
                 if !self.gpu_ready {
-                    for index in
-                        ordered_cable_connections(document, selected_nodes, selected_connections)
-                    {
+                    let trace = self.trace_state();
+                    let highlighted = highlighted_edges(document, selected_nodes);
+                    for index in ordered_cable_connections(
+                        document,
+                        selected_nodes,
+                        selected_connections,
+                        trace,
+                    ) {
                         let connection = &document.connections[index];
                         let Some(from) =
                             document.nodes.iter().find(|node| node.id == connection.from)
@@ -2208,7 +2394,9 @@ impl NodeEditor {
                         )
                         .polyline(64);
                         let key = ConnectionKey::from_connection(connection);
-                        let selected = selected_connections.contains(&key);
+                        let selected = selected_connections.contains(&key)
+                            || highlighted.contains(&index)
+                            || trace.is_traced_cable(connection);
                         let core =
                             if selected { self.theme.cable_selected } else { self.theme.cable };
                         let outline = if selected {
@@ -2237,18 +2425,16 @@ impl NodeEditor {
                             continue;
                         }
                         let selected_here = selected_nodes.contains(node.id.as_str());
+                        let (border_color, border_width) = card_border_style(
+                            selected_here,
+                            trace.node_highlight(node.id.as_str()),
+                            &self.theme,
+                        );
                         painter.add(crate::squircle::shape(
                             rect,
                             26.0 * self.zoom,
                             self.theme.color(self.theme.card),
-                            Stroke::new(
-                                if selected_here { 3.0 } else { 2.0 },
-                                self.theme.color(if selected_here {
-                                    self.theme.accent
-                                } else {
-                                    self.theme.card_border
-                                }),
-                            ),
+                            Stroke::new(border_width, self.theme.color(border_color)),
                         ));
                         for (index, port) in node_inputs(node).iter().enumerate() {
                             let x = port_x(rect, index, node_inputs(node).len(), self.zoom);
@@ -2926,7 +3112,23 @@ impl NodeEditor {
             / animation.duration.as_secs_f32().max(0.001))
         .clamp(0.0, 1.0);
         let eased = progress * progress * (3.0 - 2.0 * progress);
-        let (target_pan, target_zoom) = fitted_view(canvas, animation.roi);
+        let (target_pan, target_zoom) = match animation.target {
+            ViewAnimationTarget::Roi { roi, max_zoom } => {
+                let (pan, zoom) = fitted_view(canvas, roi);
+                if let Some(cap) = max_zoom
+                    && zoom > cap
+                {
+                    let capped_zoom = cap.clamp(MIN_ZOOM, MAX_ZOOM);
+                    let capped_pan = canvas.center().to_vec2()
+                        - canvas.min.to_vec2()
+                        - roi.center().to_vec2() * capped_zoom;
+                    (capped_pan, capped_zoom)
+                } else {
+                    (pan, zoom)
+                }
+            }
+            ViewAnimationTarget::Direct { pan, zoom } => (pan, zoom),
+        };
         self.zoom =
             animation.start_zoom * (target_zoom / animation.start_zoom.max(0.001)).powf(eased);
         self.pan = animation.start_pan + (target_pan - animation.start_pan) * eased;
@@ -3253,41 +3455,13 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
                 Some("two-points") => {
                     &["originX", "originY", "originZ", "pointBX", "pointBY", "pointBZ"]
                 }
-                Some("normal-to-face") => &["shape", "angle", "axialOffset"],
-                Some("through-face" | "edge") => &["shape"],
-                _ => &["shape", "originX", "originY", "originZ"],
-            });
-        }
-        "plane" => {
-            let mode = nodecraft_node_contract::resolve_choice("plane", &node.values, "mode");
-            return Cow::Borrowed(match mode.as_deref() {
-                Some("tangent") => &["shape", "offset", "angle", "axialOffset"],
-                Some("angle") => &["shape", "base", "axis", "offset", "angle"],
-                Some("midplane") => &["shape", "base", "offset"],
-                _ => &["shape", "base", "offset"],
+                _ => &["shape"],
             });
         }
         "extrude" => return Cow::Borrowed(&["profile", "amount"]),
         "chamfer" | "fillet" => return Cow::Borrowed(&["shape", "length"]),
-        "scatter" => {
-            return Cow::Borrowed(&[
-                "shape",
-                "count",
-                "spanX",
-                "spanY",
-                "seed",
-                "distribution",
-                "minScale",
-                "maxScale",
-            ]);
-        }
-        "circularpattern" => {
-            return Cow::Borrowed(&[
-                "shape", "count", "angle", "axis", "centerX", "centerY", "centerZ",
-            ]);
-        }
         "boolean" | "fuse" => return Cow::Borrowed(&["a", "b"]),
-        "exporter" | "mirror" => return Cow::Borrowed(&["shape"]),
+        "exporter" => return Cow::Borrowed(&["shape"]),
         _ => {}
     }
     if let Some(descriptor) = nodecraft_node_contract::descriptor(&node.node_type) {
@@ -3760,6 +3934,87 @@ fn panel_canvas(panel: Rect) -> Rect {
     Rect::from_min_max(Pos2::new(panel.min.x, panel.min.y + CANVAS_TOP), panel.max)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceHighlight {
+    None,
+    Lineage,
+    Primary,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TraceState<'a> {
+    primary: Option<&'a str>,
+    lineage: Option<&'a HashSet<String>>,
+    hover_preview: Option<&'a str>,
+}
+
+impl<'a> TraceState<'a> {
+    fn is_empty(&self) -> bool {
+        self.primary.is_none()
+            && self.hover_preview.is_none()
+            && self.lineage.is_none_or(HashSet::is_empty)
+    }
+
+    fn contains_lineage(&self, id: &str) -> bool {
+        self.primary == Some(id) || self.lineage.is_some_and(|set| set.contains(id))
+    }
+
+    fn node_highlight(&self, id: &str) -> TraceHighlight {
+        if self.primary == Some(id) || self.hover_preview == Some(id) {
+            TraceHighlight::Primary
+        } else if self.lineage.is_some_and(|set| set.contains(id)) {
+            TraceHighlight::Lineage
+        } else {
+            TraceHighlight::None
+        }
+    }
+
+    fn is_traced_cable(&self, connection: &nodecraft_session::GraphConnection) -> bool {
+        self.contains_lineage(&connection.from) && self.contains_lineage(&connection.to)
+    }
+}
+
+fn card_border_style(
+    selected: bool,
+    trace: TraceHighlight,
+    theme: &crate::theme::CanvasTheme,
+) -> ([u8; 4], f32) {
+    if selected {
+        (theme.accent, 3.0)
+    } else {
+        match trace {
+            TraceHighlight::Primary => (theme.highlight, 3.2),
+            TraceHighlight::Lineage => (theme.highlight, 2.5),
+            TraceHighlight::None => (theme.card_border, 2.0),
+        }
+    }
+}
+
+/// Walk incoming connections backwards from `node_id` to collect the full
+/// upstream node tree (including `node_id` itself). Safe on cyclic graphs.
+pub fn upstream_lineage(document: &GraphDocument, node_id: &str) -> HashSet<String> {
+    let valid_nodes: HashSet<&str> = document.nodes.iter().map(|node| node.id.as_str()).collect();
+    if !valid_nodes.contains(node_id) {
+        return HashSet::new();
+    }
+    let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
+    for link in &document.connections {
+        incoming.entry(link.to.as_str()).or_default().push(link.from.as_str());
+    }
+    let mut lineage = HashSet::new();
+    let mut stack = vec![node_id];
+    lineage.insert(node_id.to_owned());
+    while let Some(current) = stack.pop() {
+        let Some(parents) = incoming.get(current) else { continue };
+        for &parent in parents {
+            if valid_nodes.contains(parent) && lineage.insert(parent.to_owned()) {
+                stack.push(parent);
+            }
+        }
+    }
+    lineage
+}
+
 #[cfg(test)]
 fn geometry_key(
     document: &GraphDocument,
@@ -3777,6 +4032,7 @@ fn geometry_key(
         z_order,
         viewer_breakpoint,
         theme,
+        TraceState::default(),
     )
 }
 
@@ -3832,6 +4088,7 @@ fn geometry_key_for(
     z_order: &[String],
     viewer_breakpoint: Option<&str>,
     theme: &crate::theme::CanvasTheme,
+    trace: TraceState<'_>,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     routing.setting_id().hash(&mut hasher);
@@ -3866,6 +4123,12 @@ fn geometry_key_for(
     cables.sort_unstable();
     cables.hash(&mut hasher);
     theme.hash(&mut hasher);
+    trace.primary.hash(&mut hasher);
+    if let Some(lineage) = trace.lineage {
+        let mut traced: Vec<&str> = lineage.iter().map(String::as_str).collect();
+        traced.sort_unstable();
+        traced.hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -3879,9 +4142,11 @@ fn glow_key_for(
     error_nodes: &HashSet<String>,
     activity: &HashMap<String, ActivityGlow>,
     clock_start: Instant,
+    hover_preview: Option<&str>,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     geometry_key.hash(&mut hasher);
+    hover_preview.hash(&mut hasher);
     let mut warnings: Vec<&str> = warning_nodes.iter().map(String::as_str).collect();
     warnings.sort_unstable();
     warnings.hash(&mut hasher);
@@ -3910,6 +4175,7 @@ fn build_geometry(
     viewer_breakpoint: Option<&str>,
     theme: &crate::theme::CanvasTheme,
     fades: &HashMap<String, f32>,
+    trace: TraceState<'_>,
 ) -> NodeGeometry {
     let mut builder = GeometryBuilder::default();
     let rects: Vec<Rect> = document.nodes.iter().map(graph_rect).collect();
@@ -3925,16 +4191,11 @@ fn build_geometry(
         let selected_here = selected.contains(node.id.as_str());
         let viewer_here = viewer_breakpoint == Some(node.id.as_str());
         let fade = fades.get(&node.id).copied().unwrap_or(1.0);
+        let (border_color, border_width) =
+            card_border_style(selected_here, trace.node_highlight(node.id.as_str()), theme);
         let card = squircle_rect_path(rect.min.x, rect.min.y, rect.width(), rect.height(), 26.0);
         builder.fill_path(&card, fade_rgba(theme.f32(theme.card), fade));
-        builder.stroke_path(
-            &card,
-            fade_rgba(
-                if selected_here { theme.f32(theme.accent) } else { theme.f32(theme.card_border) },
-                fade,
-            ),
-            if selected_here { 3.0 } else { 2.0 },
-        );
+        builder.stroke_path(&card, fade_rgba(theme.f32(border_color), fade), border_width);
         let (suppress_center, view_center) = button_centers(rect);
         let suppress = circle_path(suppress_center.x, suppress_center.y, BUTTON_RADIUS);
         builder.fill_path(&suppress, fade_rgba(theme.f32(theme.control), fade));
@@ -4055,6 +4316,7 @@ fn build_shape_instances(
     viewer_breakpoint: Option<&str>,
     theme: &crate::theme::CanvasTheme,
     fades: &HashMap<String, f32>,
+    trace: TraceState<'_>,
 ) -> Vec<ShapeInstance> {
     let ranks: HashMap<&str, usize> =
         z_order.iter().enumerate().map(|(rank, id)| (id.as_str(), rank)).collect();
@@ -4063,7 +4325,6 @@ fn build_shape_instances(
         ranks.get(document.nodes[index].id.as_str()).copied().unwrap_or(usize::MAX)
     });
     let card_fill = theme.f32(theme.card);
-    let card_stroke = theme.f32(theme.card_border);
     let accent = theme.f32(theme.accent);
     let control = theme.f32(theme.control);
     let mut out = Vec::with_capacity(document.nodes.len() * 7);
@@ -4074,7 +4335,9 @@ fn build_shape_instances(
         let viewer_here = viewer_breakpoint == Some(node.id.as_str());
         let fade = fades.get(&node.id).copied().unwrap_or(1.0);
         let fill = fade_rgba(card_fill, fade);
-        let stroke = fade_rgba(if selected_here { accent } else { card_stroke }, fade);
+        let (border_color, border_width) =
+            card_border_style(selected_here, trace.node_highlight(node.id.as_str()), theme);
+        let stroke = fade_rgba(theme.f32(border_color), fade);
         let control = fade_rgba(control, fade);
         let (suppress_center, view_center) = button_centers(rect);
         // Subtle drop shadows under the card and eye button so nodes lift cleanly
@@ -4105,7 +4368,7 @@ fn build_shape_instances(
             fill,
             stroke,
             radius: 26.0,
-            stroke_width: if selected_here { 3.0 } else { 2.0 },
+            stroke_width: border_width,
             kind: 0.0,
             _pad: if node.suppressed { 1.0 } else { 0.0 },
         });
@@ -4164,8 +4427,9 @@ fn ordered_cable_connections(
     document: &GraphDocument,
     selected: &HashSet<String>,
     selected_connections: &HashSet<ConnectionKey>,
+    trace: TraceState<'_>,
 ) -> Vec<usize> {
-    if selected.is_empty() && selected_connections.is_empty() {
+    if selected.is_empty() && selected_connections.is_empty() && trace.is_empty() {
         return (0..document.connections.len()).collect();
     }
 
@@ -4187,7 +4451,10 @@ fn ordered_cable_connections(
         });
         if is_selected {
             selected_out.push(index);
-        } else if selected.contains(&connection.from) || selected.contains(&connection.to) {
+        } else if selected.contains(&connection.from)
+            || selected.contains(&connection.to)
+            || trace.is_traced_cable(connection)
+        {
             connected.push(index);
         } else {
             ordinary.push(index);
@@ -4205,7 +4472,14 @@ fn build_cables(
     selected_connections: &HashSet<ConnectionKey>,
     theme: &crate::theme::CanvasTheme,
 ) -> Vec<CableVertex> {
-    build_cables_for(CableRouting::J, document, selected, selected_connections, theme)
+    build_cables_for(
+        CableRouting::J,
+        document,
+        selected,
+        selected_connections,
+        theme,
+        TraceState::default(),
+    )
 }
 
 fn build_cables_for(
@@ -4214,6 +4488,7 @@ fn build_cables_for(
     selected: &HashSet<String>,
     selected_connections: &HashSet<ConnectionKey>,
     theme: &crate::theme::CanvasTheme,
+    trace: TraceState<'_>,
 ) -> Vec<CableVertex> {
     let nodes: HashMap<&str, &nodecraft_session::GraphNode> =
         document.nodes.iter().map(|node| (node.id.as_str(), node)).collect();
@@ -4226,7 +4501,7 @@ fn build_cables_for(
     let total_width = core_width + outline_width;
     let core_ratio = (core_width / total_width).clamp(0.05, 1.0);
     let mut cables = Vec::with_capacity(document.connections.len());
-    for index in ordered_cable_connections(document, selected, selected_connections) {
+    for index in ordered_cable_connections(document, selected, selected_connections, trace) {
         let connection = &document.connections[index];
         let (Some(from_node), Some(to_node)) = (
             nodes.get(connection.from.as_str()).copied(),
@@ -4258,7 +4533,8 @@ fn build_cables_for(
                 connection.out.as_str(),
             ))
         });
-        let highlighted = highlighted.contains(&index) || is_selected;
+        let highlighted =
+            highlighted.contains(&index) || is_selected || trace.is_traced_cable(connection);
         let core =
             if highlighted { theme.f32(theme.cable_selected) } else { theme.f32(theme.cable) };
         let outline = if highlighted { selected_outline } else { outline };
@@ -4926,7 +5202,8 @@ mod tests {
             });
         }
         let mut selected = HashSet::from(["b".to_owned()]);
-        let ordered = ordered_cable_connections(&document, &selected, &HashSet::new());
+        let ordered =
+            ordered_cable_connections(&document, &selected, &HashSet::new(), TraceState::default());
         assert_eq!(
             ordered
                 .iter()
@@ -4938,7 +5215,8 @@ mod tests {
         selected.clear();
         let selected_cable =
             HashSet::from([ConnectionKey::from_connection(&document.connections[2])]);
-        let ordered = ordered_cable_connections(&document, &selected, &selected_cable);
+        let ordered =
+            ordered_cable_connections(&document, &selected, &selected_cable, TraceState::default());
         assert_eq!(ordered.last().map(|&index| document.connections[index].to.as_str()), Some("d"));
     }
 
@@ -5079,14 +5357,21 @@ mod tests {
             out: "shape".into(),
         }];
         let theme = crate::theme::CanvasTheme::default();
-        let j =
-            build_cables_for(CableRouting::J, &document, &HashSet::new(), &HashSet::new(), &theme);
+        let j = build_cables_for(
+            CableRouting::J,
+            &document,
+            &HashSet::new(),
+            &HashSet::new(),
+            &theme,
+            TraceState::default(),
+        );
         let bezier = build_cables_for(
             CableRouting::Bezier,
             &document,
             &HashSet::new(),
             &HashSet::new(),
             &theme,
+            TraceState::default(),
         );
         assert_eq!(j[0].params[2], 8.0);
         assert_eq!(bezier[0].params[2], 1.0);
@@ -5531,8 +5816,15 @@ mod tests {
             let key_ms = start.elapsed().as_secs_f64() * 1000.0;
 
             let start = Instant::now();
-            let geometry =
-                build_geometry(&document, &selected, &z_order, None, &theme, &HashMap::new());
+            let geometry = build_geometry(
+                &document,
+                &selected,
+                &z_order,
+                None,
+                &theme,
+                &HashMap::new(),
+                TraceState::default(),
+            );
             let geometry_ms = start.elapsed().as_secs_f64() * 1000.0;
 
             let start = Instant::now();
@@ -5543,6 +5835,7 @@ mod tests {
                 None,
                 &theme,
                 &HashMap::new(),
+                TraceState::default(),
             );
             let shapes_ms = start.elapsed().as_secs_f64() * 1000.0;
 
@@ -6809,5 +7102,228 @@ mod tests {
         assert!((frame_title_right_fade(120.0, 100.0, 140.0) - 0.5).abs() < 1.0e-6);
         assert_eq!(frame_title_right_fade(140.0, 100.0, 140.0), 0.0);
         assert_eq!(frame_title_right_fade(180.0, 100.0, 140.0), 0.0);
+    }
+
+    #[test]
+    fn upstream_lineage_walks_diamond_boolean_graph_and_is_cycle_safe() {
+        let mut document = GraphDocument::new("lineage-test");
+        for (id, x, y) in [
+            ("root", 0.0, 0.0),
+            ("left", -120.0, 140.0),
+            ("right", 120.0, 140.0),
+            ("aux", 300.0, 140.0),
+            ("bool", 0.0, 300.0),
+            ("downstream", 0.0, 460.0),
+            ("unrelated", 600.0, 0.0),
+        ] {
+            document.nodes.push(nodecraft_session::GraphNode {
+                expressions: Default::default(),
+                id: id.into(),
+                node_type: "translate".into(),
+                values: Default::default(),
+                suppressed: false,
+                x,
+                y,
+            });
+        }
+        for (from, to) in [
+            ("root", "left"),
+            ("root", "right"),
+            ("left", "bool"),
+            ("right", "bool"),
+            ("aux", "bool"),
+            ("bool", "downstream"),
+        ] {
+            document.connections.push(nodecraft_session::GraphConnection {
+                from: from.into(),
+                to: to.into(),
+                input: "shape".into(),
+                out: "shape".into(),
+            });
+        }
+
+        let expected: HashSet<String> =
+            ["root", "left", "right", "aux", "bool"].into_iter().map(str::to_owned).collect();
+        assert_eq!(upstream_lineage(&document, "bool"), expected);
+        assert!(upstream_lineage(&document, "missing").is_empty());
+
+        // Introduce a cycle back to root and verify traversal still terminates cleanly.
+        document.connections.push(nodecraft_session::GraphConnection {
+            from: "bool".into(),
+            to: "root".into(),
+            input: "shape".into(),
+            out: "shape".into(),
+        });
+        assert_eq!(upstream_lineage(&document, "bool"), expected);
+    }
+
+    #[test]
+    fn traced_lineage_and_hover_preview_update_state_and_highlight_cables_and_cards() {
+        let mut document = GraphDocument::new("trace-visuals");
+        for (id, x, y) in
+            [("a", 0.0, 0.0), ("b", 0.0, 200.0), ("c", 400.0, 0.0), ("d", 400.0, 200.0)]
+        {
+            document.nodes.push(nodecraft_session::GraphNode {
+                expressions: Default::default(),
+                id: id.into(),
+                node_type: "translate".into(),
+                values: Default::default(),
+                suppressed: false,
+                x,
+                y,
+            });
+        }
+        for (from, to) in [("a", "b"), ("c", "d")] {
+            document.connections.push(nodecraft_session::GraphConnection {
+                from: from.into(),
+                to: to.into(),
+                input: "shape".into(),
+                out: "shape".into(),
+            });
+        }
+
+        let mut editor = NodeEditor::default();
+        editor.geometry_key = Some(42);
+        let lineage = upstream_lineage(&document, "b");
+        editor.set_traced_lineage(Some("b".into()), lineage.clone());
+        assert_eq!(editor.traced_primary.as_deref(), Some("b"));
+        assert_eq!(editor.traced_lineage, lineage);
+        assert!(editor.geometry_key.is_none(), "setting traced lineage must invalidate geometry");
+
+        editor.geometry_key = Some(99);
+        editor.set_hover_preview_node(Some("c".into()));
+        assert_eq!(editor.hover_preview_node.as_deref(), Some("c"));
+        assert_eq!(
+            editor.geometry_key,
+            Some(99),
+            "setting hover preview must not invalidate card/cable geometry"
+        );
+
+        let theme = crate::theme::CanvasTheme::default();
+        let trace = editor.trace_state();
+        let ordered = ordered_cable_connections(&document, &HashSet::new(), &HashSet::new(), trace);
+        assert_eq!(
+            ordered,
+            vec![1, 0],
+            "traced cable a->b should paint on top of unrelated cable c->d"
+        );
+
+        let cables = build_cables_for(
+            CableRouting::J,
+            &document,
+            &HashSet::new(),
+            &HashSet::new(),
+            &theme,
+            trace,
+        );
+        assert_eq!(cables.len(), 2);
+        assert_eq!(cables[0].core, theme.f32(theme.cable));
+        assert_eq!(cables[1].core, theme.f32(theme.cable_selected));
+
+        let shapes = build_shape_instances(
+            &document,
+            &HashSet::new(),
+            &[],
+            None,
+            &theme,
+            &HashMap::new(),
+            trace,
+        );
+        let card_shapes: Vec<&ShapeInstance> =
+            shapes.iter().filter(|shape| shape.kind == 0.0).collect();
+        assert_eq!(card_shapes.len(), 4);
+        let highlight_rgba = theme.f32(theme.highlight);
+        let border_rgba = theme.f32(theme.card_border);
+        // a = lineage, b = primary, c = hover_preview, d = none
+        assert_eq!(card_shapes[0].stroke, highlight_rgba);
+        assert_eq!(card_shapes[0].stroke_width, 2.5);
+        assert_eq!(card_shapes[1].stroke, highlight_rgba);
+        assert_eq!(card_shapes[1].stroke_width, 3.2);
+        assert_eq!(card_shapes[2].stroke, highlight_rgba);
+        assert_eq!(card_shapes[2].stroke_width, 3.2);
+        assert_eq!(card_shapes[3].stroke, border_rgba);
+        assert_eq!(card_shapes[3].stroke_width, 2.0);
+
+        editor.geometry_key = Some(7);
+        editor.clear_traced_lineage();
+        assert!(editor.traced_primary.is_none());
+        assert!(editor.traced_lineage.is_empty());
+        assert!(editor.geometry_key.is_none());
+    }
+
+    #[test]
+    fn focus_node_smoothly_pans_without_changing_zoom() {
+        let mut document = GraphDocument::new("focus-test");
+        let target_node = nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "target".into(),
+            node_type: "translate".into(),
+            values: Default::default(),
+            suppressed: false,
+            x: 640.0,
+            y: 420.0,
+        };
+        document.nodes.push(target_node.clone());
+
+        let mut editor = NodeEditor::default();
+        editor.zoom = 1.35;
+        editor.pan = Vec2::new(10.0, 20.0);
+
+        // Before the first frame establishes a viewport, focus_node queues the target.
+        editor.focus_node("target", &document);
+        assert_eq!(editor.pending_focus_node.as_deref(), Some("target"));
+        assert_eq!(editor.zoom, 1.35);
+
+        // Once a viewport is known, focus_node starts a smooth pan animation that
+        // centers the node in the visible canvas without changing zoom.
+        let viewport = Rect::from_min_size(Pos2::new(0.0, 40.0), Vec2::new(1280.0, 800.0));
+        editor.last_viewport = Some(viewport);
+        editor.focus_node("target", &document);
+        assert!(editor.pending_focus_node.is_none());
+        assert_eq!(editor.zoom, 1.35);
+        assert!(editor.view_animation.is_none());
+        let anim = editor.pan_animation.as_ref().expect("focus_node must start a pan animation");
+        assert_eq!(anim.start_pan, Vec2::new(10.0, 20.0));
+
+        let canvas = editor.visible_graph_rect(viewport);
+        let centered_rect = node_rect(&target_node, canvas, anim.target_pan, editor.zoom);
+        assert!((centered_rect.center().x - canvas.center().x).abs() < 1.0e-3);
+        assert!((centered_rect.center().y - canvas.center().y).abs() < 1.0e-3);
+
+        // Focusing a non-existent node is a clean no-op.
+        let before_target = anim.target_pan;
+        editor.focus_node("nonexistent", &document);
+        assert_eq!(editor.zoom, 1.35);
+        assert_eq!(editor.pan_animation.as_ref().unwrap().target_pan, before_target);
+    }
+
+    #[test]
+    fn scatter_mirror_and_circularpattern_use_contract_geometry_ports() {
+        let make = |node_type: &str| nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: node_type.into(),
+            node_type: node_type.into(),
+            values: Default::default(),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        };
+
+        let scatter = make("scatter");
+        let scatter_ports = node_inputs(&scatter);
+        assert_eq!(&scatter_ports[..2], &["shape", "points"]);
+        assert!(!inlet_is_data(&scatter, "shape"));
+        assert!(!inlet_is_data(&scatter, "points"));
+        assert!(inlet_is_data(&scatter, "count"));
+
+        let mirror = make("mirror");
+        let mirror_ports = node_inputs(&mirror);
+        assert_eq!(&mirror_ports[..2], &["shape", "plane"]);
+        assert!(!inlet_is_data(&mirror, "plane"));
+
+        let pattern = make("circularpattern");
+        let pattern_ports = node_inputs(&pattern);
+        assert_eq!(&pattern_ports[..2], &["shape", "axis"]);
+        assert!(!inlet_is_data(&pattern, "axis"));
     }
 }

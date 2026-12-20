@@ -31,6 +31,7 @@ pub use scx_num;
 pub use scx_nurbs;
 pub use scx_nurbs_surface;
 pub use scx_offset;
+pub use scx_paths;
 pub use scx_planar;
 pub use scx_record;
 pub use scx_repair;

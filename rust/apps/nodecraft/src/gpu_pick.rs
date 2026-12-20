@@ -39,13 +39,19 @@ pub(crate) fn is_face_pick(id: u32) -> bool {
     id & FACE_BASE != 0
 }
 
-/// The face id string exactly as `plan_face_ids` builds it.
-pub(crate) fn resolve_face_id(id: u32) -> Option<String> {
+/// Decode a face pick ID into `(body_index, face_index)`.
+pub(crate) fn decode_face_pick(id: u32) -> Option<(usize, usize)> {
     if !is_face_pick(id) {
         return None;
     }
-    let body = (id >> FACE_BODY_SHIFT) & FACE_BODY_MASK;
-    let face = id & FACE_MASK;
+    let body = ((id >> FACE_BODY_SHIFT) & FACE_BODY_MASK) as usize;
+    let face = (id & FACE_MASK) as usize;
+    Some((body, face))
+}
+
+/// The face id string exactly as `plan_face_ids` builds it.
+pub(crate) fn resolve_face_id(id: u32) -> Option<String> {
+    let (body, face) = decode_face_pick(id)?;
     Some(if id & FACE_MULTIPLE != 0 {
         format!("body:{body}:face:{face}")
     } else {
@@ -76,6 +82,9 @@ pub(crate) fn crop_matrix(px: f32, py: f32, width: f32, height: f32, pick: f32) 
 pub(crate) enum PickKind {
     Edges,
     Faces,
+    /// Normal-navigation provenance pick: prefers an edge within `radius_px`,
+    /// otherwise falls back to the face directly under the cursor.
+    EdgeOrFace,
 }
 
 impl PickKind {
@@ -83,6 +92,7 @@ impl PickKind {
         match self {
             Self::Edges => id != 0 && !is_face_pick(id),
             Self::Faces => is_face_pick(id),
+            Self::EdgeOrFace => id != 0,
         }
     }
 }
@@ -196,7 +206,17 @@ pub(crate) fn nearest_pick(ids: &[u32], pick: usize, radius: f32) -> u32 {
 }
 
 pub(crate) fn nearest_pick_of_kind(ids: &[u32], pick: usize, radius: f32, kind: PickKind) -> u32 {
-    nearest_accepting(ids, pick, radius, |id| kind.accepts(id))
+    match kind {
+        PickKind::EdgeOrFace => {
+            let edge = nearest_accepting(ids, pick, radius, |id| PickKind::Edges.accepts(id));
+            if edge != 0 {
+                return edge;
+            }
+            let face_radius = FACE_PICK_RADIUS_PX.max(radius * 0.25);
+            nearest_accepting(ids, pick, face_radius, |id| PickKind::Faces.accepts(id))
+        }
+        _ => nearest_accepting(ids, pick, radius, |id| kind.accepts(id)),
+    }
 }
 
 pub(crate) fn accept_pick(
@@ -302,6 +322,21 @@ mod tests {
         assert_eq!(nearest_pick(&ids, 32, 7.0), 3);
         ids[16 * 32 + 18] = 0;
         assert_eq!(nearest_pick(&ids, 32, 7.0), 0);
+    }
+
+    #[test]
+    fn provenance_pick_kind_edge_or_face_prefers_edge_else_face() {
+        let mut ids = vec![0; 32 * 32];
+        let face = face_pick_id(1, 4, true);
+        ids[16 * 32 + 16] = face;
+        // No edge nearby -> returns the face under the cursor.
+        let picked_face = nearest_pick_of_kind(&ids, 32, 4.5, PickKind::EdgeOrFace);
+        assert_eq!(picked_face, face);
+        assert_eq!(decode_face_pick(picked_face), Some((1, 4)));
+
+        // An edge within radius takes priority over the underlying face.
+        ids[16 * 32 + 18] = 7;
+        assert_eq!(nearest_pick_of_kind(&ids, 32, 4.5, PickKind::EdgeOrFace), 7);
     }
 
     #[test]
@@ -1306,6 +1341,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(vec![Some("edge:front".to_owned())]),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             true,
             None,
@@ -1404,6 +1441,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(display.edge_classes.clone()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             true,
             None,

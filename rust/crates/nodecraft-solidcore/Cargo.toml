@@ -19,6 +19,7 @@ scx-make = { workspace = true }
 scx-boolean = { workspace = true }
 scx-blend = { workspace = true }
 scx-offset = { workspace = true }
+scx-paths = { workspace = true }
 scx-local = { workspace = true }
 scx-taper = { workspace = true }
 scx-stitch = { workspace = true }

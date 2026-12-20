@@ -279,7 +279,9 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                 &node.id,
                 &mut std::collections::HashSet::new(),
             );
-            let part = Arc::new(Part::from_arc(brep).tagged(node_source));
+            let mut part = Part::from_arc(brep).tagged(node_source);
+            part.stamp_node(&node.id);
+            let part = Arc::new(part);
             self.parts.insert(start.to_owned(), part.clone());
             self.cache.insert_part(cache_key, part.clone());
             return Ok(part);
@@ -321,6 +323,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                     body.source = Some(node_source);
                     body.source_body = index as u32;
                 }
+                body.stamp_node(&node.id);
             }
             let part = Arc::new(part);
             self.parts.insert(start.to_owned(), part.clone());

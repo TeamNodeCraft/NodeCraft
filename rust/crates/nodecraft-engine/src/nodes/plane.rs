@@ -23,18 +23,32 @@ impl BuiltinNode for Plane {
     }
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        let mode = contract_text("plane", node.values, "mode").to_ascii_lowercase();
-        let plane_name = contract_text("plane", node.values, "plane").to_ascii_lowercase();
-        let offset = contract_number("plane", node.values, "offset");
-        let angle = contract_number("plane", node.values, "angle");
-        let axial_offset = contract_number("plane", node.values, "axialOffset");
+        let mode = node
+            .values
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| contract_text("plane", node.values, "mode").to_ascii_lowercase());
+        let plane_name = if mode == "along-path" {
+            String::from("xy")
+        } else {
+            contract_text("plane", node.values, "plane").to_ascii_lowercase()
+        };
+        // Legacy offset/angle/axialOffset values are still honoured for older
+        // documents; new graphs move and rotate planes with Transform.
+        let legacy_number = |key: &str| node.values.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        let offset = legacy_number("offset");
+        let angle = legacy_number("angle");
+        let axial_offset = legacy_number("axialOffset");
         let flip = contract_bool("plane", node.values, "flip");
 
-        let shape_part = ctx.input_part(&["shape"])?;
+        let shape_part = ctx.input_part(&["path", "shape"])?;
         let base_part = ctx.input_part(&["base"])?;
         let axis_part = ctx.input_part(&["axis"])?;
 
-        let bodies = match shape_part {
+        let bodies = match shape_part.as_ref() {
             Some(part) => part.realized_bodies()?,
             None => Vec::new(),
         };
@@ -42,7 +56,7 @@ impl BuiltinNode for Plane {
         let input_axis = axis_part.as_deref().and_then(Part::datum_axis);
 
         let mut datum = match mode.as_str() {
-            "offset" => {
+            "face" | "offset" => {
                 let picked = resolve_picked_faces(&bodies, node.values)?;
                 let mut base = if let Some(&(body_idx, face_idx, hint)) = picked.first() {
                     let face = face_at(&bodies, body_idx, face_idx)?;
@@ -117,6 +131,22 @@ impl BuiltinNode for Plane {
                 let mut mid = midplane_between(pa, pb)?;
                 mid.origin = add3(mid.origin, scale3(mid.normal, offset));
                 mid
+            }
+            "along-path" => {
+                let distance = contract_number("plane", node.values, "distance").clamp(0.0, 1.0);
+                let Some(sketch_inst) = shape_part.as_ref().and_then(|part| part.sketches.first())
+                else {
+                    return Err(
+                        "Plane on Path requires a sketch, spline, or helix path wired to shape."
+                            .into(),
+                    );
+                };
+                let (mut plane, _) =
+                    super::sweep::path_frame_at(&sketch_inst.realized(), distance)?;
+                if offset.abs() > 1.0e-12 {
+                    plane.origin = add3(plane.origin, scale3(plane.normal, offset));
+                }
+                plane
             }
             other => return Err(format!("Plane: unknown mode {other:?}")),
         };
@@ -711,5 +741,117 @@ mod tests {
         assert!((hi[0] - 29.0).abs() < 1.0e-4, "expected max x=29, got {hi:?}");
         assert!((lo[2] - (-2.0)).abs() < 1.0e-4, "expected min z=-2, got {lo:?}");
         assert!((hi[2] - 8.0).abs() < 1.0e-4, "expected max z=8, got {hi:?}");
+    }
+
+    #[test]
+    fn plane_along_path_evaluates_frame_at_arc_fraction() {
+        for (distance, expected_x) in [(0.0, 0.0), (0.5, 20.0), (1.0, 40.0)] {
+            let req: nodecraft_protocol::Request = serde_json::from_value(serde_json::json!({
+                "requestId": 1,
+                "targets": ["p"],
+                "meshTargets": [],
+                "binaryMesh": false,
+                "nodes": [
+                    {
+                        "id": "path",
+                        "type": "spline",
+                        "cache": {"key": "path"},
+                        "values": {"points": [[0.0, 0.0], [40.0, 0.0]]}
+                    },
+                    {
+                        "id": "p",
+                        "type": "plane",
+                        "cache": {"key": "p"},
+                        "values": {"mode": "along-path", "distance": distance}
+                    }
+                ],
+                "connections": [
+                    {"from": "path", "to": "p", "in": "shape", "out": "sketch"}
+                ]
+            }))
+            .expect("request");
+            let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+            assert!(out.response.node_errors.is_empty(), "{:?}", out.response.node_errors);
+            let plane = out
+                .exact_parts
+                .get("p")
+                .and_then(|part| part.datums.first())
+                .and_then(|d| match d {
+                    Datum::Plane(p) => Some(*p),
+                    _ => None,
+                })
+                .expect("plane datum");
+            assert!(
+                (plane.origin[0] - expected_x).abs() < 1.0e-3,
+                "at distance={distance}, expected x={expected_x}, got {:?}",
+                plane.origin
+            );
+            assert!(
+                (plane.normal[0] - 1.0).abs() < 1.0e-3,
+                "expected tangent normal along +X, got {:?}",
+                plane.normal
+            );
+        }
+    }
+
+    #[test]
+    fn spline_to_plane_along_path_to_empty_sketch_evaluates_cleanly() {
+        let req: nodecraft_protocol::Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["plane", "sketch"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "spline",
+                    "type": "spline",
+                    "cache": {"key": "spline"},
+                    "values": {
+                        "control": false,
+                        "degree": 3,
+                        "periodic": false,
+                        "points": [
+                            {"x": -80.0, "y": 0.0},
+                            {"x": -25.0, "y": 45.0},
+                            {"x": 25.0, "y": -45.0},
+                            {"x": 80.0, "y": 0.0}
+                        ]
+                    }
+                },
+                {
+                    "id": "plane",
+                    "type": "plane",
+                    "cache": {"key": "plane"},
+                    "values": {
+                        "distance": 0.3083576533197672,
+                        "mode": "along-path"
+                    }
+                },
+                {
+                    "id": "sketch",
+                    "type": "sketch",
+                    "cache": {"key": "sketch"},
+                    "values": {}
+                }
+            ],
+            "connections": [
+                {"from": "spline", "to": "plane", "in": "shape", "out": "sketch"},
+                {"from": "plane", "to": "sketch", "in": "plane", "out": "shape"}
+            ]
+        }))
+        .expect("request");
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(out.response.node_errors.is_empty(), "{:?}", out.response.node_errors);
+        let plane = out
+            .exact_parts
+            .get("plane")
+            .and_then(|part| part.datums.first())
+            .and_then(|d| match d {
+                Datum::Plane(p) => Some(*p),
+                _ => None,
+            })
+            .expect("plane datum");
+        assert!(plane.origin[0].is_finite() && plane.normal[0].is_finite());
+        assert!(out.exact_parts.contains_key("sketch"));
     }
 }

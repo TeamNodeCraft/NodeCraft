@@ -875,6 +875,410 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, hot: bool) {
     ));
 }
 
+/// How a shared 1D datum handle moves in 3D space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DatumHandleKind {
+    /// Drag linearly along `dir` (unit world vector), updating a scalar field.
+    /// `scale` converts world mm to field units (`1.0` for mm, `1.0 / len` for
+    /// normalized `0..=1` parameters).
+    Linear {
+        dir: [f64; 3],
+        unit: &'static str,
+        snap_step: f64,
+        scale: f64,
+        clamp: Option<(f64, f64)>,
+    },
+    /// Drag angularly around `axis` (unit world vector) with `ref_dir` as the
+    /// current visual radial direction, updating an angle field in degrees.
+    Angular { axis: [f64; 3], ref_dir: [f64; 3], snap_step_deg: f64 },
+}
+
+/// Shared on-screen 1D datum handle (e.g. plane offset/angle, section cut
+/// position, extrude depth). Drawn and hit-tested through the same [`Proj`]
+/// helper as the transform triad, and emits a standard [`GizmoUpdate`].
+#[derive(Clone, Debug)]
+pub struct DatumHandle {
+    pub node_id: String,
+    /// Parameter name written via `Command::SetValue` (e.g. `"offset"`, `"angle"`).
+    pub field: String,
+    /// World-space anchor where the handle starts.
+    pub origin: [f64; 3],
+    /// Current parameter value (mm for `Linear`, degrees for `Angular`).
+    pub value: f64,
+    pub kind: DatumHandleKind,
+}
+
+/// Persistent drag snapshot for [`show_datum_handle`].
+#[derive(Default)]
+pub struct DatumHandleState {
+    node_id: Option<String>,
+    field: Option<String>,
+    start_value: Option<f64>,
+    dragging: bool,
+}
+
+impl DatumHandleState {
+    #[cfg(test)]
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub fn reset(&mut self) {
+        self.node_id = None;
+        self.field = None;
+        self.start_value = None;
+        self.dragging = false;
+    }
+}
+
+/// Screen-space handle length in pixels (scaled via `mm_per_px` at the handle
+/// origin so it stays ergonomic at any zoom level).
+const DATUM_HANDLE_LEN_PX: f64 = 64.0;
+const DATUM_HANDLE_HIT_PX: f32 = 9.0;
+const DATUM_HANDLE_TIP_HIT_PX: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug)]
+struct DatumDragState {
+    origin: Vec3,
+    /// Linear drag axis or Angular rotation axis (unit).
+    axis: Vec3,
+    /// Angular basis in the plane perpendicular to `axis`.
+    e1: Vec3,
+    e2: Vec3,
+    /// Initial linear parameter `t0` along `axis`.
+    t0: f64,
+    /// Angular tracking: previous angle and accumulated turn (radians).
+    last_angle: f64,
+    turned: f64,
+    started: bool,
+}
+
+struct DatumHandleGeom {
+    origin: Pos2,
+    tip: Pos2,
+    /// Optional arc polyline for `Angular` handles.
+    arc: Vec<Pos2>,
+    /// Optional second arrow tip along the tangent at `tip` for `Angular` handles.
+    arc_tangent_end: Option<Pos2>,
+}
+
+fn vec3_of(v: [f64; 3]) -> Vec3 {
+    Vec3::new(v[0], v[1], v[2])
+}
+
+fn angular_basis(axis: Vec3, ref_dir: Vec3) -> Option<(Vec3, Vec3, Vec3)> {
+    let a = axis.normalized()?;
+    let proj = ref_dir - a * ref_dir.dot(a);
+    let e1 = proj.normalized().or_else(|| a.any_perp().normalized())?;
+    let e2 = a.cross(e1).normalized()?;
+    Some((a, e1, e2))
+}
+
+fn datum_handle_geom(proj: &Proj, handle: &DatumHandle) -> Option<DatumHandleGeom> {
+    let origin = vec3_of(handle.origin);
+    let scale = mm_per_px(proj, origin)?;
+    let len = scale * DATUM_HANDLE_LEN_PX;
+    let a = proj.to_screen(origin)?;
+    match handle.kind {
+        DatumHandleKind::Linear { dir, .. } => {
+            let d = vec3_of(dir).normalized()?;
+            let b = proj.to_screen(origin + d * len)?;
+            Some(DatumHandleGeom { origin: a, tip: b, arc: Vec::new(), arc_tangent_end: None })
+        }
+        DatumHandleKind::Angular { axis, ref_dir, .. } => {
+            let (_a, e1, e2) = angular_basis(vec3_of(axis), vec3_of(ref_dir))?;
+            let tip_world = origin + e1 * len;
+            let b = proj.to_screen(tip_world)?;
+            let arc: Vec<Pos2> = (-24..=24)
+                .map(|k| (f64::from(k) / 24.0) * std::f64::consts::FRAC_PI_4)
+                .filter_map(|th| proj.to_screen(origin + (e1 * th.cos() + e2 * th.sin()) * len))
+                .collect();
+            let arc_tangent_end = proj.to_screen(tip_world + e2 * (len * 0.25));
+            Some(DatumHandleGeom { origin: a, tip: b, arc, arc_tangent_end })
+        }
+    }
+}
+
+fn datum_handle_hit(geom: &DatumHandleGeom, point: Pos2) -> bool {
+    if geom.tip.distance(point) < DATUM_HANDLE_TIP_HIT_PX
+        || geom.origin.distance(point) < 7.0
+        || seg_dist(point, geom.origin, geom.tip) < DATUM_HANDLE_HIT_PX
+    {
+        return true;
+    }
+    geom.arc.windows(2).any(|w| seg_dist(point, w[0], w[1]) < DATUM_HANDLE_HIT_PX)
+}
+
+/// Whether `point` is over the active datum handle. Uses the exact same
+/// [`Proj`] and geometry builder as [`show_datum_handle`].
+pub(crate) fn datum_handle_contains_pointer(
+    handle: &DatumHandle,
+    camera: &Camera,
+    rect: Rect,
+    shift: [f32; 2],
+    radius: f64,
+    point: Pos2,
+) -> bool {
+    let proj = Proj { camera: *camera, rect, radius, shift };
+    datum_handle_geom(&proj, handle).is_some_and(|geom| datum_handle_hit(&geom, point))
+}
+
+/// Draw a shared 1D datum handle and drive its drag / click-to-focus gesture.
+pub fn show_datum_handle(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    camera: &Camera,
+    shift: [f32; 2],
+    radius: f64,
+    handle: &mut DatumHandle,
+    state: &mut DatumHandleState,
+) -> GizmoUpdate {
+    let id =
+        egui::Id::new(("nodecraft-datum-handle", handle.node_id.as_str(), handle.field.as_str()));
+    if state.node_id.as_deref() != Some(handle.node_id.as_str())
+        || state.field.as_deref() != Some(handle.field.as_str())
+    {
+        if let (Some(prev_node), Some(prev_field)) = (state.node_id.take(), state.field.take()) {
+            let prev_id =
+                egui::Id::new(("nodecraft-datum-handle", prev_node.as_str(), prev_field.as_str()));
+            ui.data_mut(|data| data.remove::<DatumDragState>(prev_id));
+        }
+        ui.data_mut(|data| data.remove::<DatumDragState>(id));
+        state.node_id = Some(handle.node_id.clone());
+        state.field = Some(handle.field.clone());
+        state.start_value = None;
+        state.dragging = false;
+    }
+
+    let was_dragging = state.dragging;
+    let proj = Proj { camera: *camera, rect, radius, shift };
+    let Some(geom) = datum_handle_geom(&proj, handle) else {
+        state.dragging = false;
+        return GizmoUpdate { ended: was_dragging, ..GizmoUpdate::default() };
+    };
+
+    let drag_state: Option<DatumDragState> = ui.data(|d| d.get_temp(id));
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let hovered = drag_state.is_none()
+        && pointer
+            .filter(|_| ui.rect_contains_pointer(proj.rect))
+            .is_some_and(|p| datum_handle_hit(&geom, p));
+    let hot = drag_state.is_some() || hovered;
+
+    // Draw the interactive datum handle (crisp orange, brightened on hover/drag).
+    let painter = ui.painter().with_clip_rect(rect);
+    let col = if hot { Color32::from_rgb(255, 204, 92) } else { Color32::from_rgb(245, 166, 35) };
+    if geom.arc.len() >= 2 {
+        painter.add(Shape::line(
+            geom.arc.clone(),
+            Stroke::new(if hot { 2.5 } else { 1.75 }, col.gamma_multiply(0.85)),
+        ));
+    }
+    arrow(&painter, geom.origin, geom.tip, col, hot);
+    if let Some(tan_end) = geom.arc_tangent_end {
+        arrow(&painter, geom.tip, tan_end, col, hot);
+    }
+    painter.circle_filled(geom.origin, if hot { 4.5 } else { 3.5 }, col);
+
+    if hot {
+        ui.ctx().set_cursor_icon(if drag_state.is_some() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+    }
+
+    // Live readout pill while dragging.
+    if state.dragging {
+        let label = match handle.kind {
+            DatumHandleKind::Linear { unit, .. } => {
+                if unit.is_empty() {
+                    format!("{:.2}", handle.value)
+                } else {
+                    format!("{:.1} {unit}", handle.value)
+                }
+            }
+            DatumHandleKind::Angular { .. } => format!("{:.1}°", handle.value),
+        };
+        let font = egui::FontId::proportional(11.5);
+        let galley = painter.layout_no_wrap(label, font, Color32::from_gray(245));
+        let pad = vec2(6.0, 3.0);
+        let pill_pos = geom.tip + vec2(12.0, -galley.size().y * 0.5 - pad.y);
+        let pill_rect = Rect::from_min_size(pill_pos, galley.size() + pad * 2.0);
+        painter.rect(
+            pill_rect,
+            4.0,
+            Color32::from_rgba_unmultiplied(24, 24, 28, 220),
+            Stroke::new(1.0, col.gamma_multiply(0.75)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pill_rect.min + pad, galley, Color32::from_gray(245));
+    }
+
+    let pressed_on_handle = || -> Option<bool> {
+        let at = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    pos,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        })?;
+        let owned = ui.clip_rect().intersect(proj.rect).contains(at)
+            && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+        Some(owned && datum_handle_hit(&geom, at))
+    };
+    let single_frame_click = pressed_on_handle().unwrap_or(false);
+
+    let Some(p) = pointer else {
+        if drag_state.is_some() {
+            ui.data_mut(|d| d.remove::<DatumDragState>(id));
+        }
+        state.dragging = false;
+        let focus = (drag_state.is_none() && single_frame_click).then(|| handle.field.clone());
+        return GizmoUpdate { ended: was_dragging, focus, ..GizmoUpdate::default() };
+    };
+
+    let mut started = false;
+    let mut st = match drag_state {
+        Some(s) => s,
+        None => {
+            if !primary_pressed || !primary_down {
+                let focus = single_frame_click.then(|| handle.field.clone());
+                return GizmoUpdate { ended: was_dragging, focus, ..GizmoUpdate::default() };
+            }
+            if !hovered {
+                return GizmoUpdate { ended: was_dragging, ..GizmoUpdate::default() };
+            }
+            let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+            let origin = vec3_of(handle.origin);
+            let s = match handle.kind {
+                DatumHandleKind::Linear { dir, .. } => {
+                    let Some(axis) = vec3_of(dir).normalized() else {
+                        return GizmoUpdate::default();
+                    };
+                    let Some(t0) = along(&proj, from, origin, axis) else {
+                        return GizmoUpdate::default();
+                    };
+                    DatumDragState {
+                        origin,
+                        axis,
+                        e1: Vec3::ZERO,
+                        e2: Vec3::ZERO,
+                        t0,
+                        last_angle: 0.0,
+                        turned: 0.0,
+                        started: false,
+                    }
+                }
+                DatumHandleKind::Angular { axis, ref_dir, .. } => {
+                    let Some((a, e1, e2)) = angular_basis(vec3_of(axis), vec3_of(ref_dir)) else {
+                        return GizmoUpdate::default();
+                    };
+                    let Some(q) = on_plane(&proj, from, origin, a).map(|q| q - origin) else {
+                        return GizmoUpdate::default();
+                    };
+                    let last_angle = q.dot(e2).atan2(q.dot(e1));
+                    DatumDragState {
+                        origin,
+                        axis: a,
+                        e1,
+                        e2,
+                        t0: 0.0,
+                        last_angle,
+                        turned: 0.0,
+                        started: false,
+                    }
+                }
+            };
+            state.start_value = Some(handle.value);
+            s
+        }
+    };
+
+    let done = drag_state.is_some() && !primary_down;
+    if !st.started && !done && ui.input(|i| i.pointer.is_decidedly_dragging()) {
+        st.started = true;
+        started = true;
+    }
+
+    let p = if done {
+        ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    pos,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        })
+        .unwrap_or(p)
+    } else {
+        p
+    };
+
+    let clicked = done && ui.input(|i| i.pointer.primary_clicked());
+    let free = !ui.input(|i| snap_requested(i.modifiers));
+    let mut changes = Vec::new();
+    state.dragging = started || was_dragging;
+
+    if !started && was_dragging && !clicked {
+        let base = state.start_value.unwrap_or(handle.value);
+        let next_value = match handle.kind {
+            DatumHandleKind::Linear { snap_step, scale, clamp, .. } => {
+                let delta =
+                    along(&proj, p, st.origin, st.axis).map(|t| (t - st.t0) * scale).unwrap_or(0.0);
+                let val = base + snap(delta, snap_step, free);
+                match clamp {
+                    Some((lo, hi)) => val.clamp(lo, hi),
+                    None => val,
+                }
+            }
+            DatumHandleKind::Angular { snap_step_deg, .. } => {
+                if let Some(q) = on_plane(&proj, p, st.origin, st.axis).map(|q| q - st.origin) {
+                    let th = q.dot(st.e2).atan2(q.dot(st.e1));
+                    let mut d = th - st.last_angle;
+                    while d > std::f64::consts::PI {
+                        d -= std::f64::consts::TAU;
+                    }
+                    while d < -std::f64::consts::PI {
+                        d += std::f64::consts::TAU;
+                    }
+                    st.turned += d;
+                    st.last_angle = th;
+                }
+                let deg_delta = snap(st.turned.to_degrees(), snap_step_deg, free);
+                base + deg_delta
+            }
+        };
+        handle.value = next_value;
+        changes.push((handle.field.clone(), next_value));
+    }
+
+    if done {
+        ui.data_mut(|d| d.remove::<DatumDragState>(id));
+        state.start_value = None;
+        state.dragging = false;
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, st));
+    }
+
+    GizmoUpdate {
+        changes,
+        started,
+        dragging: state.dragging,
+        ended: done && was_dragging,
+        focus: clicked.then(|| handle.field.clone()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1380,5 +1784,144 @@ mod tests {
             update.changes
         );
         close(value(&update, "rz"), 30.0);
+    }
+
+    fn datum_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        handle: &mut DatumHandle,
+        state: &mut DatumHandleState,
+    ) -> GizmoUpdate {
+        let mut update = GizmoUpdate::default();
+        let input =
+            egui::RawInput { screen_rect: Some(screen_rect()), events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                update = show_datum_handle(
+                    ui,
+                    screen_rect(),
+                    &Camera::default(),
+                    [0.0, 0.0],
+                    100.0,
+                    handle,
+                    state,
+                );
+            });
+        });
+        output.textures_delta.clear();
+        update
+    }
+
+    #[test]
+    fn datum_handle_linear_drag_updates_offset_along_normal() {
+        let proj = test_proj();
+        let mut handle = DatumHandle {
+            node_id: "plane_1".into(),
+            field: "offset".into(),
+            origin: [0.0, 0.0, 0.0],
+            value: 10.0,
+            kind: DatumHandleKind::Linear {
+                dir: [0.0, 0.0, 1.0],
+                unit: "mm",
+                snap_step: 1.0,
+                scale: 1.0,
+                clamp: None,
+            },
+        };
+        let geom = datum_handle_geom(&proj, &handle).expect("datum handle projects");
+        assert!(datum_handle_contains_pointer(
+            &handle,
+            &Camera::default(),
+            screen_rect(),
+            [0.0, 0.0],
+            100.0,
+            geom.tip,
+        ));
+        let start = geom.tip;
+        let scale = mm_per_px(&proj, Vec3::ZERO).expect("scale");
+        let end_world = Vec3::Z * (scale * DATUM_HANDLE_LEN_PX + 15.0);
+        let end = proj.to_screen(end_world).expect("end projects");
+        let ctx = egui::Context::default();
+        let mut state = DatumHandleState::default();
+        let press = datum_frame(
+            &ctx,
+            vec![pointer_at(start), button_at(start, true)],
+            &mut handle,
+            &mut state,
+        );
+        assert!(!press.started);
+        let moved = datum_frame(&ctx, vec![pointer_at(end)], &mut handle, &mut state);
+        assert!(moved.started && moved.changes.is_empty());
+        let update = datum_frame(&ctx, vec![button_at(end, false)], &mut handle, &mut state);
+        assert!(update.ended);
+        assert_eq!(update.focus, None);
+        close(value(&update, "offset"), 25.0);
+    }
+
+    #[test]
+    fn datum_handle_angular_drag_updates_angle_in_degrees() {
+        let proj = test_proj();
+        let mut handle = DatumHandle {
+            node_id: "plane_2".into(),
+            field: "angle".into(),
+            origin: [0.0, 0.0, 0.0],
+            value: 0.0,
+            kind: DatumHandleKind::Angular {
+                axis: [0.0, 0.0, 1.0],
+                ref_dir: [1.0, 0.0, 0.0],
+                snap_step_deg: 5.0,
+            },
+        };
+        let geom = datum_handle_geom(&proj, &handle).expect("angular handle projects");
+        let scale = mm_per_px(&proj, Vec3::ZERO).expect("scale");
+        let len = scale * DATUM_HANDLE_LEN_PX;
+        let start = geom.tip;
+        let end_rad = 30.0_f64.to_radians();
+        let end = proj
+            .to_screen(Vec3::new(end_rad.cos() * len, end_rad.sin() * len, 0.0))
+            .expect("rotated tip projects");
+        let ctx = egui::Context::default();
+        let mut state = DatumHandleState::default();
+        let press = datum_frame(
+            &ctx,
+            vec![pointer_at(start), button_at(start, true)],
+            &mut handle,
+            &mut state,
+        );
+        assert!(!press.started);
+        let moved = datum_frame(&ctx, vec![pointer_at(end)], &mut handle, &mut state);
+        assert!(moved.started);
+        let update = datum_frame(&ctx, vec![button_at(end, false)], &mut handle, &mut state);
+        assert!(update.ended);
+        close(value(&update, "angle"), 30.0);
+    }
+
+    #[test]
+    fn datum_handle_click_without_drag_focuses_field() {
+        let proj = test_proj();
+        let mut handle = DatumHandle {
+            node_id: "plane_3".into(),
+            field: "offset".into(),
+            origin: [0.0, 0.0, 0.0],
+            value: 5.0,
+            kind: DatumHandleKind::Linear {
+                dir: [0.0, 0.0, 1.0],
+                unit: "mm",
+                snap_step: 1.0,
+                scale: 1.0,
+                clamp: None,
+            },
+        };
+        let geom = datum_handle_geom(&proj, &handle).expect("datum handle projects");
+        let ctx = egui::Context::default();
+        let mut state = DatumHandleState::default();
+        let update = datum_frame(
+            &ctx,
+            vec![pointer_at(geom.tip), button_at(geom.tip, true), button_at(geom.tip, false)],
+            &mut handle,
+            &mut state,
+        );
+        assert_eq!(update.focus.as_deref(), Some("offset"));
+        assert!(update.changes.is_empty());
     }
 }

@@ -42,6 +42,15 @@ impl BuiltinNode for Split {
         let plane_name = crate::contract_text("split", node.values, "plane").to_ascii_lowercase();
         let offset = crate::contract_number("split", node.values, "offset");
 
+        let mut merged_provenance =
+            crate::merge_provenances(source.bodies.iter().map(|b| b.provenance.as_slice()));
+        if let Some(tool) = &tool_part {
+            for body in &tool.bodies {
+                for id in &body.provenance {
+                    crate::push_provenance(&mut merged_provenance, id);
+                }
+            }
+        }
         let solids = source.realized_bodies()?;
         let tool_bodies = match tool_part {
             Some(part) => part.realized_bodies()?,
@@ -146,7 +155,7 @@ impl BuiltinNode for Split {
             .output
             .into_shapes()
             .ok_or_else(|| "Split task returned no shapes".to_owned())?;
-        Ok(Part::from_bodies(shapes))
+        Ok(Part::from_bodies(shapes).with_provenance(merged_provenance))
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

@@ -240,6 +240,7 @@ mod tests {
                 nodecraft_exact::BodyKey::new(1, 0),
                 Arc::new(brep),
             )],
+            datums: Vec::new(),
         }
     }
 
@@ -417,6 +418,8 @@ mod tests {
             placement: nodecraft_exact::Placement::identity(),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: std::sync::Arc::from(Vec::new()),
+            face_origins: std::sync::Arc::from(Vec::new()),
         };
         assert!(!gpu_plans_supported(&[instance]));
     }

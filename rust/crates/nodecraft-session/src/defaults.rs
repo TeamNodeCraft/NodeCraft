@@ -84,10 +84,10 @@ pub fn canonicalize_node(node: &mut GraphNode) {
                 .is_none_or(|points| points.len() < 2)
             {
                 node.values["points"] = json!([
-                    {"x": -80.0, "y": 0.0},
-                    {"x": -25.0, "y": 45.0},
-                    {"x": 25.0, "y": -45.0},
-                    {"x": 80.0, "y": 0.0}
+                    {"x": -80.0, "y": 0.0, "z": 0.0},
+                    {"x": -25.0, "y": 45.0, "z": 0.0},
+                    {"x": 25.0, "y": -45.0, "z": 0.0},
+                    {"x": 80.0, "y": 0.0, "z": 0.0}
                 ]);
             }
             if node

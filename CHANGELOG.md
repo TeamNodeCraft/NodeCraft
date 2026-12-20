@@ -20,6 +20,10 @@
 - Removed the dead-code set left by earlier refactors and applied workspace-wide
   unused-import/mut cleanups. `cargo check --workspace --all-targets` and the
   release app build are warning-free.
+- Added `Pipe` node and `Sweep` auto-align profile in `nodecraft-engine`; includes
+  a temporary parallel-transport (Bishop-frame) `loft_on_planes` fallback in
+  `sweep.rs` whenever `scx_make::sweep` reports `procedural_sweep` (tracked for
+  removal once upstream `scx` implements `procedural_sweep`).
 
 ### Inspector
 

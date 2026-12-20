@@ -31,8 +31,24 @@ impl BuiltinNode for Axis {
     }
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        let mode = contract_text("axis", node.values, "mode").to_ascii_lowercase();
-        let axis_name = contract_text("axis", node.values, "axis").to_ascii_lowercase();
+        let mode = node
+            .values
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| contract_text("axis", node.values, "mode").to_ascii_lowercase());
+        // Legacy `axis`, `angle`, and `axialOffset` values remain honoured for
+        // older documents; new graphs use `Plane` + `Transform` for world/normal axes.
+        let axis_name = node
+            .values
+            .get("axis")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("z")
+            .to_ascii_lowercase();
         let origin = [
             contract_number("axis", node.values, "originX"),
             contract_number("axis", node.values, "originY"),
@@ -43,8 +59,10 @@ impl BuiltinNode for Axis {
             contract_number("axis", node.values, "pointBY"),
             contract_number("axis", node.values, "pointBZ"),
         ];
-        let angle = contract_number("axis", node.values, "angle");
-        let axial_offset = contract_number("axis", node.values, "axialOffset");
+        let legacy_number =
+            |key: &str| node.values.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let angle = legacy_number("angle");
+        let axial_offset = legacy_number("axialOffset");
         let flip = contract_bool("axis", node.values, "flip");
 
         let shape_part = ctx.input_part(&["shape"])?;

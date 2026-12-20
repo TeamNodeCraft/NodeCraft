@@ -585,7 +585,7 @@ pub(crate) struct ObjectUniforms {
     shadow_params: [f32; 4],
     // xyz = normalized STUDIO_KEY_LIGHT_DIR, w = STUDIO_KEY_LIGHT_INTENSITY.
     key_light: [f32; 4],
-    // x = direct_intensity, y = ambient_intensity, z = IBL_MAX_MIP, w = unused.
+    // x = direct_intensity, y = ambient_intensity, z = IBL_MAX_MIP, w = override_look_material (1/0).
     light_params: [f32; 4],
     // Section clip plane `[nx, ny, nz, d]`; zero disables clipping.
     clip_plane: [f32; 4],
@@ -1036,8 +1036,9 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
     }
 
     let base = decode_srgb(in.colour);
-    let roughness = clamp(select(u.params.z, in.material.y, in.material.w > 0.5), 0.045, 1.0);
-    let metallic = clamp(select(u.params.w, in.material.z, in.material.w > 0.5), 0.0, 1.0);
+    let use_instance_mat = in.material.w > 0.5 && u.light_params.w < 0.5;
+    let roughness = clamp(select(u.params.z, in.material.y, use_instance_mat), 0.045, 1.0);
+    let metallic = clamp(select(u.params.w, in.material.z, use_instance_mat), 0.0, 1.0);
     let nv = max(dot(n, v), 1.0e-4);
     let f0 = mix(vec3<f32>(0.04), base, metallic);
 
@@ -3943,7 +3944,7 @@ impl GpuViewport {
     /// Replace only the displayed object geometry with a coarser LOD. Edges and
     /// the backdrop scene stay on the full display mesh, as does picking.
     pub fn set_lod_mesh(&mut self, mesh: &CraftMesh) {
-        let colour = [0.17, 0.18, 0.195];
+        let colour = DEFAULT_FACE_COLOUR;
         let faces = ObjectFaceIds::from_mesh(mesh);
         let geometry = smoothed_object_mesh(mesh, colour, &faces)
             .or_else(|| flat_object_mesh(mesh, colour, &faces))
@@ -4436,7 +4437,7 @@ impl GpuViewport {
                 view.direct_intensity,
                 view.ambient_intensity,
                 crate::gpu_ibl::IBL_MAX_MIP,
-                0.0,
+                if view.ignore_look_colors || view.override_material { 1.0 } else { 0.0 },
             ],
             clip_plane,
         };
@@ -6397,6 +6398,8 @@ mod tests {
             ),
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         plan.set_plans(
             vec![instance(red, -25.0), instance(green, 0.0), instance(Vec::new(), 25.0)],
@@ -6494,6 +6497,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             true,
             None,
@@ -6547,6 +6552,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             None,
             true,
@@ -6585,6 +6592,8 @@ mod tests {
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes: std::sync::Arc::from(Vec::new()),
+            provenance: Default::default(),
+            face_origins: Default::default(),
         };
         let four = || shared_plan_placements().into_iter().map(instance).collect::<Vec<_>>();
         if immediate {
@@ -7022,6 +7031,8 @@ mod tests {
                 placement: nodecraft_display::Placement::identity(),
                 edge_ids: std::sync::Arc::from(Vec::new()),
                 edge_classes: std::sync::Arc::from(Vec::new()),
+                provenance: Default::default(),
+                face_origins: Default::default(),
             }],
             true,
             None,
@@ -7478,6 +7489,8 @@ mod tests {
             placement,
             edge_ids: std::sync::Arc::from(Vec::new()),
             edge_classes,
+            provenance: Default::default(),
+            face_origins: Default::default(),
         }
     }
 

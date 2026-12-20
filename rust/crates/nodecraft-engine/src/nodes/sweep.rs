@@ -1,11 +1,13 @@
 //! Sweep: sweep a sketch profile along a path curve.
 
+use nodecraft_solidcore::scx_num::budget::Budget;
 use nodecraft_solidcore::scx_num::vector3d::{Point3, UnitVec3, Vec3};
+use nodecraft_solidcore::scx_paths::{self, PathPiece, PathSeg, PointPath};
 use nodecraft_solidcore::{Brep, SolidBody, scx_make};
 
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
 use crate::sketch::CurveKind;
-use crate::{Part, RequestIndex, SketchOutput, contract_number, contract_text};
+use crate::{Part, RequestIndex, SketchOutput, contract_bool, contract_number, contract_text};
 
 use super::{BuiltinNode, NodeView, PartEval};
 
@@ -26,6 +28,7 @@ impl BuiltinNode for Sweep {
             .ok_or_else(|| format!("Sweep {}: requires a connected path sketch.", node.id))?;
 
         let orientation_name = contract_text("sweep", node.values, "orientation");
+        let align_profile = contract_bool("sweep", node.values, "alignProfile");
         let twist_deg = contract_number("sweep", node.values, "twist");
         let end_scale = contract_number("sweep", node.values, "endScale");
 
@@ -49,7 +52,7 @@ impl BuiltinNode for Sweep {
         let shape = scx_make::Shape { orientation, twist: twist_deg.to_radians(), end_scale };
 
         let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
-            let body = sweep_sketches(kernel, &profile, &path, shape)?;
+            let body = sweep_sketches(kernel, &profile, &path, shape, align_profile)?;
             Ok(TaskResult::from(NodeOutput::Shape(body)))
         }))?;
         if !result.warnings.is_empty() {
@@ -70,6 +73,73 @@ impl BuiltinNode for Sweep {
 
     fn suppression_source(&self, node: NodeView<'_>, index: &RequestIndex<'_>) -> Option<String> {
         index.first_incoming_any(node.id, &["profile", "shape"]).map(|link| link.from.clone())
+    }
+
+    fn body_layout(
+        &self,
+        node: NodeView<'_>,
+        _inputs: &[(&str, Vec<String>)],
+    ) -> Option<Vec<String>> {
+        Some(vec![node.id.to_owned()])
+    }
+}
+
+/// Registered for the `pipe` contract id. Sweeps a solid or hollow circular
+/// cross-section directly along any path curve (`Sketch`, `Spline`, `Helix`)
+/// without requiring a separate profile sketch or construction plane.
+pub(crate) struct Pipe;
+
+impl BuiltinNode for Pipe {
+    fn node_types(&self) -> &'static [&'static str] {
+        &["pipe"]
+    }
+
+    fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
+        let path = ctx
+            .input_sketch("path")?
+            .ok_or_else(|| format!("Pipe {}: requires a connected path curve.", node.id))?;
+        let diameter = contract_number("pipe", node.values, "diameter");
+        let wall = contract_number("pipe", node.values, "wallThickness");
+        let end_scale = contract_number("pipe", node.values, "endScale");
+
+        if !diameter.is_finite() || diameter <= 1.0e-6 {
+            return Err("Pipe diameter must be positive and finite.".into());
+        }
+        if !wall.is_finite() || wall < 0.0 {
+            return Err("Pipe wall thickness must be non-negative and finite.".into());
+        }
+        let min_diameter = diameter * end_scale.min(1.0);
+        if wall > 0.0 && wall * 2.0 >= min_diameter - 1.0e-6 {
+            return Err(format!(
+                "Pipe wall thickness ({wall}) must be less than half the minimum diameter ({min_diameter:.3})."
+            ));
+        }
+        if !end_scale.is_finite() || end_scale <= 0.0 {
+            return Err("Pipe end scale must be positive and finite.".into());
+        }
+
+        let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
+            let body = pipe_along_path(kernel, &path, diameter * 0.5, wall, end_scale)?;
+            Ok(TaskResult::from(NodeOutput::Shape(body)))
+        }))?;
+        if !result.warnings.is_empty() {
+            ctx.warn(result.warnings);
+        }
+        let body =
+            result.output.into_shape().ok_or_else(|| "Pipe task returned no shape".to_owned())?;
+        Ok(Part::from_bodies([body]))
+    }
+
+    fn export_terminal(&self) -> bool {
+        true
+    }
+
+    fn exact_weight(&self, _node: NodeView<'_>) -> usize {
+        4
+    }
+
+    fn suppression_source(&self, node: NodeView<'_>, index: &RequestIndex<'_>) -> Option<String> {
+        index.first_incoming_any(node.id, &["path", "shape"]).map(|link| link.from.clone())
     }
 
     fn body_layout(
@@ -309,26 +379,620 @@ fn chain_pieces(pieces: Vec<scx_make::Piece>) -> Vec<scx_make::Piece> {
     ordered
 }
 
+fn sample_piece_points(piece: &scx_make::Piece, out: &mut Vec<Point3>) {
+    let push_pt = |out: &mut Vec<Point3>, p: Point3| {
+        if out.last().is_none_or(|prev| (*prev - p).length() > 1.0e-5) {
+            out.push(p);
+        }
+    };
+    match *piece {
+        scx_make::Piece::Line { from, to } => {
+            push_pt(out, from);
+            push_pt(out, to);
+        }
+        scx_make::Piece::Arc { centre, axis, start, angle } => {
+            let steps =
+                ((angle.abs() / (std::f64::consts::PI / 12.0)).ceil() as usize).clamp(4, 48);
+            for i in 0..=steps {
+                let t = i as f64 / steps as f64;
+                push_pt(out, rotate_about(start, centre, axis, angle * t));
+            }
+        }
+        scx_make::Piece::Helix { centre, axis, start, angle, rise } => {
+            let steps =
+                ((angle.abs() / (std::f64::consts::PI / 12.0)).ceil() as usize).clamp(8, 96);
+            for i in 0..=steps {
+                let t = i as f64 / steps as f64;
+                let p = rotate_about(start, centre, axis, angle * t) + axis.as_vec() * (rise * t);
+                push_pt(out, p);
+            }
+        }
+    }
+}
+
+/// Resample a 3D polyline to at most `max_stations` arc-length-spaced points,
+/// always preserving endpoints and keeping at least 2 stations.
+fn resample_polyline(pts: &[Point3], max_stations: usize) -> Vec<Point3> {
+    if pts.len() <= max_stations {
+        return pts.to_vec();
+    }
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0_f64);
+    for pair in pts.windows(2) {
+        cum.push(cum.last().copied().unwrap_or(0.0) + (pair[1] - pair[0]).length());
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total <= 1.0e-7 {
+        return vec![pts[0], *pts.last().unwrap()];
+    }
+    let count = max_stations.max(2);
+    let mut out = Vec::with_capacity(count);
+    let mut seg = 0usize;
+    for i in 0..count {
+        let target = total * (i as f64 / (count - 1) as f64);
+        while seg + 1 < cum.len() - 1 && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let seg_len = (cum[seg + 1] - cum[seg]).max(1.0e-12);
+        let u = ((target - cum[seg]) / seg_len).clamp(0.0, 1.0);
+        out.push(pts[seg] + (pts[seg + 1] - pts[seg]) * u);
+    }
+    out
+}
+
+/// Compute smooth parallel-transport (Bishop) frames along `pts` with `+Z`
+/// aligned to the curve tangent and minimal twist across 3D bends.
+///
+/// NOTE (upstream `scx` debt): rotation-minimizing / parallel-transport
+/// sweeping belongs in `scx` (`scx-make` / `procedural_sweep` surface kind),
+/// not in `nodecraft-engine`. This helper and [`loft_pipe_fallback`] exist only
+/// as a temporary fallback when `scx_make::sweep` returns
+/// `"this needs the procedural_sweep surface kind, not built yet"` (e.g. 3D
+/// splines, tapered arcs, or twisted curved sweeps). Both `Pipe` and `Sweep`
+/// always attempt `scx_make::sweep` first; remove this fallback once `scx`
+/// implements `procedural_sweep` and the pin is updated.
+fn parallel_transport_frames(
+    pts: &[Point3],
+    twist_rad: f64,
+) -> Result<Vec<(nodecraft_solidcore::scx_num::frame::Frame, f64)>, String> {
+    use nodecraft_solidcore::scx_num::frame::Frame;
+    if pts.len() < 2 {
+        return Err("Path needs at least 2 distinct points.".to_owned());
+    }
+    let n = pts.len();
+    let mut tangents = Vec::with_capacity(n);
+    for i in 0..n {
+        let raw = if i == 0 {
+            pts[1] - pts[0]
+        } else if i + 1 == n {
+            pts[n - 1] - pts[n - 2]
+        } else {
+            let a = (pts[i] - pts[i - 1])
+                .normalized()
+                .map(|u| u.as_vec())
+                .unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+            let b = (pts[i + 1] - pts[i])
+                .normalized()
+                .map(|u| u.as_vec())
+                .unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+            let sum = a + b;
+            if sum.length() > 1.0e-7 { sum } else { pts[i + 1] - pts[i - 1] }
+        };
+        let t =
+            raw.normalized().ok_or_else(|| "Path has a degenerate segment.".to_owned())?.as_vec();
+        tangents.push(t);
+    }
+
+    let mut cum = Vec::with_capacity(n);
+    cum.push(0.0_f64);
+    for pair in pts.windows(2) {
+        cum.push(cum.last().copied().unwrap_or(0.0) + (pair[1] - pair[0]).length());
+    }
+    let total = (*cum.last().unwrap_or(&1.0)).max(1.0e-9);
+
+    let t0 = tangents[0];
+    let ref_up = if t0.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let mut x_axis = ref_up
+        .cross(t0)
+        .normalized()
+        .ok_or_else(|| "Path start frame is degenerate.".to_owned())?
+        .as_vec();
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let ti = tangents[i];
+        if i > 0 {
+            let t_prev = tangents[i - 1];
+            let axis = t_prev.cross(ti);
+            let sin_a = axis.length();
+            let cos_a = t_prev.dot(ti).clamp(-1.0, 1.0);
+            if sin_a > 1.0e-8 {
+                let k = axis * (1.0 / sin_a);
+                let angle = sin_a.atan2(cos_a);
+                x_axis = x_axis * angle.cos()
+                    + k.cross(x_axis) * angle.sin()
+                    + k * (k.dot(x_axis) * (1.0 - angle.cos()));
+            }
+            // Re-orthogonalize against ti.
+            x_axis = (x_axis - ti * x_axis.dot(ti))
+                .normalized()
+                .ok_or_else(|| "Path transport frame became degenerate.".to_owned())?
+                .as_vec();
+        }
+        let u = cum[i] / total;
+        let x_twisted = if twist_rad.abs() > 1.0e-9 {
+            let a = twist_rad * u;
+            let y_axis = ti.cross(x_axis);
+            x_axis * a.cos() + y_axis * a.sin()
+        } else {
+            x_axis
+        };
+        let frame = Frame::new(pts[i], ti, x_twisted)
+            .ok_or_else(|| "Path station frame is degenerate.".to_owned())?;
+        out.push((frame, u));
+    }
+    Ok(out)
+}
+
+/// Evaluate a smooth rotation-minimizing [`nodecraft_exact::DatumPlane`] at
+/// normalized arc-length `fraction ∈ [0, 1]` along a sketch/spline/helix path,
+/// with `normal` aligned to the path tangent. Also returns the total path
+/// arc length in mm.
+pub(crate) fn path_frame_at(
+    path: &SketchOutput,
+    fraction: f64,
+) -> Result<(nodecraft_exact::DatumPlane, f64), String> {
+    let pieces = sketch_to_pieces(path)?;
+    let mut raw_pts = Vec::new();
+    for piece in &pieces {
+        sample_piece_points(piece, &mut raw_pts);
+    }
+    let pts = resample_polyline(&raw_pts, 128);
+    let total_len: f64 = pts.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+    if total_len <= 1.0e-7 {
+        return Err("Plane on Path: path has zero length.".to_owned());
+    }
+    let stations = parallel_transport_frames(&pts, 0.0)?;
+    let target = fraction.clamp(0.0, 1.0);
+    let mut idx = 0usize;
+    while idx + 1 < stations.len() - 1 && stations[idx + 1].1 < target {
+        idx += 1;
+    }
+    let (f0, u0) = stations[idx];
+    let (f1, u1) = stations[(idx + 1).min(stations.len() - 1)];
+    let span = (u1 - u0).max(1.0e-12);
+    let alpha = ((target - u0) / span).clamp(0.0, 1.0);
+    let origin = f0.origin() + (f1.origin() - f0.origin()) * alpha;
+    let normal = (f0.z().as_vec() * (1.0 - alpha) + f1.z().as_vec() * alpha)
+        .normalized()
+        .unwrap_or(f0.z())
+        .as_vec();
+    let x_raw = f0.x().as_vec() * (1.0 - alpha) + f1.x().as_vec() * alpha;
+    let x = (x_raw - normal * x_raw.dot(normal)).normalized().unwrap_or(f0.x()).as_vec();
+    let y = normal.cross(x);
+    let plane = nodecraft_exact::DatumPlane {
+        origin: [origin.x, origin.y, origin.z],
+        normal: [normal.x, normal.y, normal.z],
+        x: [x.x, x.y, x.z],
+        y: [y.x, y.y, y.z],
+    };
+    Ok((plane, total_len))
+}
+
+fn station_affine(
+    frame: nodecraft_solidcore::scx_num::frame::Frame,
+    scale: f64,
+) -> nodecraft_solidcore::scx_num::math::Affine {
+    nodecraft_solidcore::scx_num::math::Affine::from_axes(
+        frame.x().as_vec() * scale,
+        frame.y().as_vec() * scale,
+        frame.z().as_vec(),
+        frame.origin(),
+    )
+}
+
+fn unit_circle_seg() -> scx_profile::Seg2 {
+    scx_profile::Seg2::Arc {
+        centre: nodecraft_solidcore::scx_num::vector2d::Point2::new(0.0, 0.0),
+        radius: 1.0,
+        start: 0.0,
+        sweep: std::f64::consts::TAU,
+    }
+}
+
+fn loft_pipe_fallback(
+    kernel: &mut crate::kernel_pool::Kernel,
+    pieces: &[scx_make::Piece],
+    outer_radius: f64,
+    wall_thickness: f64,
+    end_scale: f64,
+) -> Result<SolidBody, String> {
+    let mut raw = Vec::new();
+    for piece in pieces {
+        sample_piece_points(piece, &mut raw);
+    }
+    let pts = resample_polyline(&raw, 28);
+    let frames = parallel_transport_frames(&pts, 0.0)?;
+    let unit_circle = [unit_circle_seg()];
+
+    let outer_stations: Vec<_> = frames
+        .iter()
+        .map(|&(frame, t)| {
+            let r = (outer_radius * (1.0 + (end_scale - 1.0) * t)).max(1.0e-4);
+            station_affine(frame, r)
+        })
+        .collect();
+    let outer_brep = crate::scx_ops::sweep_profile_stations(kernel, &unit_circle, &outer_stations)
+        .map_err(|error| format!("Pipe sweep: {error}"))?;
+    let outer_body = SolidBody::new(outer_brep);
+
+    if wall_thickness <= 1.0e-6 {
+        return Ok(outer_body);
+    }
+
+    // Extend inner bore slightly past both ends so the subtraction cleanly opens both ends.
+    let mut inner_pts = pts.clone();
+    if inner_pts.len() >= 2 {
+        let ext = (outer_radius * 0.25).clamp(0.25, 2.0);
+        if let Some(d0) = (inner_pts[1] - inner_pts[0]).normalized() {
+            inner_pts[0] = inner_pts[0] - d0.as_vec() * ext;
+        }
+        let last = inner_pts.len() - 1;
+        if let Some(d1) = (inner_pts[last] - inner_pts[last - 1]).normalized() {
+            inner_pts[last] = inner_pts[last] + d1.as_vec() * ext;
+        }
+    }
+    let inner_frames = parallel_transport_frames(&inner_pts, 0.0)?;
+    let inner_stations: Vec<_> = inner_frames
+        .iter()
+        .map(|&(frame, t)| {
+            let r_out = outer_radius * (1.0 + (end_scale - 1.0) * t);
+            // Keep wall thickness uniform along tapered pipes instead of scaling it by `end_scale`.
+            let r_in = (r_out - wall_thickness).max(1.0e-4);
+            station_affine(frame, r_in)
+        })
+        .collect();
+    let inner_brep = crate::scx_ops::sweep_profile_stations(kernel, &unit_circle, &inner_stations)
+        .map_err(|error| format!("Pipe inner sweep: {error}"))?;
+    let inner_body = SolidBody::new(inner_brep);
+
+    crate::scx_ops::boolean_outcome(
+        kernel,
+        &outer_body,
+        &inner_body,
+        nodecraft_solidcore::scx_boolean::BooleanOp::Subtract,
+    )
+    .map_err(|error| format!("Pipe hollow cut: {error}"))?
+    .ok_or_else(|| "Pipe hollow cut produced an empty solid.".to_owned())
+}
+
+fn sweep_region_stations(
+    kernel: &mut crate::kernel_pool::Kernel,
+    region: &scx_profile::Region2,
+    pieces: &[scx_make::Piece],
+    shape: scx_make::Shape,
+) -> Result<SolidBody, String> {
+    let mut raw = Vec::new();
+    for piece in pieces {
+        sample_piece_points(piece, &mut raw);
+    }
+    let pts = resample_polyline(&raw, 28);
+    let frames = parallel_transport_frames(&pts, shape.twist)?;
+    let stations: Vec<_> = frames
+        .iter()
+        .map(|&(frame, t)| {
+            let scale = (1.0 + (shape.end_scale - 1.0) * t).max(1.0e-4);
+            station_affine(frame, scale)
+        })
+        .collect();
+    let outer_brep = crate::scx_ops::sweep_profile_stations(kernel, &region.outer.segs, &stations)
+        .map_err(|err| format!("Sweep stations: {err}"))?;
+    let mut body = SolidBody::new(outer_brep);
+
+    if region.holes.is_empty() {
+        return Ok(body);
+    }
+
+    // Extend hole paths slightly past both ends so boolean subtraction cleanly opens both caps.
+    let mut hole_pts = pts;
+    if hole_pts.len() >= 2 {
+        let ext = 1.0_f64;
+        if let Some(d0) = (hole_pts[1] - hole_pts[0]).normalized() {
+            hole_pts[0] = hole_pts[0] - d0.as_vec() * ext;
+        }
+        let last = hole_pts.len() - 1;
+        if let Some(d1) = (hole_pts[last] - hole_pts[last - 1]).normalized() {
+            hole_pts[last] = hole_pts[last] + d1.as_vec() * ext;
+        }
+    }
+    let hole_frames = parallel_transport_frames(&hole_pts, shape.twist)?;
+    let hole_stations: Vec<_> = hole_frames
+        .iter()
+        .map(|&(frame, t)| {
+            let scale = (1.0 + (shape.end_scale - 1.0) * t).max(1.0e-4);
+            station_affine(frame, scale)
+        })
+        .collect();
+    for hole in &region.holes {
+        let hole_brep = crate::scx_ops::sweep_profile_stations(kernel, &hole.segs, &hole_stations)
+            .map_err(|err| format!("Sweep hole stations: {err}"))?;
+        let hole_body = SolidBody::new(hole_brep);
+        body = crate::scx_ops::boolean_outcome(
+            kernel,
+            &body,
+            &hole_body,
+            nodecraft_solidcore::scx_boolean::BooleanOp::Subtract,
+        )
+        .map_err(|err| format!("Sweep hollow cut: {err}"))?
+        .ok_or_else(|| "Sweep hollow cut produced an empty solid.".to_owned())?;
+    }
+    Ok(body)
+}
+
+/// Push `fit` as an exact `PathSeg::Line` when it has 2 points or all points
+/// are collinear, otherwise as `PathPiece::Spline`.
+///
+/// `scx_paths::sweep_point_path` treats any `PointPath` whose `segs()` contain
+/// no `PathSeg::Bezier` spans as an exact analytic path and calls
+/// `PointPath::pieces()`, which refuses `PathPiece::Spline` with
+/// `PathCause::Spline`. Emitting collinear / 2-point splines as `PathSeg::Line`
+/// both satisfies that invariant and gives exact cylindrical walls.
+fn push_spline_or_line(fit: Vec<Point3>, pieces: &mut Vec<PathPiece>) {
+    if fit.len() < 2 {
+        return;
+    }
+    let a = fit[0];
+    let b = *fit.last().expect("fit has at least 2 points");
+    let chord = b - a;
+    let len = chord.length();
+    if len <= 1.0e-7 {
+        return;
+    }
+    let is_collinear = fit.len() == 2 || {
+        let dir = chord * (1.0 / len);
+        let tol = (1.0e-6 * len).max(1.0e-7);
+        fit[1..fit.len() - 1].iter().all(|&p| {
+            let v = p - a;
+            let perp = v - dir * v.dot(dir);
+            perp.length() <= tol
+        })
+    };
+    if is_collinear {
+        pieces.push(PathPiece::Segs(vec![PathSeg::Line { a, b }]));
+    } else {
+        pieces.push(PathPiece::Spline { fit, reversed: false });
+    }
+}
+
+fn sketch_to_point_path(path: &SketchOutput) -> Result<PointPath, String> {
+    if let Some(pts) = path.path_3d_world() {
+        let pts3: Vec<Point3> = pts.into_iter().map(pt3).collect();
+        if pts3.len() < 2 {
+            return Err("Path curve contains fewer than two points.".into());
+        }
+        let fit = resample_polyline(&pts3, 32);
+        let mut pieces = Vec::new();
+        push_spline_or_line(fit, &mut pieces);
+        if pieces.is_empty() {
+            return Err("Path curve contains no geometry.".into());
+        }
+        return Ok(PointPath { pieces });
+    }
+
+    let arc_axis = sketch_arc_axis(path);
+    let mut pieces: Vec<PathPiece> = Vec::new();
+    let mut seg_buf: Vec<PathSeg> = Vec::new();
+    let flush_segs = |seg_buf: &mut Vec<PathSeg>, pieces: &mut Vec<PathPiece>| {
+        if !seg_buf.is_empty() {
+            pieces.push(PathPiece::Segs(std::mem::take(seg_buf)));
+        }
+    };
+
+    for (index, curve) in path.sketch.curves.iter().enumerate() {
+        if curve.construction || curve.centerline {
+            continue;
+        }
+        match &curve.kind {
+            CurveKind::Line { a, b } => {
+                let (Some(pa), Some(pb)) = (path.sketch.point(*a), path.sketch.point(*b)) else {
+                    continue;
+                };
+                let from = pt3(path.point(pa.x, pa.y));
+                let to = pt3(path.point(pb.x, pb.y));
+                if (to - from).length() > 1.0e-7 {
+                    seg_buf.push(PathSeg::Line { a: from, b: to });
+                }
+            }
+            CurveKind::Arc { c, a, b } => {
+                if let (Some(axis), Some(pc), Some(pa), Some(pb)) =
+                    (arc_axis, path.sketch.point(*c), path.sketch.point(*a), path.sketch.point(*b))
+                {
+                    let a_ang = (pa.y - pc.y).atan2(pa.x - pc.x);
+                    let b_ang = (pb.y - pc.y).atan2(pb.x - pc.x);
+                    let mut angle = b_ang - a_ang;
+                    if angle <= 0.0 {
+                        angle += std::f64::consts::TAU;
+                    }
+                    let centre = pt3(path.point(pc.x, pc.y));
+                    let start = pt3(path.point(pa.x, pa.y));
+                    if (start - centre).length() > 1.0e-7 && angle.abs() > 1.0e-7 {
+                        seg_buf.push(PathSeg::Arc { a: start, centre, axis: axis.as_vec(), angle });
+                    }
+                } else {
+                    flush_segs(&mut seg_buf, &mut pieces);
+                    let pts: Vec<Point3> = path
+                        .sketch
+                        .polyline(index)
+                        .into_iter()
+                        .map(|p| pt3(path.point(p.x, p.y)))
+                        .collect();
+                    if pts.len() >= 2 {
+                        push_spline_or_line(resample_polyline(&pts, 32), &mut pieces);
+                    }
+                }
+            }
+            CurveKind::Circle { c, r } => {
+                if let (Some(axis), Some(pc)) = (arc_axis, path.sketch.point(*c)) {
+                    if *r > 1.0e-7 {
+                        let centre = pt3(path.point(pc.x, pc.y));
+                        let start = pt3(path.point(pc.x + *r, pc.y));
+                        seg_buf.push(PathSeg::Arc {
+                            a: start,
+                            centre,
+                            axis: axis.as_vec(),
+                            angle: std::f64::consts::TAU,
+                        });
+                    }
+                }
+            }
+            CurveKind::Spline { pts, control, periodic, .. } => {
+                flush_segs(&mut seg_buf, &mut pieces);
+                if !control && !periodic && pts.len() >= 2 {
+                    let fit: Vec<Point3> = pts
+                        .iter()
+                        .filter_map(|id| path.sketch.point(*id))
+                        .map(|p| pt3(path.point(p.x, p.y)))
+                        .collect();
+                    push_spline_or_line(fit, &mut pieces);
+                } else {
+                    let poly: Vec<Point3> = path
+                        .sketch
+                        .polyline(index)
+                        .into_iter()
+                        .map(|p| pt3(path.point(p.x, p.y)))
+                        .collect();
+                    if poly.len() >= 2 {
+                        push_spline_or_line(resample_polyline(&poly, 32), &mut pieces);
+                    }
+                }
+            }
+            _ => {
+                flush_segs(&mut seg_buf, &mut pieces);
+                let poly: Vec<Point3> = path
+                    .sketch
+                    .polyline(index)
+                    .into_iter()
+                    .map(|p| pt3(path.point(p.x, p.y)))
+                    .collect();
+                if poly.len() >= 2 {
+                    push_spline_or_line(resample_polyline(&poly, 32), &mut pieces);
+                }
+            }
+        }
+    }
+    flush_segs(&mut seg_buf, &mut pieces);
+    if pieces.is_empty() {
+        return Err("Sweep path sketch contains no curve geometry.".into());
+    }
+    Ok(PointPath { pieces })
+}
+
+fn point_path_start_frame(
+    point_path: &PointPath,
+) -> Result<nodecraft_solidcore::scx_num::frame::Frame, String> {
+    use nodecraft_solidcore::scx_num::frame::Frame;
+    let segs = point_path.segs().map_err(|e| format!("Path segs: {e:?}"))?;
+    let (origin, tangent) =
+        scx_paths::along_segs(&segs, 0.0).map_err(|e| format!("Path start: {e:?}"))?;
+    let z = tangent.normalized().ok_or_else(|| "Path start tangent is degenerate.".to_owned())?;
+    let ref_up =
+        if z.as_vec().z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+    let x = ref_up
+        .cross(z.as_vec())
+        .normalized()
+        .ok_or_else(|| "Path start frame is degenerate.".to_owned())?;
+    Frame::new(origin, z.as_vec(), x.as_vec())
+        .ok_or_else(|| "Path start frame is degenerate.".to_owned())
+}
+
+fn pipe_along_path(
+    kernel: &mut crate::kernel_pool::Kernel,
+    path: &SketchOutput,
+    outer_radius: f64,
+    wall_thickness: f64,
+    end_scale: f64,
+) -> Result<SolidBody, String> {
+    // Tapered hollow pipes preserve uniform wall thickness along the path
+    // (`r_in(s) = r_out(s) - wall_thickness`) until `scx_paths::pipe` lands.
+    if wall_thickness > 1.0e-6 && (end_scale - 1.0).abs() > 1.0e-6 {
+        let pieces = sketch_to_pieces(path)?;
+        return loft_pipe_fallback(kernel, &pieces, outer_radius, wall_thickness, end_scale);
+    }
+
+    let point_path = sketch_to_point_path(path)?;
+    let frame = point_path_start_frame(&point_path)?;
+
+    let mut sketch = crate::sketch::Sketch::new();
+    let c = sketch
+        .add_point(crate::sketch::Vec2::new(0.0, 0.0), None)
+        .map_err(|e| format!("Pipe center: {e}"))?;
+    sketch
+        .add_curve(CurveKind::Circle { c, r: outer_radius }, None)
+        .map_err(|e| format!("Pipe outer circle: {e}"))?;
+    if wall_thickness > 1.0e-6 {
+        let inner_radius = outer_radius - wall_thickness;
+        sketch
+            .add_curve(CurveKind::Circle { c, r: inner_radius }, None)
+            .map_err(|e| format!("Pipe inner circle: {e}"))?;
+    }
+    let profile = SketchOutput::new(sketch);
+    let geometry = profile.record_geometry()?;
+    let region = crate::record_region_to_scx(&geometry.region)?;
+
+    let shape = scx_make::Shape {
+        orientation: scx_make::Orientation::Perpendicular,
+        twist: 0.0,
+        end_scale,
+    };
+    let path_frame = scx_make::PathFrame::Shaped(shape);
+
+    let mut budget = Budget::unlimited();
+    let made = kernel
+        .with_cx(|cx| {
+            scx_paths::sweep_point_path_with(
+                &region,
+                &[],
+                &frame,
+                &point_path,
+                &path_frame,
+                scx_paths::SweepFold::Allow,
+                cx,
+                &mut budget,
+            )
+        })
+        .map_err(|error| format!("Pipe: {error:?}"))?;
+    Ok(SolidBody::new(Brep::new(made.body)))
+}
+
 fn sweep_sketches(
     kernel: &mut crate::kernel_pool::Kernel,
     profile: &SketchOutput,
     path: &SketchOutput,
     shape: scx_make::Shape,
+    align_profile: bool,
 ) -> Result<SolidBody, String> {
     let geometry = profile.record_geometry()?;
-    let plane = crate::record_plane_to_frame(&geometry.plane)?;
     let region = crate::record_region_to_scx(&geometry.region)?;
 
-    let pieces = sketch_to_pieces(path)?;
-    let res = nodecraft_kernel_profile::document().resolution();
-    let sweep_path = scx_make::sweep_path(&pieces, &region, res)
-        .map_err(|error| format!("Sweep path: {error}"))?;
+    let point_path = sketch_to_point_path(path)?;
+    let plane = if align_profile {
+        point_path_start_frame(&point_path)?
+    } else {
+        crate::record_plane_to_frame(&geometry.plane)?
+    };
     let path_frame = scx_make::PathFrame::Shaped(shape);
 
-    let made = kernel
-        .with_cx(|cx| scx_make::sweep(&region, &plane, &sweep_path, &path_frame, cx))
-        .map_err(|error| format!("Sweep: {error}"))?;
-    Ok(SolidBody::new(Brep::new(made.body)))
+    let mut budget = Budget::unlimited();
+    match kernel.with_cx(|cx| {
+        scx_paths::sweep_point_path(&region, &plane, &point_path, &path_frame, cx, &mut budget)
+    }) {
+        Ok(made) => Ok(SolidBody::new(Brep::new(made.body))),
+        Err(error) if format!("{error:?}").contains("Crossing") => {
+            let pieces = sketch_to_pieces(path)?;
+            sweep_region_stations(kernel, &geometry.region, &pieces, shape)
+        }
+        Err(error) => Err(format!("Sweep: {error:?}")),
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +1199,312 @@ mod tests {
         assert!(
             (actual - expected).abs() < 2.0,
             "expected frustum volume ~{expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn pipe_solid_and_hollow_match_exact_brep_volumes() {
+        // Solid pipe: diameter 10 (r=5), length 40 -> V = pi * 25 * 40
+        let req_solid: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["pipe"], "meshTargets": [],
+            "nodes": [
+                {"id": "path", "type": "sketch", "values": {"sketch": serde_json::to_value(line_sketch(0.0, 0.0, 40.0, 0.0)).unwrap()}, "cache": {"key": "path"}},
+                {"id": "pipe", "type": "pipe", "values": {"diameter": 10.0, "wallThickness": 0.0}, "cache": {"key": "pipe_solid"}}
+            ],
+            "connections": [
+                {"from": "path", "to": "pipe", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("solid pipe request");
+        let out_solid = crate::evaluate_exact(req_solid, crate::EngineCache::new(), None);
+        assert!(out_solid.response.node_errors.is_empty(), "{:?}", out_solid.response.node_errors);
+        let solid_vol = volume(&out_solid.exact_parts["pipe"].bodies[0].brep);
+        let expected_solid = std::f64::consts::PI * 25.0 * 40.0;
+        assert!(
+            (solid_vol - expected_solid).abs() < 5.0,
+            "expected solid pipe volume ~{expected_solid}, got {solid_vol}"
+        );
+
+        // Hollow pipe: diameter 10 (R=5), wall 2 (r=3), length 40 -> V = pi * (25 - 9) * 40
+        let req_hollow: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 2, "targets": ["pipe"], "meshTargets": [],
+            "nodes": [
+                {"id": "path", "type": "sketch", "values": {"sketch": serde_json::to_value(line_sketch(0.0, 0.0, 40.0, 0.0)).unwrap()}, "cache": {"key": "path"}},
+                {"id": "pipe", "type": "pipe", "values": {"diameter": 10.0, "wallThickness": 2.0}, "cache": {"key": "pipe_hollow"}}
+            ],
+            "connections": [
+                {"from": "path", "to": "pipe", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("hollow pipe request");
+        let out_hollow = crate::evaluate_exact(req_hollow, crate::EngineCache::new(), None);
+        assert!(
+            out_hollow.response.node_errors.is_empty(),
+            "{:?}",
+            out_hollow.response.node_errors
+        );
+        let hollow_vol = volume(&out_hollow.exact_parts["pipe"].bodies[0].brep);
+        let expected_hollow = std::f64::consts::PI * (25.0 - 9.0) * 40.0;
+        assert!(
+            (hollow_vol - expected_hollow).abs() < 5.0,
+            "expected hollow pipe volume ~{expected_hollow}, got {hollow_vol}"
+        );
+    }
+
+    #[test]
+    fn pipe_along_arc_and_helix_builds_valid_solids() {
+        // 90° arc of radius 30, diameter 8 (r=4) -> V = (pi * 16) * (pi/2 * 30)
+        let req_arc: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["pipe"], "meshTargets": [],
+            "nodes": [
+                {"id": "arc", "type": "sketch", "values": {"sketch": serde_json::to_value(arc_sketch(30.0)).unwrap()}, "cache": {"key": "arc"}},
+                {"id": "pipe", "type": "pipe", "values": {"diameter": 8.0, "wallThickness": 0.0}, "cache": {"key": "pipe_arc"}}
+            ],
+            "connections": [
+                {"from": "arc", "to": "pipe", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("arc pipe request");
+        let out_arc = crate::evaluate_exact(req_arc, crate::EngineCache::new(), None);
+        assert!(out_arc.response.node_errors.is_empty(), "{:?}", out_arc.response.node_errors);
+        let arc_vol = volume(&out_arc.exact_parts["pipe"].bodies[0].brep);
+        let expected_arc = (std::f64::consts::PI * 16.0) * (std::f64::consts::FRAC_PI_2 * 30.0);
+        assert!(
+            (arc_vol - expected_arc).abs() < 15.0,
+            "expected arc pipe volume ~{expected_arc}, got {arc_vol}"
+        );
+
+        // 3D Helix -> Pipe
+        let req_helix: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 2, "targets": ["pipe"], "meshTargets": [],
+            "nodes": [
+                {"id": "helix", "type": "helix", "values": {"radius": 15.0, "pitch": 12.0, "turns": 1.0, "segmentsPerTurn": 24.0}, "cache": {"key": "helix"}},
+                {"id": "pipe", "type": "pipe", "values": {"diameter": 4.0}, "cache": {"key": "pipe_helix"}}
+            ],
+            "connections": [
+                {"from": "helix", "to": "pipe", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("helix pipe request");
+        let out_helix = crate::evaluate_exact(req_helix, crate::EngineCache::new(), None);
+        assert!(out_helix.response.node_errors.is_empty(), "{:?}", out_helix.response.node_errors);
+        let helix_vol = volume(&out_helix.exact_parts["pipe"].bodies[0].brep);
+        assert!(helix_vol > 500.0, "expected positive helix pipe volume, got {helix_vol}");
+    }
+
+    #[test]
+    fn sweep_align_profile_sweeps_xy_sketch_along_horizontal_line() {
+        // Profile is a 10x10 square on XY at origin; path is along +X (in XY plane!).
+        // With alignProfile: true, Sweep automatically places the profile perpendicular to +X.
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["sweep"], "meshTargets": [],
+            "nodes": [
+                {"id": "profile", "type": "sketch", "values": {"sketch": serde_json::to_value(square_sketch(5.0)).unwrap()}, "cache": {"key": "profile"}},
+                {"id": "path", "type": "sketch", "values": {"sketch": serde_json::to_value(line_sketch(0.0, 0.0, 30.0, 0.0)).unwrap()}, "cache": {"key": "path"}},
+                {"id": "sweep", "type": "sweep", "values": {"alignProfile": true}, "cache": {"key": "sweep_aligned"}}
+            ],
+            "connections": [
+                {"from": "profile", "to": "sweep", "in": "profile", "out": "sketch"},
+                {"from": "path", "to": "sweep", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("aligned sweep request");
+        let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let actual = volume(&output.exact_parts["sweep"].bodies[0].brep);
+        assert!(
+            (actual - 3000.0).abs() < 2.0,
+            "expected aligned sweep volume ~3000.0, got {actual}"
+        );
+    }
+
+    #[test]
+    fn pipe_tapered_arc_and_spline_fallback_to_smooth_loft() {
+        // Tapered arc (endScale != 1 on an arc triggers scx_make's procedural_sweep error)
+        let req_tapered_arc: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["pipe"], "meshTargets": [],
+            "nodes": [
+                {"id": "arc", "type": "sketch", "values": {"sketch": serde_json::to_value(arc_sketch(30.0)).unwrap()}, "cache": {"key": "arc"}},
+                {"id": "pipe", "type": "pipe", "values": {"diameter": 10.0, "wallThickness": 2.0, "endScale": 0.6}, "cache": {"key": "pipe_tapered_arc"}}
+            ],
+            "connections": [
+                {"from": "arc", "to": "pipe", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("tapered arc pipe request");
+        let out_tapered = crate::evaluate_exact(req_tapered_arc, crate::EngineCache::new(), None);
+        assert!(
+            out_tapered.response.node_errors.is_empty(),
+            "{:?}",
+            out_tapered.response.node_errors
+        );
+        let vol_tapered = volume(&out_tapered.exact_parts["pipe"].bodies[0].brep);
+        assert!(
+            vol_tapered > 500.0,
+            "expected positive tapered hollow arc pipe volume, got {vol_tapered}"
+        );
+
+        // 2D/3D Spline -> Pipe
+        let req_spline: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 2, "targets": ["pipe"], "meshTargets": [],
+            "nodes": [
+                {"id": "sp", "type": "spline", "values": {
+                    "points": [
+                        {"x": 0.0, "y": 0.0, "z": 0.0},
+                        {"x": 20.0, "y": 15.0, "z": 10.0},
+                        {"x": 45.0, "y": -10.0, "z": 25.0},
+                        {"x": 70.0, "y": 5.0, "z": 35.0}
+                    ]
+                }, "cache": {"key": "sp"}},
+                {"id": "pipe", "type": "pipe", "values": {"diameter": 8.0, "wallThickness": 1.5}, "cache": {"key": "pipe_spline"}}
+            ],
+            "connections": [
+                {"from": "sp", "to": "pipe", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("spline pipe request");
+        let out_spline = crate::evaluate_exact(req_spline, crate::EngineCache::new(), None);
+        assert!(
+            out_spline.response.node_errors.is_empty(),
+            "{:?}",
+            out_spline.response.node_errors
+        );
+        let spline_brep = &out_spline.exact_parts["pipe"].bodies[0].brep;
+        let vol_spline = volume(spline_brep);
+        assert!(
+            vol_spline > 500.0,
+            "expected positive hollow spline pipe volume, got {vol_spline}"
+        );
+        let spline_faces = spline_brep.faces().count();
+        assert!(
+            spline_faces <= 8,
+            "hollow 3D spline pipe should have <= 8 continuous faces (no chord rings), got {spline_faces}"
+        );
+    }
+
+    #[test]
+    fn sweep_two_arc_sketch_on_plane_along_spline() {
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["sweep"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "spline",
+                    "type": "spline",
+                    "cache": {"key": "spline"},
+                    "values": {
+                        "control": false,
+                        "degree": 3,
+                        "periodic": false,
+                        "points": [
+                            {"x": -80.0, "y": 0.0},
+                            {"x": -25.0, "y": 45.0},
+                            {"x": 25.0, "y": -45.0},
+                            {"x": 80.0, "y": 0.0}
+                        ]
+                    }
+                },
+                {
+                    "id": "plane",
+                    "type": "plane",
+                    "cache": {"key": "plane"},
+                    "values": {"distance": 0.8039421875762515, "mode": "along-path"}
+                },
+                {
+                    "id": "sketch",
+                    "type": "sketch",
+                    "cache": {"key": "sketch"},
+                    "values": {
+                        "sketch": {
+                            "constraints": [],
+                            "curves": [
+                                {"centerline": false, "construction": false, "id": "c2", "infinite": false, "kind": {"a": 3, "b": 4, "c": 2, "type": "arc"}},
+                                {"centerline": false, "construction": false, "id": "c3", "infinite": false, "kind": {"a": 4, "b": 3, "c": 1, "type": "arc"}}
+                            ],
+                            "points": [
+                                {"fixed": true, "id": "origin", "pos": {"x": 0.0, "y": 0.0}},
+                                {"fixed": false, "id": "p2", "pos": {"x": 0.0, "y": 0.0}},
+                                {"fixed": false, "id": "p3", "pos": {"x": 13.0, "y": -11.0}},
+                                {"fixed": false, "id": "p4", "pos": {"x": 0.4296635217107969, "y": -13.446761292523602}},
+                                {"fixed": false, "id": "p5", "pos": {"x": 13.332405443806445, "y": 1.8019337063167082}}
+                            ],
+                            "view": {"hide_constraints": false, "hide_construction": false, "hide_dimensions": false, "hide_points": false, "hide_projected": false, "no_snap": false, "slice": false, "three_d": false}
+                        }
+                    }
+                },
+                {
+                    "id": "sweep",
+                    "type": "sweep",
+                    "cache": {"key": "sweep"},
+                    "values": {}
+                }
+            ],
+            "connections": [
+                {"from": "spline", "to": "plane", "in": "shape", "out": "sketch"},
+                {"from": "plane", "to": "sketch", "in": "plane", "out": "shape"},
+                {"from": "spline", "to": "sweep", "in": "path", "out": "sketch"},
+                {"from": "sketch", "to": "sweep", "in": "profile", "out": "sketch"}
+            ]
+        }))
+        .expect("request");
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(out.response.node_errors.is_empty(), "errors: {:?}", out.response.node_errors);
+        let brep = &out.exact_parts["sweep"].bodies[0].brep;
+        let vol = volume(brep);
+        assert!(vol > 100.0, "expected positive sweep volume, got {vol}");
+        let face_count = brep.faces().count();
+        assert!(
+            face_count <= 4,
+            "sweep_stations should emit 1 continuous face per profile edge + 2 caps (no station edge rings), got {face_count} faces"
+        );
+    }
+
+    #[test]
+    fn pipe_along_two_point_3d_spline_builds_analytic_tube() {
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["outlet_pipe"],
+            "nodes": [
+                {
+                    "id": "outlet_path",
+                    "type": "spline",
+                    "cache": {"key": "outlet_path"},
+                    "values": {
+                        "control": false,
+                        "degree": 3,
+                        "periodic": false,
+                        "points": [
+                            {"x": 340.0, "y": -125.0, "z": 115.0},
+                            {"x": 415.0, "y": -125.0, "z": 115.0}
+                        ]
+                    }
+                },
+                {
+                    "id": "outlet_pipe",
+                    "type": "pipe",
+                    "cache": {"key": "outlet_pipe"},
+                    "values": {
+                        "diameter": 69.0,
+                        "wallThickness": 2.5,
+                        "endScale": 1.0
+                    }
+                }
+            ],
+            "connections": [
+                {"from": "outlet_path", "to": "outlet_pipe", "in": "path", "out": "sketch"}
+            ]
+        }))
+        .expect("request");
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(out.response.node_errors.is_empty(), "errors: {:?}", out.response.node_errors);
+        let brep = &out.exact_parts["outlet_pipe"].bodies[0].brep;
+        let expected = std::f64::consts::PI * (34.5_f64.powi(2) - 32.0_f64.powi(2)) * 75.0;
+        let vol = volume(brep);
+        assert!(
+            (vol - expected).abs() / expected < 0.02,
+            "expected hollow tube volume ~{expected:.1}, got {vol:.1}"
         );
     }
 }

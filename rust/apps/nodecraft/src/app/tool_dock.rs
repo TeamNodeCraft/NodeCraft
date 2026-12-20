@@ -202,11 +202,12 @@ pub(super) enum ToolSection {
     Organise,
     Animate,
     Io,
+    Maths,
     Scripts,
 }
 
 impl ToolSection {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Create,
         Self::Axis,
         Self::Modify,
@@ -215,6 +216,7 @@ impl ToolSection {
         Self::Organise,
         Self::Animate,
         Self::Io,
+        Self::Maths,
         Self::Scripts,
     ];
 
@@ -228,6 +230,7 @@ impl ToolSection {
             Self::Organise => "Organise",
             Self::Animate => "Animate",
             Self::Io => "Input / Output",
+            Self::Maths => "Maths & List",
             Self::Scripts => "Scripts",
         }
     }
@@ -264,6 +267,9 @@ impl ToolSection {
             Self::Io => {
                 ("iconify-io", include_bytes!("../../../../../vendor/iconify-design/io.svg"))
             }
+            Self::Maths => {
+                ("iconify-maths", include_bytes!("../../../../../vendor/iconify-design/maths.svg"))
+            }
             Self::Scripts => (
                 "iconify-scripts",
                 include_bytes!("../../../../../vendor/iconify-design/scripts.svg"),
@@ -281,6 +287,7 @@ impl ToolSection {
             Self::Organise => DockSection::Organise,
             Self::Animate => DockSection::Animate,
             Self::Io => DockSection::Io,
+            Self::Maths => DockSection::Maths,
             Self::Scripts => DockSection::Scripts,
         };
         section_groups(section)
@@ -303,7 +310,7 @@ fn section_groups(section: DockSection) -> &'static [ToolGroup] {
 }
 
 fn build_sections() -> Vec<BuiltSection> {
-    const SECTIONS: [DockSection; 9] = [
+    const SECTIONS: [DockSection; 10] = [
         DockSection::Create,
         DockSection::Axis,
         DockSection::Modify,
@@ -312,6 +319,7 @@ fn build_sections() -> Vec<BuiltSection> {
         DockSection::Organise,
         DockSection::Animate,
         DockSection::Io,
+        DockSection::Maths,
         DockSection::Scripts,
     ];
     SECTIONS
@@ -336,7 +344,21 @@ fn build_sections() -> Vec<BuiltSection> {
                 .into_iter()
                 .map(|(_, heading, mut rows)| {
                     rows.sort_by_key(|metadata| metadata.dock.map_or(0, |dock| dock.order));
-                    let tools: Vec<ToolItem> = rows.into_iter().map(tool_item).collect();
+                    let tools: Vec<ToolItem> = rows
+                        .into_iter()
+                        .flat_map(|metadata| {
+                            let dock =
+                                metadata.dock.expect("tool_item is called for dock rows only");
+                            if section == DockSection::Axis
+                                && !dock.split
+                                && let Some(variants) = mode_variants(metadata.node_type)
+                            {
+                                variants.to_vec()
+                            } else {
+                                vec![tool_item(metadata)]
+                            }
+                        })
+                        .collect();
                     let tools: &'static [ToolItem] = Box::leak(tools.into_boxed_slice());
                     ToolGroup { heading: (!heading.is_empty()).then_some(heading), tools }
                 })
@@ -1299,7 +1321,8 @@ mod tests {
                 "Loft",
                 "Surface Loft",
                 "Revolve",
-                "Sweep"
+                "Sweep",
+                "Pipe"
             ]
         );
         let solid = groups
@@ -1340,6 +1363,7 @@ mod tests {
                 "Organise",
                 "Animate",
                 "Input / Output",
+                "Maths & List",
                 "Scripts",
             ],
         );
@@ -1349,33 +1373,28 @@ mod tests {
             vec![
                 (Some("Sketch"), vec!["Sketch", "Spline", "Helix"]),
                 (None, vec!["Solid"]),
-                (Some("Features"), vec!["Extrude", "Loft", "Surface Loft", "Revolve", "Sweep"]),
+                (
+                    Some("Features"),
+                    vec!["Extrude", "Loft", "Surface Loft", "Revolve", "Sweep", "Pipe"],
+                ),
             ],
         );
         assert_eq!(
             shape(ToolSection::Axis),
-            vec![(Some("Axes"), vec!["Axis"]), (Some("Planes"), vec!["Plane"])],
+            vec![
+                (
+                    Some("Axes"),
+                    vec!["Through Cylinder / Face", "Through Edge", "Two Planes", "Two Points"],
+                ),
+                (
+                    Some("Planes"),
+                    vec!["Plane / Face", "Tangent to Face", "Midplane", "Plane on Path"],
+                ),
+            ],
         );
-        let axis_tool = ToolSection::Axis
-            .groups()
-            .iter()
-            .flat_map(|group| group.tools.iter())
-            .find(|tool| tool.label == "Axis")
-            .expect("Axis item");
-        assert!(axis_tool.submenu.is_none());
-        let plane_tool = ToolSection::Axis
-            .groups()
-            .iter()
-            .flat_map(|group| group.tools.iter())
-            .find(|tool| tool.label == "Plane")
-            .expect("Plane split item");
-        assert!(
-            plane_tool
-                .submenu
-                .expect("Plane submenu")
-                .iter()
-                .any(|tool| tool.mode == Some("tangent"))
-        );
+        for tool in ToolSection::Axis.groups().iter().flat_map(|group| group.tools.iter()) {
+            assert!(tool.submenu.is_none(), "Axis section items should be flat without submenus");
+        }
         assert_eq!(
             shape(ToolSection::Modify),
             vec![(

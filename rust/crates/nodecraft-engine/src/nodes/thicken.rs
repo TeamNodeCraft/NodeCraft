@@ -37,7 +37,8 @@ impl BuiltinNode for Thicken {
         }
 
         let mut bodies = Vec::with_capacity(solids.len());
-        for solid in solids {
+        for (index, solid) in solids.into_iter().enumerate() {
+            let source_inst = source.bodies.get(index);
             let result = match mode {
                 "thicken" => {
                     let how = if both_sides {
@@ -83,15 +84,21 @@ impl BuiltinNode for Thicken {
             ctx.warn(warnings);
             let body =
                 output.into_shape().ok_or_else(|| "Thicken task returned no shape".to_owned())?;
+            let new_face_count = body.brep().faces().count();
+            let face_origins = source_inst
+                .map(|u| crate::inherited_face_origins(&u.face_origins, new_face_count, node.id))
+                .unwrap_or_default();
             bodies.push(crate::BodyInstance {
                 body,
                 placement: nodecraft_exact::Placement::identity(),
                 realized: Default::default(),
                 source: None,
                 source_body: 0,
-                name: None,
-                color: None,
-                material: None,
+                name: source_inst.and_then(|u| u.name.clone()),
+                color: source_inst.and_then(|u| u.color),
+                material: source_inst.and_then(|u| u.material),
+                provenance: source_inst.map(|u| u.provenance.clone()).unwrap_or_default(),
+                face_origins,
             });
         }
 

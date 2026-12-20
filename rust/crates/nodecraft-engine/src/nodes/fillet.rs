@@ -39,7 +39,7 @@ impl BuiltinNode for Fillet {
         // The warned task is the same one the display/operand path uses; keep the
         // blend's user-facing warnings on this node instead of dropping them.
         ctx.warn(warnings);
-        super::edge_blend_part(output, "fillet")
+        super::edge_blend_part(output, "fillet", node.id, source_part.bodies.first())
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

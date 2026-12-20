@@ -16,8 +16,7 @@ impl BuiltinNode for Spline {
     }
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        let sketch = crate::spline_sketch_from_values(node.values)?;
-        let output = std::sync::Arc::new(SketchOutput::new(sketch));
+        let output = std::sync::Arc::new(crate::spline_output_from_values(node.values)?);
         ctx.publish_sketch(node, output.clone());
         Ok(Part::from_sketch(output))
     }
@@ -137,5 +136,48 @@ mod tests {
         let part = eval.evaluate_part("spline").expect("spline part");
         assert_eq!(part.sketches.len(), 1);
         assert!(!part.sketches[0].output.sketch.curves.is_empty());
+    }
+
+    #[test]
+    fn spline_with_nonzero_z_evaluates_smooth_3d_path() {
+        let values = serde_json::json!({
+            "points": [
+                {"x": 0.0, "y": 0.0, "z": 0.0},
+                {"x": 20.0, "y": 15.0, "z": 12.0},
+                {"x": 45.0, "y": -10.0, "z": 28.0},
+                {"x": 70.0, "y": 5.0, "z": 40.0}
+            ],
+            "degree": 3,
+            "control": false,
+            "periodic": false
+        });
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["spline"],
+            "meshTargets": [],
+            "nodes": [
+                {"id": "spline", "type": "spline", "values": values, "cache": {"key": "spline"}}
+            ],
+            "connections": []
+        }))
+        .expect("3d spline request");
+        let mut eval = crate::Eval::new(&req, None);
+        let part = eval.evaluate_part("spline").expect("3d spline part");
+        let pts =
+            part.sketches[0].realized().path_3d_world().expect("3d spline should produce path_3d");
+        assert!(pts.len() >= 25, "expected smooth sampled 3D curve, got {} pts", pts.len());
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        assert!((first[0] - 0.0).abs() < 1e-6 && (first[2] - 0.0).abs() < 1e-6);
+        assert!((last[0] - 70.0).abs() < 1e-6 && (last[2] - 40.0).abs() < 1e-6);
+        // Interior fit point (20, 15, 12) should be closely interpolated by the curve.
+        let min_dist_p1 = pts
+            .iter()
+            .map(|p| ((p[0] - 20.0).powi(2) + (p[1] - 15.0).powi(2) + (p[2] - 12.0).powi(2)).sqrt())
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_dist_p1 < 1.0,
+            "3D fit spline should pass through interior fit point, min_dist={min_dist_p1}"
+        );
     }
 }

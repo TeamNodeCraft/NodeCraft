@@ -23,6 +23,7 @@ pub enum DockSection {
     Organise,
     Animate,
     Io,
+    Maths,
     Scripts,
 }
 
@@ -249,12 +250,12 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "plane",
             "Axis",
             "Plane",
-            "Creates a parametric construction plane offset from a plane/face, tangent to a curved face, angled around an axis, or midplane.",
+            "Creates a 3D reference plane (world XY/XZ/YZ, on a face, tangent to a curved face, midplane, or along a path). Move or rotate it with Transform.",
         ),
         DockSection::Axis,
         "Planes",
         20,
-        true,
+        false,
         None,
     ),
     docked(
@@ -529,6 +530,20 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         DockSection::Create,
         "Features",
         24,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "pipe",
+            "extrude",
+            "Operation",
+            "Pipe",
+            "Sweeps a solid or hollow circular pipe directly along any path curve (sketch, spline, or helix).",
+        ),
+        DockSection::Create,
+        "Features",
+        25,
         false,
         None,
     ),

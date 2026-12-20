@@ -508,9 +508,27 @@ pub(crate) fn has_edges(values: &serde_json::Value) -> bool {
 pub(crate) fn edge_blend_part(
     output: crate::node_task::NodeOutput,
     node_name: &str,
+    node_id: &str,
+    upstream: Option<&crate::BodyInstance>,
 ) -> Result<Part, String> {
     match output {
-        crate::node_task::NodeOutput::Shape(body) => Ok(Part::from_bodies([body])),
+        crate::node_task::NodeOutput::Shape(body) => {
+            let provenance = upstream.map(|u| u.provenance.clone()).unwrap_or_default();
+            let face_origins = upstream
+                .map(|u| crate::blend_face_origins(&u.face_origins, body.brep(), node_id))
+                .unwrap_or_default();
+            let mut part = Part::from_bodies([body]);
+            if let Some(inst) = part.bodies.first_mut() {
+                inst.provenance = provenance;
+                inst.face_origins = face_origins;
+                if let Some(u) = upstream {
+                    inst.name = u.name.clone();
+                    inst.color = u.color;
+                    inst.material = u.material;
+                }
+            }
+            Ok(part)
+        }
         _ => Err(format!("{node_name} task returned no shape")),
     }
 }
@@ -936,6 +954,7 @@ static NODES: &[&dyn BuiltinNode] = &[
     &surfaceloft::SurfaceLoft,
     &revolve::Revolve,
     &sweep::Sweep,
+    &sweep::Pipe,
     &linearpattern::LinearPattern,
     &scale::Scale,
     &split::Split,

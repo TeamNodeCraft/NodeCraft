@@ -87,6 +87,18 @@ impl BuiltinNode for SheetToSolid {
                 let body = output
                     .into_shape()
                     .ok_or_else(|| "Sheet to Solid task returned no shape".to_owned())?;
+                let merged_provenance =
+                    crate::merge_provenances(source.bodies.iter().map(|b| b.provenance.as_slice()));
+                let new_face_count = body.brep().faces().count();
+                let face_origins = if source.bodies.len() == 1 {
+                    crate::inherited_face_origins(
+                        &source.bodies[0].face_origins,
+                        new_face_count,
+                        node.id,
+                    )
+                } else {
+                    Vec::new()
+                };
                 Ok(Part {
                     bodies: vec![crate::BodyInstance {
                         body,
@@ -97,6 +109,8 @@ impl BuiltinNode for SheetToSolid {
                         name: None,
                         color: None,
                         material: None,
+                        provenance: merged_provenance,
+                        face_origins,
                     }],
                     sketches: Vec::new(),
                     datums: Vec::new(),
@@ -109,7 +123,8 @@ impl BuiltinNode for SheetToSolid {
                 }
 
                 let mut bodies = Vec::with_capacity(solids.len());
-                for solid in solids {
+                for (index, solid) in solids.into_iter().enumerate() {
+                    let source_inst = source.bodies.get(index);
                     let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
                         let brep = solid.brep();
                         let done = kernel
@@ -130,15 +145,23 @@ impl BuiltinNode for SheetToSolid {
                     let body = output
                         .into_shape()
                         .ok_or_else(|| "Sheet to Solid task returned no shape".to_owned())?;
+                    let new_face_count = body.brep().faces().count();
+                    let face_origins = source_inst
+                        .map(|u| {
+                            crate::inherited_face_origins(&u.face_origins, new_face_count, node.id)
+                        })
+                        .unwrap_or_default();
                     bodies.push(crate::BodyInstance {
                         body,
                         placement: nodecraft_exact::Placement::identity(),
                         realized: Default::default(),
                         source: None,
                         source_body: 0,
-                        name: None,
-                        color: None,
-                        material: None,
+                        name: source_inst.and_then(|u| u.name.clone()),
+                        color: source_inst.and_then(|u| u.color),
+                        material: source_inst.and_then(|u| u.material),
+                        provenance: source_inst.map(|u| u.provenance.clone()).unwrap_or_default(),
+                        face_origins,
                     });
                 }
                 Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })

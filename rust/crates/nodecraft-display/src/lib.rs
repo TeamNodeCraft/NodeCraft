@@ -16,6 +16,13 @@ pub use lod::{
 };
 pub use nodecraft_exact::{Affine3, BodyKey, DisplayTransform, ExactBody, ExactPart, Placement};
 
+/// Shared sRGB fallback colour for bodies and faces without an authored `Look`
+/// colour (and for the ignore-look override). Stored in sRGB to match Look,
+/// STEP, and face-palette colours so every colour source goes through the same
+/// `decode_srgb` pass in the fragment shader (`decode_srgb([0.45, 0.465, 0.485])
+/// ≈ [0.171, 0.184, 0.202]`).
+pub const DEFAULT_FACE_COLOUR: [f32; 3] = [0.45, 0.465, 0.485];
+
 /// One body's display plan and placement, kept for GPU plan evaluation.
 #[derive(Clone, Debug)]
 pub struct PlanInstance {
@@ -38,6 +45,10 @@ pub struct PlanInstance {
     /// The one display class by plan/record edge index, from the tessellation.
     /// Uploaded once with the plan's edge ribbons; the setting is a mask.
     pub edge_classes: std::sync::Arc<[nodecraft_layers::PlanEdgeClass]>,
+    /// Ordered node IDs this body passed through (earliest originating node to latest).
+    pub provenance: std::sync::Arc<[String]>,
+    /// Per-face creator node ID, indexed by B-rep face index.
+    pub face_origins: std::sync::Arc<[Option<String>]>,
 }
 
 /// Stable identity of one body instance for face-colour hashing.
@@ -386,6 +397,8 @@ pub fn mesh_brep(
             brep: std::sync::Arc::clone(brep),
             placement: Placement::identity(),
             material: None,
+            provenance: Vec::new(),
+            face_origins: Vec::new(),
         }],
         datums: Vec::new(),
     };
@@ -547,11 +560,11 @@ pub fn apply_placement(mesh: &mut nodecraft_protocol::Mesh, placement: &Placemen
 }
 
 fn brep_face_colours(brep: &nodecraft_solidcore::Brep, count: usize) -> Vec<[f32; 3]> {
-    let mut colours = vec![[0.17, 0.18, 0.195]; count];
     let face_colors = brep.face_colors();
     if face_colors.is_empty() {
-        return colours;
+        return Vec::new();
     }
+    let mut colours = vec![DEFAULT_FACE_COLOUR; count];
     for (position, face) in brep.faces().enumerate() {
         if let Some(&color) = face_colors.get(&face.id())
             && let Some(slot) = colours.get_mut(position)
@@ -717,6 +730,8 @@ pub fn plan_part_with_qualities(
             placement: body.placement.clone(),
             edge_ids: std::sync::Arc::from(cached.edge_ids),
             edge_classes: std::sync::Arc::from(cached.edge_classes),
+            provenance: std::sync::Arc::from(body.provenance.clone()),
+            face_origins: std::sync::Arc::from(body.face_origins.clone()),
         });
     }
     let mut bounds_mesh = nodecraft_protocol::Mesh::default();
@@ -840,6 +855,8 @@ fn mesh_part_impl(
             placement: body.placement.clone(),
             edge_ids: std::sync::Arc::from(display.plan_edge_ids.clone()),
             edge_classes: std::sync::Arc::from(display.edge_classes.clone()),
+            provenance: std::sync::Arc::from(body.provenance.clone()),
+            face_origins: std::sync::Arc::from(body.face_origins.clone()),
         });
         meshes.push(display.mesh);
     }
@@ -883,6 +900,8 @@ fn blend_feature_plan(
         placement: placement.clone(),
         edge_ids: std::sync::Arc::from(Vec::new()),
         edge_classes: std::sync::Arc::from(Vec::new()),
+        provenance: std::sync::Arc::from(Vec::new()),
+        face_origins: std::sync::Arc::from(Vec::new()),
     })
 }
 
@@ -991,7 +1010,10 @@ mod tests {
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
                 material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
             }],
+            datums: Vec::new(),
         };
         let path = std::env::temp_dir().join("nodecraft-display-export-test.step");
         export_step(&part, &path, &serde_json::json!({"fileName": "test"})).expect("export");
@@ -1011,7 +1033,10 @@ mod tests {
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
                 material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
             }],
+            datums: Vec::new(),
         };
         let mut cache = PlanCache::new(8);
         let display = mesh_part_with_features(&part, DisplayQuality::Full(0.35), &mut cache)
@@ -1029,7 +1054,10 @@ mod tests {
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
                 material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
             }],
+            datums: Vec::new(),
         };
         let mut cache = PlanCache::new(4);
         let display = mesh_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("display");
@@ -1051,7 +1079,10 @@ mod tests {
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
                 material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
             }],
+            datums: Vec::new(),
         };
         let mut cache = PlanCache::new(4);
         let display = mesh_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("mesh");
@@ -1072,8 +1103,11 @@ mod tests {
                     brep: std::sync::Arc::clone(&brep),
                     placement: Placement::identity(),
                     material: None,
+                    provenance: Vec::new(),
+                    face_origins: Vec::new(),
                 })
                 .collect(),
+            datums: Vec::new(),
         };
         let mut cache = PlanCache::new(16);
         let planned = plan_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("plan");
@@ -1112,14 +1146,19 @@ mod tests {
                     brep: Arc::clone(&brep),
                     placement: Placement::identity(),
                     material: None,
+                    provenance: Vec::new(),
+                    face_origins: Vec::new(),
                 },
                 ExactBody {
                     key: coarse,
                     brep: Arc::clone(&brep),
                     placement: Placement::identity(),
                     material: None,
+                    provenance: Vec::new(),
+                    face_origins: Vec::new(),
                 },
             ],
+            datums: Vec::new(),
         };
         let by_body = BTreeMap::from([
             (fine, DisplayQuality::Full(0.05)),
@@ -1147,13 +1186,13 @@ mod tests {
                 .sum()
         };
         let fine_only = plan_part(
-            &ExactPart { bodies: vec![part.bodies[0].clone()] },
+            &ExactPart { bodies: vec![part.bodies[0].clone()], datums: Vec::new() },
             DisplayQuality::Full(0.05),
             &mut PlanCache::new(2),
         )
         .expect("fine plan");
         let coarse_only = plan_part(
-            &ExactPart { bodies: vec![part.bodies[1].clone()] },
+            &ExactPart { bodies: vec![part.bodies[1].clone()], datums: Vec::new() },
             DisplayQuality::Full(1.6),
             &mut PlanCache::new(2),
         )
@@ -1182,7 +1221,10 @@ mod tests {
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
                 material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
             }],
+            datums: Vec::new(),
         };
         let mut cache = PlanCache::new(4);
         let first = mesh_part(&part, DisplayQuality::Full(0.2), &mut cache).expect("cone");
@@ -1216,7 +1258,10 @@ mod tests {
                 brep: Arc::new(brep),
                 placement: Placement::identity(),
                 material: None,
+                provenance: Vec::new(),
+                face_origins: Vec::new(),
             }],
+            datums: Vec::new(),
         };
         let mut cache = PlanCache::new(4);
         let first = plan_part(&part, DisplayQuality::Full(0.2), &mut cache).expect("first plan");
@@ -1243,5 +1288,57 @@ mod tests {
         assert!(cache.get(key, DisplayQuality::Full(0.35)).is_some());
         assert!(cache.get(key, DisplayQuality::Full(0.2)).is_none());
         assert!(cache.get(key, DisplayQuality::Preview(1)).is_none());
+    }
+
+    #[test]
+    fn plan_instance_carries_provenance_and_face_origins() {
+        let brep = box_brep([-5.0, -5.0, -5.0], [10.0, 10.0, 10.0]);
+        let face_count = brep.faces().count();
+        let expected_provenance =
+            vec!["solid".to_owned(), "translate".to_owned(), "look".to_owned()];
+        let expected_origins: Vec<Option<String>> = (0..face_count)
+            .map(|idx| Some(if idx == 0 { "fillet".to_owned() } else { "solid".to_owned() }))
+            .collect();
+        let part = ExactPart {
+            bodies: vec![ExactBody {
+                key: BodyKey::new(9, 0),
+                brep: Arc::new(brep),
+                placement: Placement::identity(),
+                material: None,
+                provenance: expected_provenance.clone(),
+                face_origins: expected_origins.clone(),
+            }],
+            datums: Vec::new(),
+        };
+        let mut cache = PlanCache::new(4);
+        let planned = plan_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("plan_part");
+        assert_eq!(planned.plans.len(), 1);
+        assert_eq!(planned.plans[0].provenance.as_ref(), expected_provenance.as_slice());
+        assert_eq!(planned.plans[0].face_origins.as_ref(), expected_origins.as_slice());
+
+        let meshed = mesh_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("mesh_part");
+        assert_eq!(meshed.plans.len(), 1);
+        assert_eq!(meshed.plans[0].provenance.as_ref(), expected_provenance.as_slice());
+        assert_eq!(meshed.plans[0].face_origins.as_ref(), expected_origins.as_slice());
+    }
+
+    #[test]
+    fn uncoloured_bodies_leave_face_colors_empty_and_partial_bodies_use_srgb_default() {
+        let brep = box_brep([-5.0, -5.0, -5.0], [10.0, 10.0, 10.0]);
+        let face_count = brep.faces().count();
+        assert!(
+            brep_face_colours(&brep, face_count).is_empty(),
+            "bodies without Look colours should leave face_colors empty so GPU falls back to DEFAULT_FACE_COLOUR"
+        );
+        let first_id = brep.faces().next().expect("face").id();
+        let red = [0.9, 0.1, 0.1];
+        let brep = brep.with_face_colors(BTreeMap::from([(first_id, red)]));
+        let colours = brep_face_colours(&brep, face_count);
+        assert_eq!(colours.len(), face_count);
+        assert_eq!(colours[0], red);
+        assert!(
+            colours[1..].iter().all(|&c| c == DEFAULT_FACE_COLOUR),
+            "unauthored faces on a partially coloured body must use sRGB DEFAULT_FACE_COLOUR"
+        );
     }
 }

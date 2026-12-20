@@ -1049,6 +1049,13 @@ pub struct NodeCraftApp {
     pending_dirty: HashSet<String>,
     layout_animation: Option<LayoutAnimation>,
     node_position_animation: Option<NodePositionAnimation>,
+    /// Saved canvas view, traced lineage, and selection when the 3D right-click
+    /// provenance menu opens, so hovering menu rows previews that cable tree and
+    /// ROI while cancelling cleanly restores the previous state.
+    provenance_menu_saved_view: Option<(egui::Vec2, f32)>,
+    provenance_menu_saved_trace: Option<(Option<String>, HashSet<String>)>,
+    provenance_menu_saved_selection: Option<(HashSet<String>, HashSet<ConnectionKey>)>,
+    provenance_menu_last_hovered: Option<String>,
     tabs: Vec<DocumentTab>,
     group_tabs: HashMap<u64, GroupTab>,
     graph_tab_icon: Option<(egui::Color32, egui::TextureHandle)>,
@@ -1659,6 +1666,10 @@ impl NodeCraftApp {
             pending_dirty: HashSet::new(),
             layout_animation: None,
             node_position_animation: None,
+            provenance_menu_saved_view: None,
+            provenance_menu_saved_trace: None,
+            provenance_menu_saved_selection: None,
+            provenance_menu_last_hovered: None,
             tabs: Vec::new(),
             group_tabs: HashMap::new(),
             graph_tab_icon: None,
@@ -4229,6 +4240,53 @@ impl NodeCraftApp {
         })
     }
 
+    fn selected_datum_handle(&self) -> Option<crate::viewer_gizmo::DatumHandle> {
+        use crate::viewer_gizmo::{DatumHandle, DatumHandleKind};
+        if !selection_is_edit_target(&self.selected_nodes, self.edit_target.as_deref()) {
+            return None;
+        }
+        let selected_id = self.selected_nodes.iter().next()?.clone();
+        let session = self.session.as_ref()?;
+        let document = session.document();
+        let node = document.nodes.iter().find(|node| node.id == selected_id)?;
+        if node.node_type != "plane" {
+            return None;
+        }
+        let mode = nodecraft_node_contract::resolve_text("plane", &node.values, "mode")
+            .as_deref()
+            .unwrap_or("face")
+            .to_ascii_lowercase();
+        if mode != "along-path" {
+            return None;
+        }
+        let (_, evaluation) = self.last_exact.as_ref()?;
+        let plane =
+            evaluation.exact_parts.get(&selected_id)?.datums.iter().find_map(|d| match d {
+                nodecraft_exact::Datum::Plane(plane) => Some(*plane),
+                _ => None,
+            })?;
+        let flip =
+            nodecraft_node_contract::resolve_bool("plane", &node.values, "flip").unwrap_or(false);
+        let distance = nodecraft_node_contract::resolve_number("plane", &node.values, "distance")
+            .unwrap_or(0.5);
+        let sign = if flip { -1.0 } else { 1.0 };
+        let dir = [plane.normal[0] * sign, plane.normal[1] * sign, plane.normal[2] * sign];
+        let span = self.viewport.display_radius().unwrap_or(80.0).max(20.0);
+        Some(DatumHandle {
+            node_id: selected_id,
+            field: "distance".into(),
+            origin: plane.origin,
+            value: distance,
+            kind: DatumHandleKind::Linear {
+                dir,
+                unit: "",
+                snap_step: 0.05,
+                scale: 1.0 / span,
+                clamp: Some((0.0, 1.0)),
+            },
+        })
+    }
+
     fn upstream_datum_origin(&self, document: &GraphDocument, node_id: &str) -> Option<[f64; 3]> {
         let (_, evaluation) = self.last_exact.as_ref()?;
         let source = document
@@ -4426,13 +4484,20 @@ impl NodeCraftApp {
         // inspector, without moving it. The update carries the field; the
         // inspector consumes it below.
         if let Some(field) = update.focus.clone()
-            && let Some(node) = selected_node.filter(|node| node.node_type == "translate")
+            && let Some(node) = selected_node
+                .filter(|node| matches!(node.node_type.as_str(), "translate" | "plane"))
         {
             self.gizmo_focus = Some((node.id.clone(), field));
         }
+        let is_translate = selected_node.is_some_and(|node| node.node_type == "translate");
+        let is_plane = selected_node.is_some_and(|node| node.node_type == "plane");
         self.gizmo_dragging = update.dragging;
         if update.started {
-            self.gizmo_drag = selected_node.and_then(|node| self.begin_gizmo_preview(node));
+            self.gizmo_drag = if is_translate {
+                selected_node.and_then(|node| self.begin_gizmo_preview(node))
+            } else {
+                None
+            };
             self.gizmo_edited = false;
             self.gizmo_publish_pending = false;
             if let Some(mesh) = self.gizmo_drag.as_ref().and_then(|drag| drag.preview_mesh.clone())
@@ -4443,10 +4508,12 @@ impl NodeCraftApp {
             // The service-published edit ghost may already have arrived before
             // the drag began; attach it now instead of waiting for another
             // preview result.
-            self.attach_pending_edit_ghost();
+            if is_translate {
+                self.attach_pending_edit_ghost();
+            }
         }
         if let Some(node) = selected_node
-            && node.node_type == "translate"
+            && (is_translate || is_plane)
             && !update.changes.is_empty()
         {
             // One command batch per frame: each separate apply would clone and
@@ -4466,8 +4533,12 @@ impl NodeCraftApp {
                 eprintln!("[gizmo] apply_commands {}ms", started.elapsed().as_millis());
             }
             self.gizmo_edited |= changed;
+            if is_plane && changed {
+                self.preserve_view_for_next_mesh = true;
+                self.evaluate();
+            }
         }
-        if update.dragging || update.started || update.ended {
+        if is_translate && (update.dragging || update.started || update.ended) {
             // The session now holds this frame's values, so the delta maps the
             // last evaluated geometry onto the dragged placement.
             self.refresh_gizmo_preview();
@@ -5157,7 +5228,16 @@ impl NodeCraftApp {
             ),
             _ => Vec::new(),
         };
-        self.viewport.set_datums(datums);
+        let datum_widget_active = self.session.as_ref().is_some_and(|session| {
+            self.edit_target.as_deref().is_some_and(|id| {
+                session
+                    .document()
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == id && matches!(n.node_type.as_str(), "plane" | "axis"))
+            })
+        });
+        self.viewport.set_datums(datums, datum_widget_active);
     }
 
     fn sync_selection_preview(&mut self) {
@@ -7802,6 +7882,7 @@ impl NodeCraftApp {
             })
             .unwrap_or_default();
         self.viewport.set_transform_gizmo(self.selected_transform_gizmo());
+        self.viewport.set_datum_handle(self.selected_datum_handle());
         let sketch_node = selected_node.as_ref().filter(|node| node.node_type == "sketch").cloned();
         let sketch_editing = sketch_node
             .as_ref()
@@ -7912,6 +7993,18 @@ impl NodeCraftApp {
             }
             self.node_editor.set_pointer_blockers(blockers);
             if !viewport_only {
+                if let Some(session) = &self.session
+                    && (self.viewport.provenance_menu_open()
+                        || ui.input(|i| i.pointer.secondary_released()))
+                {
+                    let labels: HashMap<String, String> = session
+                        .document()
+                        .nodes
+                        .iter()
+                        .map(|n| (n.id.clone(), inspector::node_title(n)))
+                        .collect();
+                    self.viewport.set_node_labels(labels);
+                }
                 self.viewport.show_with_backdrop_blockers(
                     ui,
                     panel_rect,
@@ -7923,6 +8016,12 @@ impl NodeCraftApp {
                 && !script_editor_open
                 && let Some(session) = &self.session
             {
+                let hover_preview = self
+                    .viewport
+                    .hovered_provenance_menu_node()
+                    .or_else(|| self.viewport.hovered_provenance_node())
+                    .map(str::to_owned);
+                self.node_editor.set_hover_preview_node(hover_preview);
                 let animated = self.node_position_animation.as_ref().map(|animation| {
                     let duration = Duration::from_millis(450).as_secs_f32();
                     let progress =
@@ -8059,6 +8158,129 @@ impl NodeCraftApp {
                 }
                 self.status = "Edge pick ignored: preview not ready".to_owned();
             }
+        }
+        if let Some(pick) = self.viewport.take_provenance_pick()
+            && let Some(session) = &self.session
+        {
+            let doc = session.document();
+            let target = if doc.nodes.iter().any(|n| n.id == pick.primary_node) {
+                Some(pick.primary_node.clone())
+            } else {
+                pick.trail.iter().rev().find(|id| doc.nodes.iter().any(|n| n.id == **id)).cloned()
+            };
+            if let Some(node_id) = target {
+                let mut lineage = nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
+                for id in &pick.trail {
+                    if doc.nodes.iter().any(|n| n.id == *id) {
+                        lineage.insert(id.clone());
+                    }
+                }
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(node_id.clone());
+                self.selected_connections.clear();
+                self.selected_group = None;
+                self.node_editor.set_traced_lineage(Some(node_id), lineage);
+                self.egui_ctx.request_repaint();
+            }
+        }
+        if self.viewport.take_provenance_miss() {
+            self.node_editor.clear_traced_lineage();
+            self.egui_ctx.request_repaint();
+        }
+        if let Some(node_id) = self.viewport.take_provenance_menu_action()
+            && let Some(session) = &self.session
+        {
+            self.provenance_menu_saved_view = None;
+            self.provenance_menu_saved_trace = None;
+            self.provenance_menu_saved_selection = None;
+            self.provenance_menu_last_hovered = None;
+            let doc = session.document();
+            if doc.nodes.iter().any(|n| n.id == node_id) {
+                let lineage = nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(node_id.clone());
+                self.selected_connections.clear();
+                self.selected_group = None;
+                self.node_editor.set_traced_lineage(Some(node_id.clone()), lineage);
+                if let Some(roi) = NodeEditor::node_roi(doc, &node_id) {
+                    self.node_editor.animate_to_roi_with_max_zoom(
+                        roi,
+                        Some(0.30),
+                        Duration::from_millis(240),
+                    );
+                } else {
+                    self.node_editor.focus_node(&node_id, doc);
+                }
+                self.egui_ctx.request_repaint();
+            }
+        } else if self.viewport.provenance_menu_open() {
+            if self.provenance_menu_saved_view.is_none() {
+                self.provenance_menu_saved_view = Some(self.node_editor.view_state());
+                self.provenance_menu_saved_trace = Some(self.node_editor.traced_state());
+                self.provenance_menu_saved_selection =
+                    Some((self.selected_nodes.clone(), self.selected_connections.clone()));
+                if let Some(pick) = self.viewport.provenance_menu_pick()
+                    && let Some(session) = &self.session
+                {
+                    let doc = session.document();
+                    let target = if doc.nodes.iter().any(|n| n.id == pick.primary_node) {
+                        Some(pick.primary_node.clone())
+                    } else {
+                        pick.trail
+                            .iter()
+                            .rev()
+                            .find(|id| doc.nodes.iter().any(|n| n.id == **id))
+                            .cloned()
+                    };
+                    if let Some(node_id) = target {
+                        let mut lineage =
+                            nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
+                        for id in &pick.trail {
+                            if doc.nodes.iter().any(|n| n.id == *id) {
+                                lineage.insert(id.clone());
+                            }
+                        }
+                        self.selected_nodes.clear();
+                        self.selected_connections.clear();
+                        self.selected_group = None;
+                        self.node_editor.set_traced_lineage(Some(node_id), lineage);
+                        self.egui_ctx.request_repaint();
+                    }
+                }
+            }
+            let hovered = self.viewport.hovered_provenance_menu_node().map(str::to_owned);
+            if hovered != self.provenance_menu_last_hovered {
+                self.provenance_menu_last_hovered = hovered.clone();
+                if let Some(node_id) = hovered
+                    && let Some(session) = &self.session
+                {
+                    let doc = session.document();
+                    let lineage = nodecraft_node_canvas::canvas::upstream_lineage(doc, &node_id);
+                    self.selected_nodes.clear();
+                    self.selected_connections.clear();
+                    self.selected_group = None;
+                    self.node_editor.set_traced_lineage(Some(node_id.clone()), lineage);
+                    if let Some(roi) = NodeEditor::node_roi(doc, &node_id) {
+                        self.node_editor.animate_to_roi_with_max_zoom(
+                            roi,
+                            Some(0.30),
+                            Duration::from_millis(240),
+                        );
+                    }
+                    self.egui_ctx.request_repaint();
+                }
+            }
+        } else if let Some((saved_pan, saved_zoom)) = self.provenance_menu_saved_view.take() {
+            self.provenance_menu_last_hovered = None;
+            if let Some((saved_primary, saved_lineage)) = self.provenance_menu_saved_trace.take() {
+                self.node_editor.set_traced_lineage(saved_primary, saved_lineage);
+            }
+            if let Some((saved_nodes, saved_conns)) = self.provenance_menu_saved_selection.take() {
+                self.selected_nodes = saved_nodes;
+                self.selected_connections = saved_conns;
+            }
+            self.node_editor.animate_to_view(saved_pan, saved_zoom, Duration::from_millis(280));
+            self.egui_ctx.request_repaint();
         }
 
         let theme = crate::theme::get();
@@ -8510,6 +8732,14 @@ impl NodeCraftApp {
                             current_values,
                         ));
                     }
+                    if node.node_type == "look"
+                        && matches!(change.field.as_str(), "material" | "roughness" | "metallic")
+                        && self.viewport.view().override_material
+                    {
+                        let mut view = self.viewport.view();
+                        view.override_material = false;
+                        self.viewport.set_view(view);
+                    }
                     changed |= self.apply_commands(&commands, Some(&coalesce));
                 }
                 if !output.expressions.is_empty() {
@@ -8949,6 +9179,7 @@ impl NodeCraftApp {
                     if !over_tool_dock && !over_divider && !self.node_editor.is_resizing() {
                         self.selected_nodes.clear();
                         self.selected_connections.clear();
+                        self.node_editor.clear_traced_lineage();
                     }
                 }
                 NodeEditorAction::SetPositions(positions) => {

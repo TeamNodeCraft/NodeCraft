@@ -16,10 +16,11 @@ impl BuiltinNode for SketchNode {
     }
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        let sketch: crate::sketch::Sketch = serde_json::from_value(
-            node.values.get("sketch").cloned().unwrap_or(serde_json::Value::Null),
-        )
-        .map_err(|error| format!("Sketch values: {error}"))?;
+        let sketch: crate::sketch::Sketch = match node.values.get("sketch") {
+            None | Some(serde_json::Value::Null) => crate::sketch::Sketch::default(),
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| format!("Sketch values: {error}"))?,
+        };
         let mut output = SketchOutput::new(sketch);
         if let Some(plane) = ctx.input_part(&["plane"])?.as_deref().and_then(Part::datum_plane) {
             let matrix = nodecraft_exact::Affine3::from_linear_translation(

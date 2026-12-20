@@ -114,6 +114,7 @@ pub fn write_step_with_options(
             name: b.name.as_str(),
             body: b.brep.inner(),
             colour: colours[index].as_ref(),
+            material: None,
             faces: &[],
             layer,
         }

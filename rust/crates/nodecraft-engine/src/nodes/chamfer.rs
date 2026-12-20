@@ -40,7 +40,7 @@ impl BuiltinNode for Chamfer {
         // Keep the blend's user-facing warnings on this node instead of
         // dropping them with the task output.
         ctx.warn(warnings);
-        super::edge_blend_part(output, "chamfer")
+        super::edge_blend_part(output, "chamfer", node.id, source_part.bodies.first())
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

@@ -291,7 +291,7 @@ fn spline_control_points(node: &GraphNode) -> bool {
 
 fn spline_points(ui: &mut Ui, node: &GraphNode, output: &mut Output) -> Vec<IndexedVectorRow> {
     let theme = crate::theme::get();
-    let mut points: Vec<(f64, f64)> = node
+    let mut points: Vec<(f64, f64, f64)> = node
         .values
         .get("points")
         .and_then(Value::as_array)
@@ -301,7 +301,8 @@ fn spline_points(ui: &mut Ui, node: &GraphNode, output: &mut Output) -> Vec<Inde
                 .filter_map(|point| {
                     let x = point.get("x").and_then(Value::as_f64)?;
                     let y = point.get("y").and_then(Value::as_f64)?;
-                    Some((x, y))
+                    let z = point.get("z").and_then(Value::as_f64).unwrap_or(0.0);
+                    Some((x, y, z))
                 })
                 .collect()
         })
@@ -316,14 +317,15 @@ fn spline_points(ui: &mut Ui, node: &GraphNode, output: &mut Output) -> Vec<Inde
     let mut remove = None;
     let row_count = points.len();
     let mut laid_out = Vec::with_capacity(row_count);
-    for (index, (x, y)) in points.iter_mut().enumerate() {
+    for (index, (x, y, z)) in points.iter_mut().enumerate() {
         let mut row_changed = false;
         let row =
-            indexed_vector_row(ui, index, row_count, 2, "Remove point", |ui, field, width| {
+            indexed_vector_row(ui, index, row_count, 3, "Remove point", |ui, field, width| {
                 let (value, axis, prefix, id) = match field {
                     0 => (&mut *x, "x", "X ", egui::Id::new(("spline-x", &node.id, index))),
                     1 => (&mut *y, "y", "Y ", egui::Id::new(("spline-y", &node.id, index))),
-                    _ => unreachable!("a spline point has exactly two values"),
+                    2 => (&mut *z, "z", "Z ", egui::Id::new(("spline-z", &node.id, index))),
+                    _ => unreachable!("a spline point has three values"),
                 };
                 let expression_key = format!("points.{index}.{axis}");
                 let response = ui.add_sized(
@@ -359,13 +361,16 @@ fn spline_points(ui: &mut Ui, node: &GraphNode, output: &mut Output) -> Vec<Inde
         }
     }
     if ui.small_button("+ Add point").clicked() && points.len() < 500 {
-        let (x, y) = points.last().copied().unwrap_or((0.0, 0.0));
-        points.push((x + 20.0, y));
+        let (x, y, z) = points.last().copied().unwrap_or((0.0, 0.0, 0.0));
+        points.push((x + 20.0, y, z));
         changed = true;
     }
     if changed {
         let value = Value::Array(
-            points.into_iter().map(|(x, y)| serde_json::json!({"x": x, "y": y})).collect(),
+            points
+                .into_iter()
+                .map(|(x, y, z)| serde_json::json!({"x": x, "y": y, "z": z}))
+                .collect(),
         );
         output.changes.push(Change { field: "points".to_owned(), value });
     }
@@ -523,7 +528,17 @@ pub fn reset_values(node: &GraphNode) -> Vec<Change> {
 }
 
 fn current_value(node: &GraphNode, spec: &FieldSpec) -> Value {
-    node.values.get(spec.key.as_str()).cloned().unwrap_or_else(|| spec.default.clone())
+    if let Some(value) = node.values.get(spec.key.as_str()) {
+        return value.clone();
+    }
+    if node.node_type == "look"
+        && matches!(spec.key.as_str(), "roughness" | "metallic")
+        && let Some(preset) = node.values.get("material").and_then(Value::as_str)
+        && let Some([r, m]) = nodecraft_node_contract::look_material_preset(preset)
+    {
+        return Value::from(if spec.key == "roughness" { r } else { m });
+    }
+    spec.default.clone()
 }
 
 /// One inspector control row. The label column and the control column are the
@@ -639,16 +654,19 @@ fn indexed_vector_row(
             .response
             .rect;
         for field in 0..fields {
-            let response = ui.allocate_ui_with_layout(
+            let (cell_rect, _) = ui.allocate_exact_size(
                 egui::vec2(field_width, FIELD_ROW_HEIGHT),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_width(field_width);
-                    ui.spacing_mut().interact_size.y = FIELD_ROW_HEIGHT;
-                    add_field(ui, field, field_width);
-                },
+                egui::Sense::hover(),
             );
-            field_rects.push(response.response.rect);
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(cell_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.set_clip_rect(child.clip_rect().intersect(cell_rect));
+            child.spacing_mut().interact_size.y = FIELD_ROW_HEIGHT;
+            add_field(&mut child, field, field_width);
+            field_rects.push(cell_rect);
         }
         remove = Some(
             ui.allocate_ui_with_layout(
@@ -1757,6 +1775,35 @@ pub fn show(
                 });
             }
             if changed {
+                if node.node_type == "look" && spec.key == "material" {
+                    if let Some(preset) = value.as_str()
+                        && let Some([r, m]) = nodecraft_node_contract::look_material_preset(preset)
+                    {
+                        output
+                            .changes
+                            .push(Change { field: "roughness".into(), value: Value::from(r) });
+                        output
+                            .changes
+                            .push(Change { field: "metallic".into(), value: Value::from(m) });
+                    }
+                } else if node.node_type == "look"
+                    && matches!(spec.key.as_str(), "roughness" | "metallic")
+                    && let Some(preset) = node.values.get("material").and_then(Value::as_str)
+                    && let Some([r, m]) = nodecraft_node_contract::look_material_preset(preset)
+                {
+                    output.changes.push(Change {
+                        field: "material".into(),
+                        value: Value::String("custom".into()),
+                    });
+                    let other_key = if spec.key == "roughness" { "metallic" } else { "roughness" };
+                    if node.values.get(other_key).is_none() {
+                        let other_val = if other_key == "metallic" { m } else { r };
+                        output.changes.push(Change {
+                            field: other_key.into(),
+                            value: Value::from(other_val),
+                        });
+                    }
+                }
                 output.changes.push(Change { field: spec.key.clone(), value });
             }
         }
@@ -1889,7 +1936,7 @@ mod tests {
 
         assert_eq!(rows.len(), ROWS, "every point should lay out one row");
         let first = &rows[0];
-        assert_eq!(first.fields.len(), 2, "a point row has X and Y fields");
+        assert_eq!(first.fields.len(), 3, "a point row has X, Y, and Z fields");
         let popup_right = popup_right.expect("the popup row laid out");
         for (index, row) in rows.iter().enumerate() {
             assert_eq!(row.index.width(), first.index.width(), "row {index} index width");
@@ -1898,7 +1945,10 @@ mod tests {
             assert_eq!(row.fields[0].right(), first.fields[0].right(), "row {index} X right");
             assert_eq!(row.fields[1].left(), first.fields[1].left(), "row {index} Y left");
             assert_eq!(row.fields[1].right(), first.fields[1].right(), "row {index} Y right");
+            assert_eq!(row.fields[2].left(), first.fields[2].left(), "row {index} Z left");
+            assert_eq!(row.fields[2].right(), first.fields[2].right(), "row {index} Z right");
             assert_eq!(row.fields[0].width(), row.fields[1].width(), "row {index} X/Y widths");
+            assert_eq!(row.fields[1].width(), row.fields[2].width(), "row {index} Y/Z widths");
             assert_eq!(
                 row.remove.rect.right(),
                 popup_right,

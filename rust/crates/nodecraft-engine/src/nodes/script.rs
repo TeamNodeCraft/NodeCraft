@@ -67,10 +67,18 @@ impl BuiltinNode for ScriptNode {
 
         let input_ports = crate::script_rhai::resolve_script_inputs(node.values);
         let mut named_inputs = Vec::with_capacity(input_ports.len());
+        let mut merged_provenance = Vec::new();
         for port in &input_ports {
             let bodies = match ctx.input_state(port) {
                 InputState::Active => match ctx.input_part(&[port.as_str()])? {
-                    Some(part) => part.realized_bodies()?,
+                    Some(part) => {
+                        for body in &part.bodies {
+                            for id in &body.provenance {
+                                crate::push_provenance(&mut merged_provenance, id);
+                            }
+                        }
+                        part.realized_bodies()?
+                    }
                     None => Vec::new(),
                 },
                 InputState::Unconnected | InputState::Inactive => Vec::new(),
@@ -84,7 +92,7 @@ impl BuiltinNode for ScriptNode {
         ctx.warn(warnings);
         let shapes =
             output.into_shapes().ok_or_else(|| "Script task returned no shapes".to_owned())?;
-        Ok(Part::from_bodies(shapes))
+        Ok(Part::from_bodies(shapes).with_provenance(merged_provenance))
     }
 
     fn export_terminal(&self) -> bool {

@@ -221,6 +221,13 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true
     ),
     descriptor!(
+        "pipe",
+        &[PortSpec { name: "path", kind: ValueKind::Sketch, required: true }],
+        ValueKind::Shape,
+        true,
+        true
+    ),
+    descriptor!(
         "loft",
         &[
             PortSpec { name: "bottom", kind: ValueKind::Sketch, required: true },
@@ -298,9 +305,8 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     NodeDescriptor {
         node_type: "plane",
         inputs: &[
-            PortSpec { name: "shape", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "shape", kind: ValueKind::Any, required: false },
             PortSpec { name: "base", kind: ValueKind::Plane, required: false },
-            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
         ],
         output: ValueKind::Plane,
         exact: true,
@@ -684,7 +690,14 @@ const SWEEP_FIELDS: &[NodeFieldSpec] = &[
         "perpendicular",
         &[("perpendicular", "Perpendicular"), ("parallel", "Parallel")],
     ),
+    field_switch("alignProfile", "Auto-align profile", false),
     field_angle("twist", "Twist°", 0.0, Some(-3600.0), Some(3600.0), 1.0),
+    field_unitless("endScale", "End scale", 1.0, Some(0.01), Some(100.0), 0.05),
+];
+
+const PIPE_FIELDS: &[NodeFieldSpec] = &[
+    field_number("diameter", "Diameter", 10.0, Some(0.01), None, 0.5),
+    field_number("wallThickness", "Wall thickness", 0.0, Some(0.0), None, 0.25),
     field_unitless("endScale", "End scale", 1.0, Some(0.01), Some(100.0), 0.05),
 ];
 
@@ -751,25 +764,20 @@ const AXIS_FIELDS: &[NodeFieldSpec] = &[
     field_choice(
         "mode",
         "Mode",
-        "offset",
+        "through-face",
         &[
-            ("offset", "World / Offset"),
             ("through-face", "Through Cylinder / Face"),
-            ("normal-to-face", "Normal to Face"),
             ("edge", "Through Edge"),
             ("two-planes", "Two Planes"),
             ("two-points", "Two Points"),
         ],
     ),
-    field_choice("axis", "Axis", "z", &[("x", "X"), ("y", "Y"), ("z", "Z")]),
     field_number("originX", "Origin X", 0.0, None, None, 0.5),
     field_number("originY", "Origin Y", 0.0, None, None, 0.5),
     field_number("originZ", "Origin Z", 0.0, None, None, 0.5),
     field_number("pointBX", "Point B X", 0.0, None, None, 0.5),
     field_number("pointBY", "Point B Y", 0.0, None, None, 0.5),
     field_number("pointBZ", "Point B Z", 10.0, None, None, 0.5),
-    field_angle("angle", "Angle°", 0.0, Some(-360.0), Some(360.0), 5.0),
-    field_number("axialOffset", "Axial offset", 0.0, None, None, 0.5),
     field_switch("flip", "Flip", false),
 ];
 
@@ -777,20 +785,37 @@ const PLANE_FIELDS: &[NodeFieldSpec] = &[
     field_choice(
         "mode",
         "Mode",
-        "offset",
+        "face",
         &[
-            ("offset", "Offset Plane"),
+            ("face", "Plane / Face"),
             ("tangent", "Tangent to Face"),
-            ("angle", "Plane at Angle"),
             ("midplane", "Midplane"),
+            ("along-path", "Plane on Path"),
         ],
     ),
     field_choice("plane", "Plane", "xy", &[("xy", "XY"), ("xz", "XZ"), ("yz", "YZ")]),
-    field_number("offset", "Offset", 0.0, None, None, 0.5),
-    field_angle("angle", "Angle°", 45.0, Some(-360.0), Some(360.0), 5.0),
-    field_number("axialOffset", "Axial offset", 0.0, None, None, 0.5),
     field_switch("flip", "Flip", false),
 ];
+
+const PLANE_ALONG_PATH_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "mode",
+        "Mode",
+        "face",
+        &[
+            ("face", "Plane / Face"),
+            ("tangent", "Tangent to Face"),
+            ("midplane", "Midplane"),
+            ("along-path", "Plane on Path"),
+        ],
+    ),
+    field_number("distance", "Position (0–1)", 0.5, Some(0.0), Some(1.0), 0.05),
+    field_switch("flip", "Flip", false),
+];
+
+fn plane_fields(mode: &str) -> &'static [NodeFieldSpec] {
+    if mode.eq_ignore_ascii_case("along-path") { PLANE_ALONG_PATH_FIELDS } else { PLANE_FIELDS }
+}
 
 const HOLE_SIMPLE_FIELDS: &[NodeFieldSpec] = &[
     field_choice(
@@ -863,6 +888,22 @@ const LOOK_FIELDS: &[NodeFieldSpec] = &[
     field_unitless("metallic", "Metallic", 0.0, Some(0.0), Some(1.0), 0.01),
 ];
 
+/// Shared `[roughness, metallic]` values for named `look` material presets.
+/// Both the engine (`parse_look_material`) and the inspector read from this one
+/// table so preset defaults and slider values never drift.
+pub fn look_material_preset(name: &str) -> Option<[f64; 2]> {
+    match name {
+        "plastic" => Some([0.32, 0.0]),
+        "matte" => Some([0.78, 0.0]),
+        "painted" => Some([0.22, 0.08]),
+        "anodized" => Some([0.28, 0.82]),
+        "brushed_metal" => Some([0.30, 0.92]),
+        "chrome" => Some([0.07, 0.98]),
+        "rubber" => Some([0.88, 0.0]),
+        _ => None,
+    }
+}
+
 const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("translate", TRANSLATE_FIELDS),
     ("scale", SCALE_FIELDS),
@@ -872,6 +913,7 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("extrude", EXTRUDE_FIELDS),
     ("revolve", REVOLVE_FIELDS),
     ("sweep", SWEEP_FIELDS),
+    ("pipe", PIPE_FIELDS),
     ("loft", LOFT_FIELDS),
     ("surfaceloft", LOFT_FIELDS),
     ("chamfer", CHAMFER_FIELDS),
@@ -976,6 +1018,10 @@ pub fn fields_for(node_type: &str, values: &serde_json::Value) -> &'static [Node
         "hole" => {
             let kind = values.get("holeType").and_then(serde_json::Value::as_str).unwrap_or("");
             hole_fields(kind)
+        }
+        "plane" => {
+            let mode = values.get("mode").and_then(serde_json::Value::as_str).unwrap_or("");
+            plane_fields(mode)
         }
         _ => fields(node_type).unwrap_or(&[]),
     }
@@ -1231,6 +1277,7 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "split",
     "revolve",
     "sweep",
+    "pipe",
     "scatter",
     "circularpattern",
     "linearpattern",
