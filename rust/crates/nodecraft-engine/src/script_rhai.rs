@@ -66,6 +66,23 @@ fn compile_cached(code: &str) -> Result<Arc<rhai::AST>, String> {
     compile_ast_cached(code).map_err(|error| error.to_string())
 }
 
+fn parse_points_2d(pts: rhai::Array) -> Result<Vec<[f64; 2]>, Box<rhai::EvalAltResult>> {
+    let mut points = Vec::with_capacity(pts.len());
+    for (idx, item) in pts.into_iter().enumerate() {
+        let pair = item
+            .into_array()
+            .map_err(|_| rhai_err(format!("profile point {idx} must be a [r, z] array")))?;
+        if pair.len() != 2 {
+            return Err(rhai_err(format!(
+                "profile point {idx} must have 2 coordinates, got {}",
+                pair.len()
+            )));
+        }
+        points.push([as_f64(pair[0].clone(), "r")?, as_f64(pair[1].clone(), "z")?]);
+    }
+    Ok(points)
+}
+
 fn rhai_err(message: impl Into<String>) -> Box<rhai::EvalAltResult> {
     Box::new(rhai::EvalAltResult::ErrorRuntime(
         rhai::Dynamic::from(message.into()),
@@ -250,6 +267,39 @@ fn register_control_helpers(engine: &mut rhai::Engine) {
             make_numeric_control(ScriptControlKind::Unitless, key, label, default, min, max, step)
         },
     );
+    engine.register_fn("length", |key: &str, label: &str, default: rhai::Dynamic| {
+        make_numeric_control(
+            ScriptControlKind::Length,
+            key,
+            label,
+            default,
+            rhai::Dynamic::UNIT,
+            rhai::Dynamic::UNIT,
+            rhai::Dynamic::from(1.0_f64),
+        )
+    });
+    engine.register_fn("angle", |key: &str, label: &str, default: rhai::Dynamic| {
+        make_numeric_control(
+            ScriptControlKind::Angle,
+            key,
+            label,
+            default,
+            rhai::Dynamic::UNIT,
+            rhai::Dynamic::UNIT,
+            rhai::Dynamic::from(1.0_f64),
+        )
+    });
+    engine.register_fn("number", |key: &str, label: &str, default: rhai::Dynamic| {
+        make_numeric_control(
+            ScriptControlKind::Unitless,
+            key,
+            label,
+            default,
+            rhai::Dynamic::UNIT,
+            rhai::Dynamic::UNIT,
+            rhai::Dynamic::from(1.0_f64),
+        )
+    });
     // `switch` is a statement keyword in Rhai, so disable the keyword and
     // parse `switch(key, label, default)` as custom syntax for `fn controls()`.
     engine.disable_symbol("switch");
@@ -835,6 +885,129 @@ impl RhaiScx {
         self.with_host(|host| host.scale(handle, factor).map(|out| out as i64))
     }
 
+    fn scale_xyz(
+        &mut self,
+        b: rhai::Dynamic,
+        sx: rhai::Dynamic,
+        sy: rhai::Dynamic,
+        sz: rhai::Dynamic,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let handle = as_usize(b, "body handle")?;
+        let sx = as_f64(sx, "sx")?;
+        let sy = as_f64(sy, "sy")?;
+        let sz = as_f64(sz, "sz")?;
+        self.with_host(|host| host.scale_xyz(handle, sx, sy, sz).map(|h| h as i64))
+    }
+
+    fn revolve_bezier(
+        &mut self,
+        controls: rhai::Array,
+        angle_deg: rhai::Dynamic,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let pts = parse_points_2d(controls)?;
+        let angle = as_f64(angle_deg, "angle_deg")?;
+        self.with_host(|host| host.revolve_bezier(&pts, angle).map(|h| h as i64))
+    }
+
+    fn revolve_bezier_full(
+        &mut self,
+        controls: rhai::Array,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let pts = parse_points_2d(controls)?;
+        self.with_host(|host| host.revolve_bezier(&pts, 360.0).map(|h| h as i64))
+    }
+
+    fn revolve_profile(
+        &mut self,
+        points: rhai::Array,
+        angle_deg: rhai::Dynamic,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let pts = parse_points_2d(points)?;
+        let angle = as_f64(angle_deg, "angle_deg")?;
+        self.with_host(|host| host.revolve_profile(&pts, angle).map(|h| h as i64))
+    }
+
+    fn revolve_profile_full(
+        &mut self,
+        points: rhai::Array,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let pts = parse_points_2d(points)?;
+        self.with_host(|host| host.revolve_profile(&pts, 360.0).map(|h| h as i64))
+    }
+
+    fn revolve_spline(
+        &mut self,
+        points: rhai::Array,
+        angle_deg: rhai::Dynamic,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let pts = parse_points_2d(points)?;
+        let angle = as_f64(angle_deg, "angle_deg")?;
+        self.with_host(|host| host.revolve_spline(&pts, angle).map(|h| h as i64))
+    }
+
+    fn revolve_spline_full(
+        &mut self,
+        points: rhai::Array,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let pts = parse_points_2d(points)?;
+        self.with_host(|host| host.revolve_spline(&pts, 360.0).map(|h| h as i64))
+    }
+
+    fn loft_circles(&mut self, stations: rhai::Array) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let mut parsed = Vec::with_capacity(stations.len());
+        for (i, item) in stations.into_iter().enumerate() {
+            let row = item.into_array().map_err(|_| {
+                rhai_err(format!("loft station {i} must be [z, radius] or [cx, cy, z, radius]"))
+            })?;
+            match row.len() {
+                2 => {
+                    let z = as_f64(row[0].clone(), "z")?;
+                    let r = as_f64(row[1].clone(), "radius")?;
+                    parsed.push([0.0, 0.0, z, r]);
+                }
+                4 => {
+                    let cx = as_f64(row[0].clone(), "cx")?;
+                    let cy = as_f64(row[1].clone(), "cy")?;
+                    let z = as_f64(row[2].clone(), "z")?;
+                    let r = as_f64(row[3].clone(), "radius")?;
+                    parsed.push([cx, cy, z, r]);
+                }
+                other => {
+                    return Err(rhai_err(format!(
+                        "loft station {i} expected 2 or 4 numbers, got {other}"
+                    )));
+                }
+            }
+        }
+        self.with_host(|host| host.loft_circles(&parsed).map(|h| h as i64))
+    }
+
+    fn pipe(
+        &mut self,
+        points: rhai::Array,
+        radius: rhai::Dynamic,
+    ) -> Result<i64, Box<rhai::EvalAltResult>> {
+        let mut pts = Vec::with_capacity(points.len());
+        for (i, item) in points.into_iter().enumerate() {
+            let row = item
+                .into_array()
+                .map_err(|_| rhai_err(format!("pipe point {i} must be [x, y, z]")))?;
+            if row.len() != 3 {
+                return Err(rhai_err(format!(
+                    "pipe point {i} expected 3 numbers, got {}",
+                    row.len()
+                )));
+            }
+            pts.push([
+                as_f64(row[0].clone(), "x")?,
+                as_f64(row[1].clone(), "y")?,
+                as_f64(row[2].clone(), "z")?,
+            ]);
+        }
+        let r = as_f64(radius, "radius")?;
+        self.with_host(|host| host.pipe(&pts, r).map(|h| h as i64))
+    }
+
     fn mirror(
         &mut self,
         b: rhai::Dynamic,
@@ -1090,6 +1263,16 @@ fn register_scx(engine: &mut rhai::Engine) {
     engine.register_fn("translate", RhaiScx::translate);
     engine.register_fn("rotate", RhaiScx::rotate);
     engine.register_fn("scale", RhaiScx::scale);
+    engine.register_fn("scale", RhaiScx::scale_xyz);
+    engine.register_fn("scale_xyz", RhaiScx::scale_xyz);
+    engine.register_fn("revolve_bezier", RhaiScx::revolve_bezier);
+    engine.register_fn("revolve_bezier", RhaiScx::revolve_bezier_full);
+    engine.register_fn("revolve_profile", RhaiScx::revolve_profile);
+    engine.register_fn("revolve_profile", RhaiScx::revolve_profile_full);
+    engine.register_fn("revolve_spline", RhaiScx::revolve_spline);
+    engine.register_fn("revolve_spline", RhaiScx::revolve_spline_full);
+    engine.register_fn("loft_circles", RhaiScx::loft_circles);
+    engine.register_fn("pipe", RhaiScx::pipe);
     engine.register_fn("mirror", RhaiScx::mirror);
     engine.register_fn("place_on_normal", RhaiScx::place_on_normal);
     engine.register_fn("place_on_normal", RhaiScx::place_on_normal_map);
@@ -1169,6 +1352,26 @@ fn json_to_rhai_dynamic(value: &serde_json::Value) -> Result<rhai::Dynamic, Stri
     }
 }
 
+fn dynamic_to_data_json(value: &rhai::Dynamic) -> Result<serde_json::Value, String> {
+    if value.is_array() {
+        let arr = value.clone().cast::<rhai::Array>();
+        let mut out = Vec::with_capacity(arr.len());
+        for item in &arr {
+            out.push(dynamic_to_data_json(item)?);
+        }
+        return Ok(serde_json::Value::Array(out));
+    }
+    if value.is_map() {
+        let map = value.clone().cast::<rhai::Map>();
+        let mut out = serde_json::Map::new();
+        for (k, v) in &map {
+            out.insert(k.to_string(), dynamic_to_data_json(v)?);
+        }
+        return Ok(serde_json::Value::Object(out));
+    }
+    dynamic_to_scalar_json(value)
+}
+
 fn extract_param_map(
     value: &rhai::Dynamic,
 ) -> Result<Option<BTreeMap<String, serde_json::Value>>, String> {
@@ -1176,9 +1379,9 @@ fn extract_param_map(
         let map = value.clone().cast::<rhai::Map>();
         let mut params = BTreeMap::new();
         for (key, item) in map {
-            let scalar = dynamic_to_scalar_json(&item)
+            let val = dynamic_to_data_json(&item)
                 .map_err(|error| format!("parameter {key:?}: {error}"))?;
-            params.insert(key.to_string(), scalar);
+            params.insert(key.to_string(), val);
         }
         return Ok(Some(params));
     }
@@ -1189,6 +1392,63 @@ fn extract_param_map(
         return Ok(Some(params));
     }
     Ok(None)
+}
+
+/// Output from a pure-data Rhai script (one that does not call `scx`).
+pub(crate) enum ScriptDataOutput {
+    Single(crate::data_eval::DataValue),
+    Map(Vec<(String, crate::data_eval::DataValue)>),
+}
+
+/// Evaluate a pure-data Rhai script (no `scx` calls) with optional wired
+/// `DataValue` inputs overlaid on its controls/values. Returns `Ok(None)` for
+/// geometry scripts that reference `scx` or return `()`.
+pub(crate) fn evaluate_script_data(
+    code: &str,
+    values: &serde_json::Value,
+    wired: &std::collections::HashMap<&str, crate::data_eval::DataValue>,
+) -> Result<Option<ScriptDataOutput>, String> {
+    if cancel::current_stop().is_set() {
+        return Err("cancelled".to_owned());
+    }
+    if code.trim().is_empty() || mentions_identifier(code, "scx") {
+        return Ok(None);
+    }
+    let ast = compile_cached(code)?;
+    let engine = new_sandboxed_engine();
+    let mut scope = rhai::Scope::new();
+    let mut params_map = rhai::Map::new();
+    let mut merged = collect_param_script_inputs(values);
+    for (&k, v) in wired {
+        merged.insert(k.to_owned(), v.to_json());
+    }
+    for (key, value) in merged {
+        let dynamic = json_to_rhai_dynamic(&value)
+            .map_err(|error| format!("invalid script parameter {key:?}: {error}"))?;
+        params_map.insert(key.as_str().into(), dynamic.clone());
+        if key != "scx" && key != "params" {
+            scope.push_dynamic(key, dynamic);
+        }
+    }
+    scope.push("params", params_map);
+    let output =
+        engine.eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &ast).map_err(format_rhai_error)?;
+    if output.is_unit() {
+        return Ok(None);
+    }
+    if output.is_map() {
+        let map = output.cast::<rhai::Map>();
+        let mut entries = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            let json = dynamic_to_data_json(&v)?;
+            if let Some(dv) = crate::data_eval::DataValue::from_json(&json) {
+                entries.push((k.to_string(), dv));
+            }
+        }
+        return Ok(Some(ScriptDataOutput::Map(entries)));
+    }
+    let json = dynamic_to_data_json(&output)?;
+    Ok(crate::data_eval::DataValue::from_json(&json).map(ScriptDataOutput::Single))
 }
 
 fn collect_param_script_inputs(
@@ -1289,6 +1549,10 @@ fn extract_output_handles(value: rhai::Dynamic, uses_scx: bool) -> Result<Vec<Bo
         return Ok(vec![handle]);
     }
     if value.is_array() {
+        if !uses_scx {
+            let _ = dynamic_to_data_json(&value)?;
+            return Ok(Vec::new());
+        }
         let arr = value.into_array().map_err(|_| "expected array of body handles".to_owned())?;
         return as_usize_vec(arr, "script output handle").map_err(|e| e.to_string());
     }

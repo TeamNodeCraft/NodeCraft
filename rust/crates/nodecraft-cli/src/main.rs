@@ -269,7 +269,7 @@ fn run() -> Result<(), String> {
     let request = json!({
         "requestId": 1,
         "targets": targets,
-        "meshTargets": if args.mesh { targets.clone() } else { Vec::<String>::new() },
+        "meshTargets": targets,
         "nodes": nodes,
         "connections": connections,
         "binaryMesh": true,
@@ -376,11 +376,36 @@ fn run() -> Result<(), String> {
         }
         println!("exported: {}", produced.display());
     }
-    if !response
+    let has_node_errors = !response
         .get("nodeErrors")
         .and_then(Value::as_object)
-        .map_or(true, |errors| errors.is_empty())
-    {
+        .map_or(true, |errors| errors.is_empty());
+    let has_empty_targets =
+        response.get("emptyTargets").and_then(Value::as_array).is_some_and(|empty| {
+            empty.iter().filter_map(Value::as_str).any(|id| {
+                // Data-only nodes (parameters, math, range, etc.) intentionally emit no mesh.
+                let ntype = nodes
+                    .iter()
+                    .find(|n| n.get("id").and_then(Value::as_str) == Some(id))
+                    .and_then(|n| n.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                !matches!(
+                    ntype,
+                    "parameters"
+                        | "math"
+                        | "range"
+                        | "valuelist"
+                        | "listdispatch"
+                        | "xy"
+                        | "xyz"
+                        | "quaternion"
+                        | "frame"
+                        | "datum"
+                )
+            })
+        });
+    if has_node_errors || has_empty_targets {
         std::process::exit(1);
     }
     Ok(())
@@ -395,6 +420,7 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
     let output =
         nodecraft_engine::evaluate_exact(request, nodecraft_engine::EngineCache::new(), None);
     let mut target_reports = serde_json::Map::new();
+    let mut display_errors: BTreeMap<String, String> = BTreeMap::new();
     for id in targets {
         let mut entry = serde_json::Map::new();
         if let Some(part) = output.exact_parts.get(id) {
@@ -404,7 +430,7 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
             let mut min = [f64::INFINITY; 3];
             let mut max = [f64::NEG_INFINITY; 3];
             let mut has_bounds = false;
-            for brep in &realized {
+            for (body_idx, brep) in realized.iter().enumerate() {
                 faces += brep.faces().count();
                 edges += brep.edges().len();
                 if let Some((lo, hi)) = brep.bounds() {
@@ -413,6 +439,11 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
                         min[axis] = min[axis].min(lo[axis]);
                         max[axis] = max[axis].max(hi[axis]);
                     }
+                }
+                if let Err(err) = nodecraft_layers::plan_kernel(brep, 0.05, None) {
+                    display_errors
+                        .entry(id.clone())
+                        .or_insert_with(|| format!("body[{body_idx}]: {err}"));
                 }
             }
             let datums: Vec<Value> = part
@@ -449,12 +480,14 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
     if args.time {
         println!("TIME {:.3} ms", output.response.evaluation_ms);
     }
+    let ok = output.response.node_errors.is_empty() && display_errors.is_empty();
     if args.json {
         let summary = json!({
             "graph": args.graph.to_string_lossy(),
-            "ok": output.response.node_errors.is_empty(),
+            "ok": ok,
             "evaluationMs": output.response.evaluation_ms,
             "nodeErrors": output.response.node_errors,
+            "displayErrors": display_errors,
             "nodeWarnings": output.response.node_warnings,
             "targets": target_reports,
         });
@@ -462,6 +495,9 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
     } else {
         for (id, msg) in &output.response.node_errors {
             println!("ERROR {id}: {msg}");
+        }
+        for (id, msg) in &display_errors {
+            println!("DISPLAY ERROR {id}: {msg}");
         }
         for (id, warns) in &output.response.node_warnings {
             for warn in warns {
@@ -492,11 +528,11 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
                 .unwrap_or_default();
             println!("{id}: bodies={bodies} faces={faces} edges={edges}{bounds}{datums}");
         }
-        if output.response.node_errors.is_empty() {
+        if ok {
             println!("OK");
         }
     }
-    if !output.response.node_errors.is_empty() {
+    if !ok {
         std::process::exit(1);
     }
     Ok(())

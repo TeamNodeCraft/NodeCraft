@@ -3191,6 +3191,136 @@ pub(crate) fn build_ghost_pick_data(edges: &[crate::adapter::DisplayEdge]) -> Gh
     data
 }
 
+/// Build a Phase 2 path-tracer BVH from prepared world-space object geometry.
+fn build_gi_bvh_from_prepared(
+    prepared: Option<&PreparedObject>,
+    view: &ViewSettings,
+) -> crate::gpu_gi::GiBvhScene {
+    let Some(prepared) = prepared else {
+        return crate::gpu_gi::GiBvhScene::empty();
+    };
+    if prepared.vertices.is_empty() || prepared.indices.len() < 3 {
+        return crate::gpu_gi::GiBvhScene::empty();
+    }
+    let roughness = view.roughness.clamp(0.045, 1.0);
+    let metallic = view.metallic.clamp(0.0, 1.0);
+    let vertices: Vec<crate::gpu_gi::GiVertex> = prepared
+        .vertices
+        .iter()
+        .map(|v| crate::gpu_gi::GiVertex {
+            pos_metallic: [v.position[0], v.position[1], v.position[2], metallic],
+            norm_roughness: [v.normal[0], v.normal[1], v.normal[2], roughness],
+            albedo_pad: [
+                crate::gpu_gi::decode_srgb_channel(v.colour[0]),
+                crate::gpu_gi::decode_srgb_channel(v.colour[1]),
+                crate::gpu_gi::decode_srgb_channel(v.colour[2]),
+                1.0,
+            ],
+        })
+        .collect();
+    let mut triangles = Vec::with_capacity(prepared.indices.len() / 3);
+    for tri in prepared.indices.chunks_exact(3) {
+        let [v0, v1, v2] = [tri[0], tri[1], tri[2]];
+        if (v0 as usize) < vertices.len()
+            && (v1 as usize) < vertices.len()
+            && (v2 as usize) < vertices.len()
+        {
+            triangles.push(crate::gpu_gi::GiTriangle { v0, v1, v2, _pad: 0 });
+        }
+    }
+    crate::gpu_gi::build_bvh(vertices, triangles)
+}
+
+/// Build a Phase 2 path-tracer BVH directly from GPU `PlanInstance`s (the
+/// primary geometry representation for all evaluated B-rep parts/assemblies).
+fn build_gi_bvh_from_plans(
+    plans: &[nodecraft_display::PlanInstance],
+    view: &ViewSettings,
+) -> crate::gpu_gi::GiBvhScene {
+    if plans.is_empty() {
+        return crate::gpu_gi::GiBvhScene::empty();
+    }
+    let default_roughness = view.roughness.clamp(0.045, 1.0);
+    let default_metallic = view.metallic.clamp(0.0, 1.0);
+    let default_srgb = DEFAULT_FACE_COLOUR;
+
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    for inst in plans {
+        for face in &inst.plan.faces {
+            total_verts += face.positions.len();
+            total_tris += face.triangles.len();
+        }
+    }
+    if total_verts == 0 || total_tris == 0 {
+        return crate::gpu_gi::GiBvhScene::empty();
+    }
+
+    let mut vertices = Vec::with_capacity(total_verts);
+    let mut triangles = Vec::with_capacity(total_tris);
+
+    for inst in plans {
+        let mat =
+            glam::Mat4::from_cols_array_2d(&crate::plan_math::instance_matrix(&inst.placement));
+        let lin = glam::Mat3::from_mat4(mat);
+        let normal_mat =
+            if lin.determinant().abs() > 1.0e-8 { lin.inverse().transpose() } else { lin };
+        let (roughness, metallic) = if view.override_material {
+            (default_roughness, default_metallic)
+        } else if let Some([r, m]) = inst.material {
+            (r.clamp(0.045, 1.0), m.clamp(0.0, 1.0))
+        } else {
+            (default_roughness, default_metallic)
+        };
+
+        for face in &inst.plan.faces {
+            let srgb = if view.ignore_look_colors {
+                default_srgb
+            } else {
+                inst.face_colors.get(face.face as usize).copied().unwrap_or(default_srgb)
+            };
+            let albedo = [
+                crate::gpu_gi::decode_srgb_channel(srgb[0]),
+                crate::gpu_gi::decode_srgb_channel(srgb[1]),
+                crate::gpu_gi::decode_srgb_channel(srgb[2]),
+                1.0,
+            ];
+            let base = vertices.len() as u32;
+            for (vi, p) in face.positions.iter().enumerate() {
+                let wp = mat.transform_point3(glam::Vec3::new(p.x as f32, p.y as f32, p.z as f32));
+                let wn = face
+                    .normals
+                    .get(vi)
+                    .map(|n| {
+                        normal_mat
+                            .mul_vec3(glam::Vec3::new(n.x as f32, n.y as f32, n.z as f32))
+                            .normalize_or_zero()
+                    })
+                    .filter(|n| n.length_squared() > 1.0e-6)
+                    .unwrap_or(glam::Vec3::Z);
+                vertices.push(crate::gpu_gi::GiVertex {
+                    pos_metallic: [wp.x, wp.y, wp.z, metallic],
+                    norm_roughness: [wn.x, wn.y, wn.z, roughness],
+                    albedo_pad: albedo,
+                });
+            }
+            let face_verts = face.positions.len() as u32;
+            for &[i0, i1, i2] in &face.triangles {
+                if i0 < face_verts && i1 < face_verts && i2 < face_verts {
+                    triangles.push(crate::gpu_gi::GiTriangle {
+                        v0: base + i0,
+                        v1: base + i1,
+                        v2: base + i2,
+                        _pad: 0,
+                    });
+                }
+            }
+        }
+    }
+
+    crate::gpu_gi::build_bvh(vertices, triangles)
+}
+
 /// A display payload that must become visible in the same activation as its
 /// plan set: edge draw data, object mesh, picking display, diagnostics and the
 /// displayed target. The payload waits for `PlanState::activation` instead of
@@ -3200,6 +3330,7 @@ struct PendingDisplay {
     edges: StagedEdges,
     source_mesh: Option<nodecraft_protocol::Mesh>,
     prepared: Option<PreparedObject>,
+    gi_bvh: Option<(u64, crate::gpu_gi::GiBvhScene)>,
     diagnostics: Option<Vec<String>>,
     target: Option<String>,
     /// The preview to show with this payload when it activates. `None` retires
@@ -3439,6 +3570,10 @@ pub struct GpuViewport {
     axis_renderer: Arc<AxisRenderer>,
     shadow_catcher: Arc<Mutex<ShadowCatcherRenderer>>,
     ssao_pass: Arc<Mutex<crate::gpu_ssao::SsaoPass>>,
+    gi_pass: Arc<Mutex<crate::gpu_gi::GiPass>>,
+    gi_plans: Vec<nodecraft_display::PlanInstance>,
+    gi_bvh_dirty: bool,
+    gi_revision: u64,
     section_cap: Arc<Mutex<crate::gpu_section::SectionCapRenderer>>,
     object: Arc<Mutex<ObjectRenderer>>,
     /// GPU-evaluated plan mesh; falls back to the CPU object above.
@@ -3625,6 +3760,13 @@ impl GpuViewport {
             scene_samples,
         )));
         rs.renderer.write().callback_resources.insert(ssao_pass.clone());
+        let gi_pass = Arc::new(Mutex::new(crate::gpu_gi::GiPass::new(
+            &rs.device,
+            rs.target_format,
+            scene_depth,
+            scene_samples,
+        )));
+        rs.renderer.write().callback_resources.insert(gi_pass.clone());
         let section_cap = Arc::new(Mutex::new(crate::gpu_section::SectionCapRenderer::new(
             &rs.device,
             rs.target_format,
@@ -3690,6 +3832,10 @@ impl GpuViewport {
             axis_renderer,
             shadow_catcher,
             ssao_pass,
+            gi_pass,
+            gi_plans: Vec::new(),
+            gi_bvh_dirty: false,
+            gi_revision: 0,
             section_cap,
             object,
             plan,
@@ -3735,6 +3881,12 @@ impl GpuViewport {
         key
     }
 
+    /// No-op: Studio GI now runs deterministically from the rasterized depth &
+    /// color buffers in `gpu_ssao` (zero BVH build stall, zero ghosting).
+    fn sync_gi_bvh(&mut self, _fallback_prepared: Option<&PreparedObject>) {
+        self.gi_bvh_dirty = false;
+    }
+
     pub fn set_plans(
         &mut self,
         plans: Vec<nodecraft_display::PlanInstance>,
@@ -3742,6 +3894,9 @@ impl GpuViewport {
         colour: Option<[f32; 3]>,
         snapshot: u64,
     ) -> crate::gpu_plan::PlanSetState {
+        self.gi_plans = plans.clone();
+        self.gi_bvh_dirty = true;
+        self.sync_gi_bvh(None);
         let status = self
             .plan
             .lock()
@@ -3768,6 +3923,12 @@ impl GpuViewport {
         let wait_activation =
             self.plan.lock().map(|plan| plan.activation().wrapping_add(1)).unwrap_or(0);
         let prepared = display.as_ref().map(|display| prepare_object(display, &self.view));
+        let gi_bvh = if self.gi_plans.is_empty() && self.view.studio_gi {
+            self.gi_revision = self.gi_revision.wrapping_add(1);
+            Some((self.gi_revision, build_gi_bvh_from_prepared(prepared.as_ref(), &self.view)))
+        } else {
+            None
+        };
         // The payload carries the preview it will show with. Retiring it here,
         // rather than immediately after the app stages the display, keeps the
         // current geometry previewed until this pair activates. A live drag
@@ -3809,6 +3970,7 @@ impl GpuViewport {
                 },
                 source_mesh,
                 prepared,
+                gi_bvh,
                 diagnostics,
                 target,
                 preview,
@@ -3897,6 +4059,12 @@ impl GpuViewport {
             || self.view.edges != view.edges
             || self.view.triangles != view.triangles
             || self.view.normals != view.normals;
+        let gi_toggled_on = !self.view.studio_gi && view.studio_gi;
+        let gi_material_changed = self.view.roughness != view.roughness
+            || self.view.metallic != view.metallic
+            || self.view.override_material != view.override_material
+            || self.view.ignore_look_colors != view.ignore_look_colors
+            || self.view.face_colours != view.face_colours;
         self.view = view;
         if let Ok(mut plan) = self.plan.lock() {
             plan.set_triangles(view.triangles);
@@ -3910,8 +4078,26 @@ impl GpuViewport {
             // colour table is rewritten.
             plan.set_face_colours(view.face_colours);
         }
+        if gi_material_changed {
+            self.gi_bvh_dirty = true;
+        }
         if rebuild {
             self.set_mesh(display, true);
+            if self.view.studio_gi && self.gi_bvh_dirty {
+                let prepared = self
+                    .gi_plans
+                    .is_empty()
+                    .then(|| display.map(|d| prepare_object(d, &self.view)))
+                    .flatten();
+                self.sync_gi_bvh(prepared.as_ref());
+            }
+        } else if (gi_toggled_on || gi_material_changed) && self.view.studio_gi {
+            let prepared = self
+                .gi_plans
+                .is_empty()
+                .then(|| display.map(|d| prepare_object(d, &self.view)))
+                .flatten();
+            self.sync_gi_bvh(prepared.as_ref());
         }
     }
 
@@ -3956,6 +4142,10 @@ impl GpuViewport {
             Some(preview) => transform_bounds(self.display_bounds, preview.transform),
             None => self.display_bounds,
         };
+        if self.gi_plans.is_empty() {
+            self.gi_bvh_dirty = true;
+            self.sync_gi_bvh(prepared.as_ref());
+        }
         let (object_vertices, object_face_ids, object_indices) = prepared
             .map(|prepared| (prepared.vertices, prepared.face_ids, prepared.indices))
             .unwrap_or_default();
@@ -4336,6 +4526,13 @@ impl GpuViewport {
         self.backdrop_id
     }
 
+    /// Repaint schedule for Phase 2 progressive Studio GI convergence.
+    /// Real-time deterministic Studio GI completes in a single frame with zero
+    /// temporal coalescing or background refinement loops.
+    pub fn gi_repaint_delay(&self) -> Option<std::time::Duration> {
+        None
+    }
+
     fn build_pass_uniforms(
         &self,
         camera: &Camera,
@@ -4496,9 +4693,13 @@ impl GpuViewport {
             ],
             clip_plane,
         };
-        // Disable unclipped SSAO while a section cut is active so interior
-        // geometry behind the cut plane never ghosts through the solid cap.
-        let ssao_camera = if view.ssao && !view.translucent && !view.zebra && !view.clip_enabled {
+        // Disable unclipped screen-space AO/GI while a section cut is active so
+        // interior geometry behind the cut plane never bleeds through the solid cap.
+        let ssao_camera = if (view.ssao || view.studio_gi)
+            && !view.translucent
+            && !view.zebra
+            && !view.clip_enabled
+        {
             let diag = ((bounds.max.x - bounds.min.x).powi(2)
                 + (bounds.max.y - bounds.min.y).powi(2)
                 + (bounds.max.z - bounds.min.z).powi(2))
@@ -4618,11 +4819,10 @@ impl GpuViewport {
             );
         }
 
-        let mut ssao_ready = false;
+        let mut ssao_depth_ready = false;
         if plan_active
-            && let Some((ssao_vp, ssao_radius, is_perspective)) = pass_uniforms.ssao_camera
+            && let Some((ssao_vp, _, _)) = pass_uniforms.ssao_camera
             && let Ok(plan) = self.plan.lock()
-            && let Ok(mut ssao) = self.ssao_pass.lock()
         {
             plan.prepare_camera_depth(&self.queue, &pass_uniforms.object, ssao_vp);
             let mut depth_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4642,28 +4842,13 @@ impl GpuViewport {
             });
             plan.paint_camera_depth(&mut depth_pass);
             drop(depth_pass);
-            let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
-                ssao_vp,
-                invert4x4(ssao_vp),
-                ssao_radius,
-                is_perspective,
-                w,
-                h,
-            );
-            ssao.compute(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &target.ssao_depth_view,
-                ssao_uniforms,
-                w,
-                h,
-            );
-            ssao_ready = true;
+            ssao_depth_ready = true;
         }
 
         let (view, resolve_target) =
             scene_color_attachment(samples, &target.color_view, &target.resolve_view);
+        // Pass A: opaque lit scene (resolved into `target.resolve_view` so Phase 1
+        // GTAO + 1-bounce SSGI + SSR can sample the resolved lit color buffer).
         {
             let mut scene_pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4681,11 +4866,11 @@ impl GpuViewport {
                         view: &target.depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(if self.reversed_depth { 0.0 } else { 1.0 }),
-                            store: wgpu::StoreOp::Discard,
+                            store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(0),
-                            store: wgpu::StoreOp::Discard,
+                            store: wgpu::StoreOp::Store,
                         }),
                     }),
                     timestamp_writes: None,
@@ -4723,22 +4908,88 @@ impl GpuViewport {
             if draw_shadow_catcher && let Ok(sc) = self.shadow_catcher.lock() {
                 sc.paint(&mut scene_pass);
             }
+        }
+
+        let mut ssao_ready = false;
+        if ssao_depth_ready
+            && let Some((ssao_vp, ssao_radius, is_perspective)) = pass_uniforms.ssao_camera
+            && let Ok(mut ssao) = self.ssao_pass.lock()
+        {
+            let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
+                ssao_vp,
+                invert4x4(ssao_vp),
+                ssao_radius,
+                is_perspective,
+                w,
+                h,
+            )
+            .with_studio_gi(
+                capture_view.ssao,
+                capture_view.studio_gi,
+                capture_view.roughness,
+                capture_view.metallic,
+                capture_view.ambient_intensity,
+            );
+            ssao.compute(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                &target.ssao_depth_view,
+                &target.resolve_view,
+                ssao_uniforms,
+                w,
+                h,
+            );
+            ssao_ready = true;
+        }
+
+        // Pass C: composite SSGI/SSR/GTAO onto shaded faces, then draw crisp CAD overlays.
+        {
+            let mut overlay_pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("viewport-offscreen-overlays"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &target.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            overlay_pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
             if ssao_ready && let Ok(ssao) = self.ssao_pass.lock() {
-                ssao.paint_composite(&mut scene_pass);
+                ssao.paint_composite(&mut overlay_pass);
             }
             if let Ok(mut plan) = self.plan.lock() {
                 plan.paint_edges_with_override(
-                    &mut scene_pass,
+                    &mut overlay_pass,
                     plan_active,
                     Some(capture_view.edges),
                     false,
                 );
             }
             if pass_uniforms.grid.is_some() {
-                self.grid_renderer.paint(&mut scene_pass);
+                self.grid_renderer.paint(&mut overlay_pass);
             }
             if pass_uniforms.axis.is_some() {
-                self.axis_renderer.paint(&mut scene_pass);
+                self.axis_renderer.paint(&mut overlay_pass);
             }
         }
 
@@ -4915,6 +5166,7 @@ impl GpuViewport {
             axis,
             shadow_catcher,
             section_spec,
+            standard_view_proj: pass.view_proj,
             ssao_camera: pass.ssao_camera,
             pick: self.pick.clone(),
             pick_frame,
@@ -4969,6 +5221,9 @@ pub struct GpuCallback {
     pub axis: Option<AxisUniforms>,
     pub shadow_catcher: Option<ShadowCatcherUniforms>,
     pub section_spec: Option<crate::gpu_section::SectionPlaneSpec>,
+    /// Standard z=[0..1] (near=0, far=1) view-projection matrix for raytraced Studio GI
+    /// (independent of reversed-depth rasterization).
+    pub standard_view_proj: [[f32; 4]; 4],
     pub ssao_camera: Option<([[f32; 4]; 4], f32, bool)>,
     /// Copied from the viewport each frame; checked before touching any
     /// profiler resource.
@@ -5063,6 +5318,12 @@ impl GpuCallback {
                     object.set_transform(Some(preview.transform), preview.alpha);
                 }
             }
+            if let Some((rev, bvh)) = pending.gi_bvh
+                && let Some(gi_res) = resources.get::<Arc<Mutex<crate::gpu_gi::GiPass>>>()
+                && let Ok(mut gi) = gi_res.lock()
+            {
+                gi.upload_scene(device, rev, &bvh);
+            }
             if let Some(backdrop) = resources.get::<Arc<Mutex<BackdropRenderer>>>()
                 && let Ok(mut backdrop) = backdrop.lock()
             {
@@ -5099,6 +5360,7 @@ impl GpuCallback {
         let axis = resources.get::<Arc<AxisRenderer>>();
         let shadow_catcher = resources.get::<Arc<Mutex<ShadowCatcherRenderer>>>();
         let ssao_pass = resources.get::<Arc<Mutex<crate::gpu_ssao::SsaoPass>>>();
+        let gi_pass = resources.get::<Arc<Mutex<crate::gpu_gi::GiPass>>>();
         let section_cap = resources.get::<Arc<Mutex<crate::gpu_section::SectionCapRenderer>>>();
         let blit_shared = resources.get::<Arc<BlitShared>>();
         let plan_transform = drawn.plan_transform().unwrap_or_else(identity_matrix);
@@ -5168,12 +5430,10 @@ impl GpuCallback {
                             [0.24, 0.27, 0.31, 1.0],
                         );
                     }
-                    let mut ssao_ready = false;
+                    let mut ssao_depth_ready = false;
                     if plan_active
-                        && let Some((ssao_vp, ssao_radius, is_perspective)) = self.ssao_camera
-                        && let Some(ssao_res) = ssao_pass
+                        && let Some((ssao_vp, _, _)) = self.ssao_camera
                         && let Ok(plan) = self.plan.lock()
-                        && let Ok(mut ssao) = ssao_res.lock()
                     {
                         let depth_uniforms = self.object.with_extra(plan_transform);
                         plan.prepare_camera_depth(queue, &depth_uniforms, ssao_vp);
@@ -5197,27 +5457,12 @@ impl GpuCallback {
                             });
                         plan.paint_camera_depth(&mut depth_pass);
                         drop(depth_pass);
-                        let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
-                            ssao_vp,
-                            invert4x4(ssao_vp),
-                            ssao_radius,
-                            is_perspective,
-                            size[0],
-                            size[1],
-                        );
-                        ssao.compute(
-                            device,
-                            queue,
-                            encoder,
-                            &target.ssao_depth_view,
-                            ssao_uniforms,
-                            size[0],
-                            size[1],
-                        );
-                        ssao_ready = true;
+                        ssao_depth_ready = true;
                     }
                     let (view, resolve_target) =
                         scene_color_attachment(samples, &target.color_view, &target.resolve_view);
+                    // Pass A: opaque lit scene (resolves into `target.resolve_view` so Phase 1
+                    // GTAO + 1-bounce SSGI + SSR can read the lit opaque scene color buffer).
                     crate::gpu_profiler::render_pass(
                         profiler.as_deref_mut(),
                         crate::gpu_profiler::pass::SCENE,
@@ -5242,11 +5487,11 @@ impl GpuCallback {
                                         } else {
                                             1.0
                                         }),
-                                        store: wgpu::StoreOp::Discard,
+                                        store: wgpu::StoreOp::Store,
                                     }),
                                     stencil_ops: Some(wgpu::Operations {
                                         load: wgpu::LoadOp::Clear(0),
-                                        store: wgpu::StoreOp::Discard,
+                                        store: wgpu::StoreOp::Store,
                                     }),
                                 },
                             ),
@@ -5289,33 +5534,121 @@ impl GpuCallback {
                             {
                                 sc.paint(pass);
                             }
-                            // Composite SSAO onto shaded faces before crisp edges,
-                            // grid, and axes so line overlays stay unmodulated.
-                            if ssao_ready
-                                && let Some(ssao_res) = ssao_pass
-                                && let Ok(ssao) = ssao_res.lock()
-                            {
-                                ssao.paint_composite(pass);
-                            }
-                            if let Ok(mut plan) = self.plan.lock() {
-                                plan.paint_edges(pass, plan_active);
-                            }
-                            renderer.paint(
-                                &frame,
-                                pass,
-                                [0.0, 0.0, size[0] as f32, size[1] as f32],
-                            );
-                            // The axis lines belong to the XY ground grid: the
-                            // grid toggle hides the grid shader's X/Y axes and
-                            // the world Z axis together.
-                            if self.grid.is_some() {
-                                grid.paint(pass);
-                            }
-                            if self.axis.is_some() {
-                                axis.paint(pass);
-                            }
                         },
                     );
+
+                    // Real-time deterministic GTAO + 1-bounce colored SSGI + binary-refined SSR
+                    // directly locked to the rasterized depth buffer (zero coalescing, zero ghosting).
+                    let mut ssao_ready = false;
+                    if ssao_depth_ready
+                        && let Some((ssao_vp, ssao_radius, is_perspective)) = self.ssao_camera
+                        && let Some(ssao_res) = ssao_pass
+                        && let Ok(mut ssao) = ssao_res.lock()
+                    {
+                        let ssao_uniforms = crate::gpu_ssao::ssao_uniforms_from_camera(
+                            ssao_vp,
+                            invert4x4(ssao_vp),
+                            ssao_radius,
+                            is_perspective,
+                            size[0],
+                            size[1],
+                        )
+                        .with_studio_gi(
+                            self.view.ssao,
+                            self.view.studio_gi,
+                            self.view.roughness,
+                            self.view.metallic,
+                            self.view.ambient_intensity,
+                        );
+                        ssao.compute(
+                            device,
+                            queue,
+                            encoder,
+                            &target.ssao_depth_view,
+                            &target.resolve_view,
+                            ssao_uniforms,
+                            size[0],
+                            size[1],
+                        );
+                        ssao_ready = true;
+                    }
+
+                    let gi_visible = false;
+                    let gi_blend = 0.0_f32;
+                    let _ = gi_pass;
+
+                    // Pass C: composite Phase 1 SSGI/SSR/GTAO + Phase 2 Studio GI, then draw
+                    // crisp CAD edges, highlights, gizmos, grid, and axes ON TOP.
+                    {
+                        let mut overlay_pass = encoder
+                            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("viewport-overlays"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view,
+                                    depth_slice: None,
+                                    resolve_target,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Load,
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: Some(
+                                    wgpu::RenderPassDepthStencilAttachment {
+                                        view: &target.depth_view,
+                                        depth_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Load,
+                                            store: wgpu::StoreOp::Discard,
+                                        }),
+                                        stencil_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Load,
+                                            store: wgpu::StoreOp::Discard,
+                                        }),
+                                    },
+                                ),
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            })
+                            .forget_lifetime();
+                        overlay_pass.set_viewport(
+                            0.0,
+                            0.0,
+                            size[0] as f32,
+                            size[1] as f32,
+                            0.0,
+                            1.0,
+                        );
+                        if ssao_ready
+                            && gi_blend < 0.999
+                            && let Some(ssao_res) = ssao_pass
+                            && let Ok(ssao) = ssao_res.lock()
+                        {
+                            ssao.paint_composite(&mut overlay_pass);
+                        }
+                        if gi_visible
+                            && let Some(gi_res) = gi_pass
+                            && let Ok(gi) = gi_res.lock()
+                        {
+                            gi.paint_composite(&mut overlay_pass);
+                        }
+                        if let Ok(mut plan) = self.plan.lock() {
+                            plan.paint_edges(&mut overlay_pass, plan_active);
+                        }
+                        renderer.paint(
+                            &frame,
+                            &mut overlay_pass,
+                            [0.0, 0.0, size[0] as f32, size[1] as f32],
+                        );
+                        // The axis lines belong to the XY ground grid: the
+                        // grid toggle hides the grid shader's X/Y axes and
+                        // the world Z axis together.
+                        if self.grid.is_some() {
+                            grid.paint(&mut overlay_pass);
+                        }
+                        if self.axis.is_some() {
+                            axis.paint(&mut overlay_pass);
+                        }
+                    }
                 }
             }
         }
@@ -5807,6 +6140,7 @@ mod tests {
             },
             source_mesh: None,
             prepared: None,
+            gi_bvh: None,
             diagnostics: None,
             target: Some(edge_id.to_owned()),
             preview,

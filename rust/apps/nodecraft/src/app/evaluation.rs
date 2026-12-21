@@ -1262,6 +1262,7 @@ fn empty_validation_evaluation(target: String, error: Option<String>) -> engine_
         target,
         node_errors: Default::default(),
         node_warnings: Default::default(),
+        node_reports: Default::default(),
         error,
         elapsed_ms: 0.0,
         kernel_ms: 0.0,
@@ -1416,6 +1417,7 @@ impl EvalWorker {
                                 target,
                                 node_errors: Default::default(),
                                 node_warnings: Default::default(),
+                                node_reports: Default::default(),
                                 error: Some(error.to_string()),
                                 elapsed_ms: 0.0,
                                 kernel_ms: 0.0,
@@ -1481,6 +1483,7 @@ impl EvalWorker {
                                 target,
                                 node_errors: Default::default(),
                                 node_warnings: Default::default(),
+                                node_reports: Default::default(),
                                 error: Some("Engine panicked during exact evaluation".into()),
                                 elapsed_ms: 0.0,
                                 kernel_ms: 0.0,
@@ -1679,6 +1682,7 @@ impl NodeCraftApp {
         self.base_node_errors = map_eval_errors(binding, &evaluation.node_errors);
         self.proof_generation = Some(evaluation.proof_generation);
         self.base_node_warnings = map_eval_warnings(binding, &evaluation.node_warnings);
+        self.node_reports = evaluation.node_reports.clone();
         // The displayed result replaces the base diagnostics; validation
         // diagnostics for the current selection are merged on top.
         self.refresh_diagnostics();

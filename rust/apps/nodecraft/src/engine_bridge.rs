@@ -12,6 +12,8 @@ pub struct Evaluation {
     pub target: String,
     pub node_errors: std::collections::BTreeMap<String, String>,
     pub node_warnings: std::collections::BTreeMap<String, Vec<String>>,
+    pub node_reports:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
     pub error: Option<String>,
     pub elapsed_ms: f64,
     /// B-rep evaluation time for the viewed target, excluding tessellation.
@@ -118,6 +120,7 @@ pub fn evaluate_with_linked_progress_exporters(
                     target,
                     node_errors: Default::default(),
                     node_warnings: Default::default(),
+                    node_reports: Default::default(),
                     error: Some(error.to_string()),
                     elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
                     kernel_ms: 0.0,
@@ -565,6 +568,7 @@ fn evaluate_flat_with_progress_mode(
             // valid even though the node reports its own error.
             node_errors: output.response.node_errors,
             node_warnings: output.response.node_warnings,
+            node_reports: output.response.node_reports,
             error,
             elapsed_ms,
             kernel_ms,

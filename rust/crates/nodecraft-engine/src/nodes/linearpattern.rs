@@ -25,9 +25,7 @@ impl BuiltinNode for LinearPattern {
         if source.bodies.is_empty() && source.sketches.is_empty() {
             return Err("Linear Pattern source Part is empty".into());
         }
-        let count_x = axis_count(node.values, "countX");
-        let count_y = axis_count(node.values, "countY");
-        let count_z = axis_count(node.values, "countZ");
+        let [count_x, count_y, count_z] = axis_counts(node.values);
         let total = count_x
             .checked_mul(count_y)
             .and_then(|xy| xy.checked_mul(count_z))
@@ -38,9 +36,8 @@ impl BuiltinNode for LinearPattern {
                 )
             })?;
 
-        let spacing_x = crate::contract_number("linearpattern", node.values, "spacingX");
-        let spacing_y = crate::contract_number("linearpattern", node.values, "spacingY");
-        let spacing_z = crate::contract_number("linearpattern", node.values, "spacingZ");
+        let [spacing_x, spacing_y, spacing_z] =
+            crate::contract_vec3("linearpattern", node.values, "spacing");
         if !spacing_x.is_finite() || !spacing_y.is_finite() || !spacing_z.is_finite() {
             return Err("Linear Pattern spacing must be finite".into());
         }
@@ -122,19 +119,21 @@ impl BuiltinNode for LinearPattern {
     }
 }
 
-fn axis_count(values: &serde_json::Value, key: &str) -> usize {
-    let raw = crate::contract_number("linearpattern", values, key);
+fn clamp_axis_count(raw: f64) -> usize {
     if !raw.is_finite() {
         return 1;
     }
     raw.round().clamp(1.0, MAX_COPIES as f64) as usize
 }
 
+fn axis_counts(values: &serde_json::Value) -> [usize; 3] {
+    let [cx, cy, cz] = crate::contract_vec3("linearpattern", values, "count");
+    [clamp_axis_count(cx), clamp_axis_count(cy), clamp_axis_count(cz)]
+}
+
 fn total_count(values: &serde_json::Value) -> usize {
-    axis_count(values, "countX")
-        .saturating_mul(axis_count(values, "countY"))
-        .saturating_mul(axis_count(values, "countZ"))
-        .min(MAX_COPIES)
+    let [cx, cy, cz] = axis_counts(values);
+    cx.saturating_mul(cy).saturating_mul(cz).min(MAX_COPIES)
 }
 
 #[cfg(test)]

@@ -22,6 +22,6 @@ pub use cadir::{
 };
 pub use cadir_export::{
     ExportBody, StepExportOptions, bodies_from_breps, record_bounds, record_of_brep, record_volume,
-    write_brep_exact, write_breps_exact, write_breps_exact_with_options, write_step,
+    write_brep_exact, write_breps_exact, write_breps_exact_with_options, write_iges, write_step,
     write_step_faceted, write_step_with_options,
 };

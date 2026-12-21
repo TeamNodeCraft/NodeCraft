@@ -50,6 +50,116 @@ pub struct Output {
     pub save_import_copy: bool,
 }
 
+/// Render live structured report outputs (`Measure`, `Clearance`, `DfmCnc`,
+/// `Bom`, `Drawing`, `SelectFaces`, `SelectEdges`) in the Inspector.
+pub fn show_node_report(ui: &mut Ui, report: &std::collections::BTreeMap<String, Value>) {
+    if report.is_empty() {
+        return;
+    }
+    let theme = crate::theme::get();
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("REPORT").size(10.5).strong().color(theme.color(theme.muted)));
+        if let Some(passed) = report.get("passed").and_then(Value::as_bool) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (label, bg, fg) = if passed {
+                    (
+                        "PASS",
+                        egui::Color32::from_rgba_unmultiplied(34, 197, 94, 42),
+                        egui::Color32::from_rgb(74, 222, 128),
+                    )
+                } else {
+                    (
+                        "FAIL",
+                        egui::Color32::from_rgba_unmultiplied(239, 68, 68, 42),
+                        egui::Color32::from_rgb(248, 113, 113),
+                    )
+                };
+                egui::Frame::new()
+                    .fill(bg)
+                    .corner_radius(egui::CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(label).size(10.0).strong().color(fg));
+                    });
+            });
+        }
+    });
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(theme.color(theme.panel))
+        .stroke(egui::Stroke::new(1.0, theme.color(theme.border)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            for (key, value) in report {
+                if key == "passed" || key.starts_with('_') {
+                    continue;
+                }
+                if key == "table" || key == "issues" {
+                    if let Some(text) = value.as_str() {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(key.to_uppercase())
+                                    .size(10.0)
+                                    .color(theme.color(theme.muted)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Copy").clicked() {
+                                        ui.ctx().copy_text(text.to_owned());
+                                    }
+                                },
+                            );
+                        });
+                        egui::ScrollArea::vertical()
+                            .id_salt(format!("report_{key}"))
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme.color(theme.text)),
+                                );
+                            });
+                    }
+                    continue;
+                }
+                let formatted = match value {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => {
+                        if *b {
+                            "true".into()
+                        } else {
+                            "false".into()
+                        }
+                    }
+                    other => other.to_string(),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(key.replace('_', " "))
+                            .size(11.5)
+                            .color(theme.color(theme.muted)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(formatted)
+                                .monospace()
+                                .size(11.5)
+                                .color(theme.color(theme.text)),
+                        );
+                    });
+                });
+            }
+        });
+}
+
 /// Paint the inspector reset control at an exact header rect. This is separate
 /// from layout so the caller can centre it against the whole header rather than
 /// only the title row.
@@ -84,6 +194,17 @@ enum Widget {
         max: Option<f64>,
         step: f64,
         kind: nodecraft_node_contract::NumberKind,
+    },
+    Vec2 {
+        step: f64,
+        kind: nodecraft_node_contract::NumberKind,
+    },
+    Vec3 {
+        step: f64,
+        kind: nodecraft_node_contract::NumberKind,
+    },
+    Quat {
+        step: f64,
     },
     Choice(Vec<(String, String)>),
 }
@@ -430,6 +551,9 @@ fn contract_field_specs(fields: &[nodecraft_node_contract::NodeFieldSpec]) -> Ve
                 }
                 nodecraft_node_contract::FieldDefault::Bool(value) => Value::Bool(value),
                 nodecraft_node_contract::FieldDefault::Number(value) => Value::from(value),
+                nodecraft_node_contract::FieldDefault::Vec2(value) => serde_json::json!(value),
+                nodecraft_node_contract::FieldDefault::Vec3(value) => serde_json::json!(value),
+                nodecraft_node_contract::FieldDefault::Quat(value) => serde_json::json!(value),
                 nodecraft_node_contract::FieldDefault::Choice(value) => {
                     Value::String(value.to_owned())
                 }
@@ -440,6 +564,13 @@ fn contract_field_specs(fields: &[nodecraft_node_contract::NodeFieldSpec]) -> Ve
                 nodecraft_node_contract::FieldKind::Number { min, max, step, kind } => {
                     Widget::Number { min, max, step, kind }
                 }
+                nodecraft_node_contract::FieldKind::Vec2 { step, kind } => {
+                    Widget::Vec2 { step, kind }
+                }
+                nodecraft_node_contract::FieldKind::Vec3 { step, kind } => {
+                    Widget::Vec3 { step, kind }
+                }
+                nodecraft_node_contract::FieldKind::Quat { step } => Widget::Quat { step },
                 nodecraft_node_contract::FieldKind::Choice(choices) => Widget::Choice(
                     choices
                         .iter()
@@ -493,7 +624,28 @@ fn contract_specs(node_type: &str) -> Option<Vec<FieldSpec>> {
     Some(contract_field_specs(fields))
 }
 
+fn math_specs(node: &GraphNode) -> Vec<FieldSpec> {
+    let mut specs = vec![text("expression", "Formula", "a + b")];
+    for var in nodecraft_engine::data_eval::math_input_ports(&node.values) {
+        specs.push(FieldSpec {
+            key: var.clone(),
+            label: var,
+            widget: Widget::Number {
+                step: 1.0,
+                min: None,
+                max: None,
+                kind: nodecraft_node_contract::NumberKind::Unitless,
+            },
+            default: serde_json::json!(0.0),
+        });
+    }
+    specs
+}
+
 fn known_specs(node: &GraphNode) -> Vec<FieldSpec> {
+    if node.node_type == "math" {
+        return math_specs(node);
+    }
     if let Some(specs) = contract_specs(&node.node_type) {
         return specs;
     }
@@ -514,6 +666,48 @@ fn known_specs(node: &GraphNode) -> Vec<FieldSpec> {
 /// node type while preserving asset/geometry payloads (STEP paths, sketch and
 /// spline point data, and script source/schema) that are not settings.
 pub fn reset_values(node: &GraphNode) -> Vec<Change> {
+    if node.node_type == "parameters" {
+        let mut entries = node
+            .values
+            .get("entries")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_else(nodecraft_engine::data_eval::default_parameters_entries);
+        let meta = node.values.get("meta").and_then(Value::as_object);
+        if let Some(meta) = meta {
+            for (key, val) in &mut entries {
+                if let Some(key_meta) = meta.get(key).and_then(Value::as_object)
+                    && let Some(def) = key_meta.get("default")
+                {
+                    let is_int = key_meta.get("kind").and_then(Value::as_str) == Some("int");
+                    if let Some(n) = def.as_f64() {
+                        let lo = key_meta
+                            .get("min")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(f64::NEG_INFINITY);
+                        let hi =
+                            key_meta.get("max").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+                        let clamped = n.clamp(lo, hi);
+                        *val = if is_int {
+                            serde_json::json!(clamped.round() as i64)
+                        } else {
+                            serde_json::json!(clamped)
+                        };
+                    } else {
+                        *val = def.clone();
+                    }
+                }
+            }
+        }
+        let mut changes =
+            vec![Change { field: "entries".to_owned(), value: Value::Object(entries) }];
+        for key in ["meta", "source"] {
+            if let Some(value) = node.values.get(key) {
+                changes.push(Change { field: key.to_owned(), value: value.clone() });
+            }
+        }
+        return changes;
+    }
     let mut values = serde_json::Map::new();
     for spec in known_specs(node) {
         values.insert(spec.key, spec.default);
@@ -1492,6 +1686,559 @@ fn step_import_fields(
     }
 }
 
+fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
+    let theme = crate::theme::get();
+    let mut entries = node
+        .values
+        .get("entries")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(nodecraft_engine::data_eval::default_parameters_entries);
+    let mut meta = node.values.get("meta").and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut ports = nodecraft_engine::data_eval::parameters_output_ports(&node.values);
+    let mut dirty = false;
+    let mut meta_dirty = false;
+
+    let mut source =
+        node.values.get("source").and_then(Value::as_str).unwrap_or_default().to_owned();
+    if !source.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("JSON:").size(11.0).color(theme.with_alpha(theme.muted, 220)),
+            );
+            let file_name = std::path::Path::new(&source)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&source);
+            ui.label(egui::RichText::new(file_name).size(11.0).color(theme.color(theme.accent)));
+            if ui.small_button("×").on_hover_text("Detach external JSON file").clicked() {
+                source.clear();
+                output.changes.push(Change {
+                    field: "source".to_owned(),
+                    value: Value::String(String::new()),
+                });
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    ui.scope(|ui| {
+        let cr = egui::CornerRadius::same(6);
+        let visuals = ui.visuals_mut();
+        visuals.widgets.noninteractive.corner_radius = cr;
+        visuals.widgets.inactive.corner_radius = cr;
+        visuals.widgets.hovered.corner_radius = cr;
+        visuals.widgets.active.corner_radius = cr;
+        visuals.widgets.open.corner_radius = cr;
+
+        let search_id = egui::Id::new(("parameters-search", &node.id));
+        let mut query: String = ui.ctx().data(|d| d.get_temp(search_id)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let clear_w = if query.is_empty() { 0.0 } else { 22.0 + 6.0 };
+            let search_w = (ui.available_width() - clear_w).max(60.0);
+            ui.add_sized(
+                [search_w, FIELD_ROW_HEIGHT],
+                egui::TextEdit::singleline(&mut query).hint_text("Search parameters…"),
+            );
+            if !query.is_empty() {
+                let (rect, resp) = ui
+                    .allocate_exact_size(egui::vec2(22.0, FIELD_ROW_HEIGHT), egui::Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().rect(
+                    rect,
+                    cr,
+                    theme.with_alpha(theme.control, if resp.hovered() { 235 } else { 180 }),
+                    egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "×",
+                    egui::FontId::proportional(13.0),
+                    theme.color(if resp.hovered() { theme.text } else { theme.muted }),
+                );
+                if resp.on_hover_text("Clear search").clicked() {
+                    query.clear();
+                }
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(search_id, query.clone()));
+        ui.add_space(6.0);
+        let needle = query.trim().to_ascii_lowercase();
+
+        let mut remove_index: Option<usize> = None;
+        let mut rename: Option<(usize, String)> = None;
+
+        for (idx, key) in ports.iter().enumerate() {
+            if !needle.is_empty() && !key.to_ascii_lowercase().contains(&needle) {
+                continue;
+            }
+            let Some(val) = entries.get_mut(key) else {
+                continue;
+            };
+            let is_number = matches!(val, Value::Number(_));
+            let key_meta = meta.get(key).and_then(Value::as_object);
+            let is_int =
+                key_meta.and_then(|m| m.get("kind")).and_then(Value::as_str) == Some("int");
+            let min_bound = key_meta.and_then(|m| m.get("min")).and_then(Value::as_f64);
+            let max_bound = key_meta.and_then(|m| m.get("max")).and_then(Value::as_f64);
+            let default_bound = key_meta.and_then(|m| m.get("default")).and_then(Value::as_f64);
+
+            let open_id = egui::Id::new(("param-meta-open", &node.id, key));
+            let mut expanded: bool = ui.ctx().data(|d| d.get_temp(open_id)).unwrap_or(false);
+
+            ui.push_id(("param-row", &node.id, idx), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let avail = ui.available_width();
+                    let chev_w = 24.0;
+                    let inner = (avail - chev_w - 12.0).max(120.0);
+                    let key_w = (inner * 0.44).clamp(64.0, 120.0);
+                    let val_w = (inner - key_w).max(60.0);
+
+                    let mut key_buf = key.clone();
+                    let key_resp = ui.add_sized(
+                        [key_w, FIELD_ROW_HEIGHT],
+                        egui::TextEdit::singleline(&mut key_buf).hint_text("name"),
+                    );
+                    if key_resp.changed() {
+                        let trimmed = key_buf.trim().to_owned();
+                        if !trimmed.is_empty()
+                            && trimmed != *key
+                            && !ports.iter().any(|existing| existing == &trimmed)
+                        {
+                            rename = Some((idx, trimmed));
+                        }
+                    }
+
+                    match &mut *val {
+                        Value::Number(num) => {
+                            let mut v = num.as_f64().unwrap_or(0.0);
+                            let step = if is_int { 1.0 } else { 0.5 };
+                            let decimals = if is_int { 0 } else { 3 };
+                            let mut dv = egui::DragValue::new(&mut v).speed(step);
+                            if is_int {
+                                dv = dv.max_decimals(0);
+                            }
+                            if min_bound.is_some() || max_bound.is_some() {
+                                dv = dv.range(
+                                    min_bound.unwrap_or(f64::NEG_INFINITY)
+                                        ..=max_bound.unwrap_or(f64::INFINITY),
+                                );
+                            }
+                            let mut resp = ui.add_sized([val_w, FIELD_ROW_HEIGHT], dv);
+                            crate::widgets::locked_number_drag(
+                                ui, &mut resp, &mut v, step, decimals, min_bound, max_bound,
+                            );
+                            if resp.changed() {
+                                if let Some(lo) = min_bound {
+                                    v = v.max(lo);
+                                }
+                                if let Some(hi) = max_bound {
+                                    v = v.min(hi);
+                                }
+                                *val = if is_int {
+                                    serde_json::json!(v.round() as i64)
+                                } else {
+                                    serde_json::json!(v)
+                                };
+                                dirty = true;
+                            }
+                        }
+                        Value::Bool(flag) => {
+                            if crate::widgets::switch(ui, flag).changed() {
+                                dirty = true;
+                            }
+                        }
+                        other => {
+                            let mut text = match other {
+                                Value::String(s) => s.clone(),
+                                _ => other.to_string(),
+                            };
+                            let resp = ui.add_sized(
+                                [val_w, FIELD_ROW_HEIGHT],
+                                egui::TextEdit::singleline(&mut text),
+                            );
+                            if resp.changed() {
+                                *other = serde_json::from_str::<Value>(text.trim())
+                                    .unwrap_or_else(|_| Value::String(text));
+                                dirty = true;
+                            }
+                        }
+                    }
+
+                    // Flippy vector chevron on the right
+                    let (chev_rect, chev_resp) = ui.allocate_exact_size(
+                        egui::vec2(chev_w, FIELD_ROW_HEIGHT),
+                        egui::Sense::click(),
+                    );
+                    if chev_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let bg_alpha = if expanded || chev_resp.hovered() { 230 } else { 170 };
+                    ui.painter().rect(
+                        chev_rect,
+                        cr,
+                        theme.with_alpha(theme.control, bg_alpha),
+                        egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let c = chev_rect.center();
+                    let stroke = egui::Stroke::new(
+                        1.5,
+                        if expanded || chev_resp.hovered() {
+                            theme.color(theme.text)
+                        } else {
+                            theme.with_alpha(theme.muted, 210)
+                        },
+                    );
+                    if expanded {
+                        // Downward chevron (v)
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 2.5)],
+                            stroke,
+                        );
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x, c.y + 2.5), egui::pos2(c.x + 4.0, c.y - 2.0)],
+                            stroke,
+                        );
+                    } else {
+                        // Rightward chevron (>)
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x - 2.0, c.y - 4.0), egui::pos2(c.x + 2.5, c.y)],
+                            stroke,
+                        );
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x + 2.5, c.y), egui::pos2(c.x - 2.0, c.y + 4.0)],
+                            stroke,
+                        );
+                    }
+                    if chev_resp
+                        .on_hover_text("Parameter settings (type, default, min, max, remove)")
+                        .clicked()
+                    {
+                        expanded = !expanded;
+                        ui.ctx().data_mut(|d| d.insert_temp(open_id, expanded));
+                    }
+                });
+
+                if expanded {
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(theme.with_alpha(theme.window, 150))
+                        .stroke(egui::Stroke::new(1.0, theme.with_alpha(theme.border, 130)))
+                        .corner_radius(cr)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width()).max(100.0));
+                            let mut entry_meta = meta
+                                .get(key)
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            let mut changed_here = false;
+
+                            // Top row: Float / Int toggle (for numbers) + Remove × on the right
+                            let label_w = 50.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if is_number {
+                                    ui.add_sized(
+                                        [label_w, 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("Type")
+                                                .size(11.0)
+                                                .color(theme.color(theme.muted)),
+                                        ),
+                                    );
+                                    let btn_w = 50.0;
+                                    for (label, target_int) in [("Float", false), ("Int", true)] {
+                                        let active = is_int == target_int;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(btn_w, 22.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let fill = if active {
+                                            theme.color(theme.accent)
+                                        } else if resp.hovered() {
+                                            theme.with_alpha(theme.control, 240)
+                                        } else {
+                                            theme.with_alpha(theme.control, 190)
+                                        };
+                                        let fg = if active {
+                                            theme.color(theme.control)
+                                        } else {
+                                            theme.color(theme.text)
+                                        };
+                                        ui.painter().rect(
+                                            rect,
+                                            cr,
+                                            fill,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                theme.with_alpha(theme.border, 160),
+                                            ),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            label,
+                                            egui::FontId::proportional(11.5),
+                                            fg,
+                                        );
+                                        if resp.clicked() && !active {
+                                            entry_meta.insert(
+                                                "kind".to_owned(),
+                                                Value::String(
+                                                    if target_int { "int" } else { "float" }
+                                                        .to_owned(),
+                                                ),
+                                            );
+                                            if target_int && let Some(v) = val.as_f64() {
+                                                *val = serde_json::json!(v.round() as i64);
+                                                dirty = true;
+                                            }
+                                            changed_here = true;
+                                        }
+                                    }
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let (del_rect, del_resp) = ui.allocate_exact_size(
+                                            egui::vec2(22.0, 22.0),
+                                            egui::Sense::click(),
+                                        );
+                                        if del_resp.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let danger = egui::Color32::from_rgb(245, 132, 122);
+                                        let fill = if del_resp.hovered() {
+                                            egui::Color32::from_rgba_unmultiplied(80, 28, 26, 170)
+                                        } else {
+                                            theme.with_alpha(theme.control, 180)
+                                        };
+                                        let stroke_col = if del_resp.hovered() {
+                                            egui::Color32::from_rgba_unmultiplied(
+                                                245, 132, 122, 180,
+                                            )
+                                        } else {
+                                            theme.with_alpha(theme.border, 160)
+                                        };
+                                        ui.painter().rect(
+                                            del_rect,
+                                            cr,
+                                            fill,
+                                            egui::Stroke::new(1.0, stroke_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.painter().text(
+                                            del_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "×",
+                                            egui::FontId::proportional(13.0),
+                                            if del_resp.hovered() {
+                                                danger
+                                            } else {
+                                                theme.color(theme.muted)
+                                            },
+                                        );
+                                        if del_resp.on_hover_text("Remove parameter").clicked() {
+                                            remove_index = Some(idx);
+                                        }
+                                    },
+                                );
+                            });
+
+                            if is_number {
+                                // Default, Min, Max — each on its own line
+                                for (label, meta_key, current) in [
+                                    ("Default", "default", default_bound),
+                                    ("Min", "min", min_bound),
+                                    ("Max", "max", max_bound),
+                                ] {
+                                    ui.add_space(5.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add_sized(
+                                            [label_w, 22.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(label)
+                                                    .size(11.0)
+                                                    .color(theme.color(theme.muted)),
+                                            ),
+                                        );
+                                        let field_w = ui.available_width().max(60.0);
+                                        let buf_id =
+                                            egui::Id::new(("param-bound", &node.id, key, meta_key));
+                                        let mut text: String = ui
+                                            .ctx()
+                                            .data(|d| d.get_temp(buf_id))
+                                            .unwrap_or_else(|| {
+                                                current.map(|v| format!("{v}")).unwrap_or_default()
+                                            });
+                                        let resp = ui.add_sized(
+                                            [field_w, 22.0],
+                                            egui::TextEdit::singleline(&mut text).hint_text("none"),
+                                        );
+                                        if resp.changed() {
+                                            let trimmed = text.trim();
+                                            if trimmed.is_empty() {
+                                                entry_meta.remove(meta_key);
+                                                changed_here = true;
+                                            } else if let Ok(parsed) = trimmed.parse::<f64>()
+                                                && parsed.is_finite()
+                                            {
+                                                let stored = if meta_key == "default" && is_int {
+                                                    serde_json::json!(parsed.round() as i64)
+                                                } else {
+                                                    serde_json::json!(parsed)
+                                                };
+                                                entry_meta.insert(meta_key.to_owned(), stored);
+                                                if meta_key != "default"
+                                                    && let Some(v) = val.as_f64()
+                                                {
+                                                    let clamped = if meta_key == "min" {
+                                                        v.max(parsed)
+                                                    } else {
+                                                        v.min(parsed)
+                                                    };
+                                                    if (clamped - v).abs() > 1e-12 {
+                                                        *val = if is_int {
+                                                            serde_json::json!(
+                                                                clamped.round() as i64
+                                                            )
+                                                        } else {
+                                                            serde_json::json!(clamped)
+                                                        };
+                                                        dirty = true;
+                                                    }
+                                                }
+                                                changed_here = true;
+                                            }
+                                            ui.ctx().data_mut(|d| d.insert_temp(buf_id, text));
+                                        } else if !resp.has_focus() {
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(
+                                                    buf_id,
+                                                    current
+                                                        .map(|v| format!("{v}"))
+                                                        .unwrap_or_default(),
+                                                );
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+
+                            if changed_here {
+                                if entry_meta.is_empty() {
+                                    meta.remove(key);
+                                } else {
+                                    meta.insert(key.clone(), Value::Object(entry_meta));
+                                }
+                                meta_dirty = true;
+                            }
+                        });
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        if let Some((idx, new_key)) = rename {
+            let old_key = ports[idx].clone();
+            if let Some(val) = entries.remove(&old_key) {
+                entries.insert(new_key.clone(), val);
+                if let Some(m) = meta.remove(&old_key) {
+                    meta.insert(new_key.clone(), m);
+                    meta_dirty = true;
+                }
+                ports[idx] = new_key;
+                dirty = true;
+            }
+        }
+        if let Some(idx) = remove_index {
+            let removed = ports.remove(idx);
+            entries.remove(&removed);
+            if meta.remove(&removed).is_some() {
+                meta_dirty = true;
+            }
+            dirty = true;
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let btn_w = ((ui.available_width() - 6.0) * 0.5).max(70.0);
+        if ui_shape::button(
+            ui,
+            "+ Add",
+            btn_w,
+            28.0,
+            theme.with_alpha(theme.control, 220),
+            egui::Stroke::new(1.0, theme.with_alpha(theme.border, 200)),
+            theme.color(theme.text),
+        )
+        .clicked()
+        {
+            let mut n = ports.len() + 1;
+            let mut key = format!("param_{n}");
+            while entries.contains_key(&key) {
+                n += 1;
+                key = format!("param_{n}");
+            }
+            entries.insert(key.clone(), serde_json::json!(0.0));
+            ports.push(key);
+            dirty = true;
+        }
+        if ui_shape::button(
+            ui,
+            "Load JSON…",
+            btn_w,
+            28.0,
+            theme.with_alpha(theme.control, 220),
+            egui::Stroke::new(1.0, theme.with_alpha(theme.border, 200)),
+            theme.color(theme.text),
+        )
+        .clicked()
+            && let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file()
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text)
+        {
+            let mut next_ports: Vec<String> = map.keys().cloned().collect();
+            next_ports.sort();
+            entries = map;
+            ports = next_ports;
+            output.changes.push(Change {
+                field: "source".to_owned(),
+                value: Value::String(path.display().to_string()),
+            });
+            dirty = true;
+        }
+    });
+
+    if dirty {
+        output.changes.push(Change { field: "entries".to_owned(), value: Value::Object(entries) });
+        output
+            .changes
+            .push(Change { field: "outputs".to_owned(), value: serde_json::json!(ports) });
+    }
+    if meta_dirty {
+        output.changes.push(Change { field: "meta".to_owned(), value: Value::Object(meta) });
+    }
+}
+
 fn export_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
     let theme = crate::theme::get();
     let mut name =
@@ -1566,22 +2313,24 @@ fn action_buttons(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
         return;
     }
     ui.add_space(12.0);
-    let suppress_label = if node.suppressed { "Unsuppress node" } else { "Suppress node" };
     let width = ui.available_width();
-    if ui_shape::button(
-        ui,
-        suppress_label,
-        width,
-        30.0,
-        theme.with_alpha(theme.control, 220),
-        egui::Stroke::new(1.0, theme.with_alpha(theme.border, 210)),
-        theme.color(theme.text),
-    )
-    .clicked()
-    {
-        output.toggle_suppressed = true;
+    if nodecraft_node_contract::supports_suppress(&node.node_type) {
+        let suppress_label = if node.suppressed { "Unsuppress node" } else { "Suppress node" };
+        if ui_shape::button(
+            ui,
+            suppress_label,
+            width,
+            30.0,
+            theme.with_alpha(theme.control, 220),
+            egui::Stroke::new(1.0, theme.with_alpha(theme.border, 210)),
+            theme.color(theme.text),
+        )
+        .clicked()
+        {
+            output.toggle_suppressed = true;
+        }
+        ui.add_space(6.0);
     }
-    ui.add_space(6.0);
     let danger = egui::Color32::from_rgb(245, 132, 122);
     if ui_shape::button(
         ui,
@@ -1635,6 +2384,7 @@ pub fn show(
     source_changed: bool,
     import_status: Option<&nodecraft_engine::import_io::ImportStatus>,
     focus_field: Option<&str>,
+    wired_inputs: &std::collections::HashMap<String, String>,
 ) -> Output {
     let mut output = Output::default();
     if node.node_type == "stepimporter" {
@@ -1669,6 +2419,9 @@ pub fn show(
     } else if node.node_type == "graph" {
         section_label(ui, &section_title(node));
         graph_instance_fields(ui, node, &mut output);
+    } else if node.node_type == "parameters" {
+        section_label(ui, &section_title(node));
+        parameters_fields(ui, node, &mut output);
     } else if matches!(node.node_type.as_str(), "groupinput" | "groupoutput") {
         section_label(ui, &section_title(node));
         marker_interface_fields(ui, node, &mut output, editable_root_ports);
@@ -1732,6 +2485,43 @@ pub fn show(
             script_name_field(ui, node, &mut output);
         }
         for spec in &specs {
+            let wired_source = wired_inputs.get(&spec.key).or_else(|| {
+                if spec.key == "radius"
+                    && matches!(node.node_type.as_str(), "populate" | "pattern2d" | "voronoi")
+                {
+                    wired_inputs.get("boundary")
+                } else {
+                    None
+                }
+            });
+            if let Some(source_label) = wired_source {
+                let theme = crate::theme::get();
+                field_row(ui, &spec.label, |ui, control_width| {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(control_width, FIELD_ROW_HEIGHT),
+                        egui::Sense::hover(),
+                    );
+                    let orange = theme.color(theme.port_input);
+                    ui.painter().rect(
+                        rect,
+                        egui::CornerRadius::same(6),
+                        theme.with_alpha(theme.port_input, 28),
+                        egui::Stroke::new(1.0, theme.with_alpha(theme.port_input, 120)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 8.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        format!("← {source_label}"),
+                        egui::FontId::proportional(11.5),
+                        orange,
+                    );
+                    resp.on_hover_text(format!(
+                        "Driven by upstream wire from {source_label}. Disconnect the wire to edit locally."
+                    ));
+                });
+                continue;
+            }
             let mut value = current_value(node, spec);
             let mut changed = false;
             if matches!(&spec.widget, Widget::Switch) {
@@ -1779,6 +2569,174 @@ pub fn show(
                             output.expressions.push((spec.key.clone(), expression));
                         }
                     }
+                    Widget::Vec2 { step, kind } => {
+                        let mut v = nodecraft_node_contract::resolve_vec2(
+                            &node.node_type,
+                            &node.values,
+                            &spec.key,
+                        )
+                        .unwrap_or([0.0, 0.0]);
+                        let suffix = match kind {
+                            nodecraft_node_contract::NumberKind::Length => "",
+                            nodecraft_node_contract::NumberKind::Angle => "°",
+                            nodecraft_node_contract::NumberKind::Unitless => "",
+                        };
+                        let axis_colors = [
+                            egui::Color32::from_rgb(235, 110, 110),
+                            egui::Color32::from_rgb(120, 210, 125),
+                        ];
+                        let labels = ["X", "Y"];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let per_w = ((control_width - 26.0) / 2.0).max(36.0);
+                            for i in 0..2 {
+                                ui.label(
+                                    egui::RichText::new(labels[i])
+                                        .size(10.0)
+                                        .strong()
+                                        .color(axis_colors[i]),
+                                );
+                                let resp = ui.add_sized(
+                                    [per_w, 22.0],
+                                    egui::DragValue::new(&mut v[i])
+                                        .speed(*step)
+                                        .suffix(suffix)
+                                        .max_decimals(3),
+                                );
+                                if resp.changed() {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if changed {
+                            value = serde_json::json!(v);
+                        }
+                    }
+                    Widget::Vec3 { step, kind } => {
+                        let mut v = nodecraft_node_contract::resolve_vec3(
+                            &node.node_type,
+                            &node.values,
+                            &spec.key,
+                        )
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                        let suffix = match kind {
+                            nodecraft_node_contract::NumberKind::Angle => "°",
+                            _ => "",
+                        };
+                        let axis_colors = [
+                            egui::Color32::from_rgb(235, 110, 110),
+                            egui::Color32::from_rgb(120, 210, 125),
+                            egui::Color32::from_rgb(110, 165, 240),
+                        ];
+                        let labels = ["X", "Y", "Z"];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let per_w = ((control_width - 34.0) / 3.0).max(28.0);
+                            for i in 0..3 {
+                                ui.label(
+                                    egui::RichText::new(labels[i])
+                                        .size(10.0)
+                                        .strong()
+                                        .color(axis_colors[i]),
+                                );
+                                let resp = ui.add_sized(
+                                    [per_w, 22.0],
+                                    egui::DragValue::new(&mut v[i])
+                                        .speed(*step)
+                                        .suffix(suffix)
+                                        .max_decimals(3),
+                                );
+                                if resp.changed() {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        if changed {
+                            value = serde_json::json!(v);
+                        }
+                    }
+                    Widget::Quat { step } => {
+                        let q = nodecraft_node_contract::resolve_quat(
+                            &node.node_type,
+                            &node.values,
+                            &spec.key,
+                        )
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                        let mode_id = egui::Id::new(("inspector-quat-mode", &node.id, &spec.key));
+                        let mut raw_quat =
+                            ui.data_mut(|d| d.get_temp::<bool>(mode_id).unwrap_or(false));
+                        let axis_colors = [
+                            egui::Color32::from_rgb(235, 110, 110),
+                            egui::Color32::from_rgb(120, 210, 125),
+                            egui::Color32::from_rgb(110, 165, 240),
+                            egui::Color32::from_rgb(225, 175, 95),
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if raw_quat {
+                                let mut vals = q;
+                                let per_w = ((control_width - 62.0) / 4.0).max(22.0);
+                                for (i, lbl) in ["X", "Y", "Z", "W"].iter().enumerate() {
+                                    ui.label(
+                                        egui::RichText::new(*lbl)
+                                            .size(9.5)
+                                            .strong()
+                                            .color(axis_colors[i]),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [per_w, 22.0],
+                                            egui::DragValue::new(&mut vals[i])
+                                                .speed(0.01)
+                                                .range(-1.0..=1.0)
+                                                .max_decimals(3),
+                                        )
+                                        .changed()
+                                    {
+                                        value = serde_json::json!(
+                                            nodecraft_node_contract::normalize_quat(vals)
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                let mut euler = nodecraft_node_contract::quat_to_euler_deg(q);
+                                let per_w = ((control_width - 52.0) / 3.0).max(26.0);
+                                for (i, lbl) in ["X", "Y", "Z"].iter().enumerate() {
+                                    ui.label(
+                                        egui::RichText::new(*lbl)
+                                            .size(10.0)
+                                            .strong()
+                                            .color(axis_colors[i]),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [per_w, 22.0],
+                                            egui::DragValue::new(&mut euler[i])
+                                                .speed(*step)
+                                                .suffix("°")
+                                                .max_decimals(1),
+                                        )
+                                        .changed()
+                                    {
+                                        value = serde_json::json!(
+                                            nodecraft_node_contract::euler_deg_to_quat(euler)
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            let toggle_label = if raw_quat { "Q" } else { "°" };
+                            if ui
+                                .small_button(toggle_label)
+                                .on_hover_text("Toggle Euler° / Quaternion XYZW")
+                                .clicked()
+                            {
+                                raw_quat = !raw_quat;
+                                ui.data_mut(|d| d.insert_temp(mode_id, raw_quat));
+                            }
+                        });
+                    }
                     Widget::Choice(choices) => {
                         let mut selected = value.as_str().unwrap_or_default().to_owned();
                         if draw_choice(ui, &spec.key, &mut selected, choices, control_width) {
@@ -1823,6 +2781,134 @@ pub fn show(
         }
     }
     output
+}
+
+/// Live evaluated output preview for `Maths & List` (`f(x)`) dataflow nodes.
+pub fn show_data_output(
+    ui: &mut Ui,
+    node: &GraphNode,
+    list_wired: bool,
+    value: Option<&nodecraft_engine::data_eval::DataValue>,
+    error: Option<&str>,
+) {
+    if node.node_type == "parameters" && error.is_none() {
+        return;
+    }
+    let theme = crate::theme::get();
+    ui.add_space(10.0);
+    let badge = match value {
+        Some(nodecraft_engine::data_eval::DataValue::List(items)) => {
+            format!("{} item{}", items.len(), if items.len() == 1 { "" } else { "s" })
+        }
+        Some(_) => "scalar".to_owned(),
+        None => "empty".to_owned(),
+    };
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("OUTPUT").size(10.0).strong().color(theme.color(theme.muted)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(badge).size(10.0).color(theme.with_alpha(theme.muted, 190)),
+            );
+        });
+    });
+    if node.node_type == "valuelist" && list_wired {
+        ui.label(
+            egui::RichText::new("Driven by upstream wire (pass-through)")
+                .size(11.0)
+                .color(theme.color(theme.accent)),
+        );
+    }
+    ui.add_space(4.0);
+    if let Some(err) = error {
+        egui::Frame::NONE
+            .fill(theme.with_alpha(theme.preview_cut, 28))
+            .stroke(egui::Stroke::new(1.0, theme.with_alpha(theme.preview_cut, 140)))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(err).size(11.5).color(theme.color(theme.preview_cut)));
+            });
+        return;
+    }
+    let Some(val) = value else {
+        ui.label(
+            egui::RichText::new("No evaluated output yet.")
+                .size(11.5)
+                .color(theme.color(theme.muted)),
+        );
+        return;
+    };
+    let mut rows = val.indexed_rows();
+    if node.node_type == "listdispatch" {
+        if let Some(first) = rows.get_mut(0) {
+            first.0 = "A".to_owned();
+        }
+        if let Some(second) = rows.get_mut(1) {
+            second.0 = "B".to_owned();
+        }
+    } else if node.node_type == "parameters" {
+        let keys = nodecraft_engine::data_eval::parameters_output_ports(&node.values);
+        for (row, key) in rows.iter_mut().zip(keys.iter()) {
+            row.0 = key.clone();
+        }
+    }
+    const MAX_PREVIEW_ROWS: usize = 40;
+    egui::Frame::NONE
+        .fill(theme.with_alpha(theme.window, 180))
+        .stroke(egui::Stroke::new(1.0, theme.with_alpha(theme.border, 150)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(80.0));
+            if rows.is_empty() {
+                ui.label(
+                    egui::RichText::new("[]")
+                        .monospace()
+                        .size(11.5)
+                        .color(theme.color(theme.muted)),
+                );
+            } else {
+                for (i, (idx, text)) in rows.iter().take(MAX_PREVIEW_ROWS).enumerate() {
+                    let row_bg = if i % 2 == 1 {
+                        theme.with_alpha(theme.control, 45)
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    egui::Frame::NONE
+                        .fill(row_bg)
+                        .corner_radius(egui::CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(idx)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme.color(theme.muted)),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme.color(theme.text)),
+                                );
+                            });
+                        });
+                }
+                if rows.len() > MAX_PREVIEW_ROWS {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "… +{} more items",
+                            rows.len() - MAX_PREVIEW_ROWS
+                        ))
+                        .size(10.5)
+                        .color(theme.color(theme.muted)),
+                    );
+                }
+            }
+        });
 }
 
 pub fn note(ui: &mut Ui, node: &GraphNode) {
@@ -2308,7 +3394,7 @@ mod tests {
 
         let box_specs =
             known_specs(&node("primitive", serde_json::json!({"primitiveType": "box"})));
-        assert_eq!(box_specs.len(), 5);
+        assert_eq!(box_specs.len(), 6);
         let length = box_specs.iter().find(|spec| spec.key == "length").expect("length");
         assert_eq!(length.default, serde_json::json!(40.0));
         assert!(matches!(length.widget, Widget::Number { min: Some(0.0), .. }));
@@ -2326,8 +3412,8 @@ mod tests {
         let length = specs.iter().find(|spec| spec.key == "length").expect("length");
         assert!(matches!(length.widget, Widget::Number { max: None, .. }));
         let translate = known_specs(&node("translate", Value::Null));
-        let x = translate.iter().find(|spec| spec.key == "x").expect("x");
-        assert!(matches!(x.widget, Widget::Number { min: None, max: None, .. }));
+        let pos = translate.iter().find(|spec| spec.key == "pos").expect("pos");
+        assert!(matches!(pos.widget, Widget::Vec3 { .. }));
     }
 
     #[test]
@@ -2343,8 +3429,9 @@ mod tests {
     fn generate_translate_widgets() {
         let specs = known_specs(&node("translate", Value::Null));
         let keys: Vec<&str> = specs.iter().map(|spec| spec.key.as_str()).collect();
-        assert_eq!(keys, ["space", "pivot", "x", "y", "z", "rx", "ry", "rz"]);
-        assert!(matches!(specs[2].widget, Widget::Number { .. }));
+        assert_eq!(keys, ["space", "pivot", "pos", "rot"]);
+        assert!(matches!(specs[2].widget, Widget::Vec3 { .. }));
+        assert!(matches!(specs[3].widget, Widget::Quat { .. }));
     }
 
     #[test]
@@ -2352,7 +3439,7 @@ mod tests {
         let cylinder = node("primitive", serde_json::json!({ "primitiveType": "cylinder" }));
         let specs = known_specs(&cylinder);
         let keys: Vec<&str> = specs.iter().map(|spec| spec.key.as_str()).collect();
-        assert_eq!(keys, ["primitiveType", "radius", "height", "anchor"]);
+        assert_eq!(keys, ["primitiveType", "radius", "height", "anchor", "pos"]);
     }
 
     #[test]
@@ -2482,6 +3569,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reset_values_restores_parameter_defaults_from_meta() {
+        let params = node(
+            "parameters",
+            serde_json::json!({
+                "entries": { "arm_spread": 21.5, "rib_count": 9, "unchanged": 42.0 },
+                "meta": {
+                    "arm_spread": { "kind": "float", "default": 10.0, "min": 0.0, "max": 45.0 },
+                    "rib_count": { "kind": "int", "default": 7.0, "min": 5.0, "max": 9.0 }
+                }
+            }),
+        );
+        let reset = reset_values(&params);
+        let entries = reset.iter().find(|c| c.field == "entries").expect("entries change");
+        assert_eq!(entries.value["arm_spread"], serde_json::json!(10.0));
+        assert_eq!(entries.value["rib_count"], serde_json::json!(7));
+        assert_eq!(entries.value["unchanged"], serde_json::json!(42.0));
+        assert!(reset.iter().any(|c| c.field == "meta"), "meta must be preserved");
+    }
+
     /// Pin the inspector metadata map before it moves into the contract table.
     /// The expected values are the ones this file produced before the move.
     #[test]
@@ -2493,7 +3600,7 @@ mod tests {
                 "Box",
                 "Solid",
                 "PARAMETERS",
-                Some("Creates a parametric primitive solid. Dimensions are in model units."),
+                Some("Creates an exact parametric rectangular box solid."),
             ),
             (
                 "solid",
@@ -2501,7 +3608,7 @@ mod tests {
                 "Cylinder",
                 "Solid",
                 "PARAMETERS",
-                Some("Creates a parametric primitive solid. Dimensions are in model units."),
+                Some("Creates an exact parametric cylinder solid."),
             ),
             (
                 "primitive",
@@ -2509,7 +3616,7 @@ mod tests {
                 "Partial sphere",
                 "Solid",
                 "PARAMETERS",
-                Some("Creates a parametric primitive solid. Dimensions are in model units."),
+                Some("Creates an exact partial sphere solid between start and end angles."),
             ),
             (
                 "stepimporter",
@@ -2940,7 +4047,20 @@ scx.box(10.0, 10.0, 10.0)"#;
             let mut frame = ctx.run_ui(raw, |ui| {
                 ui.set_width(248.0);
                 let top = ui.cursor().top();
-                out = show(ui, &script, &[], None, false, false, false, None, false, None, None);
+                out = show(
+                    ui,
+                    &script,
+                    &[],
+                    None,
+                    false,
+                    false,
+                    false,
+                    None,
+                    false,
+                    None,
+                    None,
+                    &std::collections::HashMap::new(),
+                );
                 *click_pos = egui::pos2(180.0, top + 28.0);
             });
             frame.textures_delta.clear();
@@ -2979,5 +4099,17 @@ scx.box(10.0, 10.0, 10.0)"#;
             "expected name change in {:?}",
             output.changes,
         );
+    }
+
+    #[test]
+    fn math_node_known_specs_tracks_formula_variables() {
+        let math = node(
+            "math",
+            serde_json::json!({
+                "expression": "a + b + c + thing",
+            }),
+        );
+        let keys: Vec<String> = known_specs(&math).into_iter().map(|spec| spec.key).collect();
+        assert_eq!(keys, vec!["expression", "a", "b", "c", "thing"]);
     }
 }

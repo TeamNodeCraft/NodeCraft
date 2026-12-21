@@ -3,28 +3,33 @@
 //! Renders two `Rgba16Float` textures on a single `CommandEncoder` submitted at
 //! startup (no external HDR assets, zero runtime per-frame cost):
 //!
-//! 1. **Prefiltered Studio Room Cubemap** (`64×64`, 6 faces, 6 mip levels):
+//! 1. **Prefiltered Studio Room Cubemap** (`256×256`, 6 faces, 8 mip levels):
 //!    an analytic enclosed CAD studio room in Z-up world coordinates (`+Z` up)
-//!    with dark-neutral walls, subtle floor bounce, a dark horizon band for
-//!    metallic contrast, a large overhead rectangular softbox (`+Z`), a
-//!    warm-neutral key softbox aligned with `key_light_dir`, a cool side fill
-//!    strip, and a crisp back rim strip. Mip 0 evaluates the room directly;
-//!    mips 1..5 run 64-sample Hammersley GGX importance-sampled convolution.
-//! 2. **Split-Sum GGX BRDF Integration LUT** (`64×64`, 1 mip):
+//!    with dark-neutral walls, subtle warm/cool studio bounce, a high-contrast
+//!    horizon strip for machined metals, a large overhead rectangular softbox
+//!    (`+Z`), a warm-neutral key softbox aligned with `key_light_dir`, a cool
+//!    side fill strip, and a crisp back rim strip. Mip 0 evaluates the room
+//!    directly; mips 1..7 run 64-sample Hammersley GGX importance-sampled
+//!    convolution.
+//! 2. **Split-Sum GGX BRDF Integration LUT** (`128×128`, 1 mip):
 //!    integrates Karis (2013) `(scale, bias)` for `(NdotV = uv.x, roughness = uv.y)`
 //!    using 64 Hammersley GGX samples.
+//!
+//! [`STUDIO_ENV_WGSL`] is shared verbatim with `gpu_gi.rs` so Phase 1 IBL
+//! reflections and Phase 2 path-traced studio lighting share a single source
+//! of truth.
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 
 /// Face resolution (width and height in texels) of mip 0 of the studio cubemap.
-pub(crate) const IBL_CUBE_SIZE: u32 = 64;
-/// Number of mip levels in the studio cubemap (`64, 32, 16, 8, 4, 2`).
-pub(crate) const IBL_MIP_COUNT: u32 = 6;
+pub(crate) const IBL_CUBE_SIZE: u32 = 256;
+/// Number of mip levels in the studio cubemap (`256, 128, 64, 32, 16, 8, 4, 2`).
+pub(crate) const IBL_MIP_COUNT: u32 = 8;
 /// Highest valid mip index as `f32`, for mapping `roughness -> lod`.
 pub(crate) const IBL_MAX_MIP: f32 = (IBL_MIP_COUNT - 1) as f32;
 /// Resolution (width and height in texels) of the split-sum BRDF LUT.
-pub(crate) const BRDF_LUT_SIZE: u32 = 64;
+pub(crate) const BRDF_LUT_SIZE: u32 = 128;
 
 const IBL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const CUBE_FACE_COUNT: u32 = 6;
@@ -45,8 +50,143 @@ struct PrefilterUniforms {
     params: [f32; 4],
 }
 
-/// Pass 1: analytic Z-up CAD studio room with GGX prefiltered mip convolution.
-const PREFILTER_SHADER: &str = r#"
+/// Shared analytic Z-up CAD studio room environment (`studio_env(dir, key_dir)`).
+///
+/// Consumed by both [`prefilter_shader`] (Phase 1 256×256 cubemap IBL) and
+/// `gpu_gi.rs` (Phase 2 progressive path tracer) so metallic reflections and
+/// path-traced studio lighting share one source of truth.
+pub(crate) const STUDIO_ENV_WGSL: &str = r#"
+fn z_up_right(forward: vec3<f32>) -> vec3<f32> {
+    let ref_up = select(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        abs(forward.z) < 0.95,
+    );
+    return normalize(cross(ref_up, forward));
+}
+
+// Softbox panel with realistic feathered border and subtle center diffusion hotspot.
+fn softbox_rect(
+    dir: vec3<f32>,
+    center: vec3<f32>,
+    right: vec3<f32>,
+    up: vec3<f32>,
+    half_extents: vec2<f32>,
+    feather: f32,
+) -> f32 {
+    let fwd = dot(dir, center);
+    if fwd <= 0.05 {
+        return 0.0;
+    }
+    let px = abs(dot(dir, right)) / fwd;
+    let py = abs(dot(dir, up)) / fwd;
+    let lo_x = max(half_extents.x - feather, 0.0);
+    let lo_y = max(half_extents.y - feather, 0.0);
+    let mx = 1.0 - smoothstep(lo_x, half_extents.x + feather, px);
+    let my = 1.0 - smoothstep(lo_y, half_extents.y + feather, py);
+    let nx = px / max(half_extents.x, 1.0e-4);
+    let ny = py / max(half_extents.y, 1.0e-4);
+    // Physical scrim diffusion falloff: brighter center tapering smoothly toward frame.
+    let center_boost = mix(0.76, 1.12, exp(-0.45 * (nx * nx + ny * ny)));
+    return mx * my * center_boost;
+}
+
+// Analytic enclosed CAD studio room in Z-up world coordinates (+Z up).
+fn studio_env(dir: vec3<f32>, key_dir: vec3<f32>) -> vec3<f32> {
+    let d = normalize(dir);
+    let up = d.z;
+
+    // Subtle warm/cool directional studio wall bounce aligned with key/fill axis.
+    let key_align = clamp(dot(d.xy, key_dir.xy), -1.0, 1.0);
+    let warm_tint = vec3<f32>(1.06, 1.01, 0.94);
+    let cool_tint = vec3<f32>(0.90, 0.96, 1.08);
+    let side_tint = mix(cool_tint, warm_tint, key_align * 0.5 + 0.5);
+
+    // Dark-neutral cyclorama walls transitioning to cool ceiling (+Z) and warm sweep floor (-Z).
+    let horizon = vec3<f32>(0.075, 0.080, 0.090) * side_tint;
+    let ceiling = vec3<f32>(0.26, 0.28, 0.32);
+    let floor_bounce = vec3<f32>(0.12, 0.114, 0.108) * mix(vec3<f32>(1.0), warm_tint, 0.45);
+    let up_t = smoothstep(0.0, 0.82, max(up, 0.0));
+    let down_t = smoothstep(0.0, 0.72, max(-up, 0.0));
+    var color = mix(horizon, ceiling, up_t);
+    color = mix(color, floor_bounce, down_t);
+
+    // Smooth dark horizon band + soft studio sweep accent for photographic metal roll-off.
+    let hz = up / 0.14;
+    let horizon_band = exp(-(hz * hz));
+    color = mix(color, vec3<f32>(0.032, 0.035, 0.042), horizon_band * 0.65);
+
+    let accent_z = (up - 0.14) / 0.042;
+    let horizon_accent = exp(-(accent_z * accent_z));
+    color = color + vec3<f32>(0.38, 0.42, 0.50) * side_tint * (horizon_accent * 0.45);
+
+    // Large overhead rectangular softbox panel (+Z) with wide scrim feathering.
+    let overhead = softbox_rect(
+        d,
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec2<f32>(0.96, 0.56),
+        0.24,
+    );
+    color = color + vec3<f32>(1.0, 0.99, 0.97) * (overhead * 2.15);
+
+    // Warm-neutral key softbox aligned with key_light_dir plus soft wall halo.
+    let key_right = z_up_right(key_dir);
+    let key_up = cross(key_dir, key_right);
+    let key_panel = softbox_rect(
+        d,
+        key_dir,
+        key_right,
+        key_up,
+        vec2<f32>(0.50, 0.34),
+        0.18,
+    );
+    let key_glow = max(dot(d, key_dir), 0.0);
+    let key_glow4 = key_glow * key_glow * key_glow * key_glow;
+    color = color + vec3<f32>(1.0, 0.95, 0.88) * (key_panel * 3.1 + key_glow4 * 0.34);
+
+    // Cool side fill light strip on the opposite X/Y side from key_light_dir.
+    let k_xy = vec2<f32>(key_dir.x, key_dir.y);
+    let k_xy_len = length(k_xy);
+    let opp_xy = select(vec2<f32>(1.0, 0.0), -k_xy / max(k_xy_len, 1.0e-4), k_xy_len > 1.0e-3);
+    let fill_dir = normalize(vec3<f32>(opp_xy.x, opp_xy.y, 0.24));
+    let fill_right = z_up_right(fill_dir);
+    let fill_up = cross(fill_dir, fill_right);
+    let fill_strip = softbox_rect(
+        d,
+        fill_dir,
+        fill_right,
+        fill_up,
+        vec2<f32>(0.88, 0.18),
+        0.14,
+    );
+    color = color + vec3<f32>(0.72, 0.84, 1.0) * (fill_strip * 1.75);
+
+    // Crisp back rim strip rotated off the fill axis and elevated for edge separation.
+    let rim_xy = vec2<f32>(
+        opp_xy.x * 0.42 - opp_xy.y * 0.91,
+        opp_xy.x * 0.91 + opp_xy.y * 0.42,
+    );
+    let rim_dir = normalize(vec3<f32>(rim_xy.x, rim_xy.y, 0.50));
+    let rim_right = z_up_right(rim_dir);
+    let rim_up = cross(rim_dir, rim_right);
+    let rim_strip = softbox_rect(
+        d,
+        rim_dir,
+        rim_right,
+        rim_up,
+        vec2<f32>(0.56, 0.075),
+        0.03,
+    );
+    color = color + vec3<f32>(0.88, 0.93, 1.0) * (rim_strip * 2.85);
+
+    return color;
+}
+"#;
+
+/// Pass 1 header: uniforms, vertex stage, cubemap face direction mapping.
+const PREFILTER_HEADER_WGSL: &str = r#"
 const PI: f32 = 3.14159265359;
 const SAMPLE_COUNT: u32 = 64u;
 
@@ -94,120 +234,10 @@ fn cube_face_dir(face: u32, uv: vec2<f32>) -> vec3<f32> {
     }
     return normalize(dir);
 }
+"#;
 
-fn z_up_right(forward: vec3<f32>) -> vec3<f32> {
-    let ref_up = select(
-        vec3<f32>(1.0, 0.0, 0.0),
-        vec3<f32>(0.0, 0.0, 1.0),
-        abs(forward.z) < 0.95,
-    );
-    return normalize(cross(ref_up, forward));
-}
-
-fn softbox_rect(
-    dir: vec3<f32>,
-    center: vec3<f32>,
-    right: vec3<f32>,
-    up: vec3<f32>,
-    half_extents: vec2<f32>,
-    feather: f32,
-) -> f32 {
-    let fwd = dot(dir, center);
-    if fwd <= 0.05 {
-        return 0.0;
-    }
-    let px = abs(dot(dir, right)) / fwd;
-    let py = abs(dot(dir, up)) / fwd;
-    let lo_x = max(half_extents.x - feather, 0.0);
-    let lo_y = max(half_extents.y - feather, 0.0);
-    let mx = 1.0 - smoothstep(lo_x, half_extents.x + feather, px);
-    let my = 1.0 - smoothstep(lo_y, half_extents.y + feather, py);
-    return mx * my;
-}
-
-// Analytic enclosed CAD studio room in Z-up world coordinates (+Z up).
-fn studio_env(dir: vec3<f32>, key_dir: vec3<f32>) -> vec3<f32> {
-    let d = normalize(dir);
-    let up = d.z;
-
-    // Dark-neutral walls transitioning to soft cool ceiling (+Z) and subtle warm floor (-Z).
-    let horizon = vec3<f32>(0.055, 0.058, 0.065);
-    let ceiling = vec3<f32>(0.24, 0.25, 0.28);
-    let floor_bounce = vec3<f32>(0.09, 0.088, 0.085);
-    let up_t = smoothstep(0.0, 0.85, max(up, 0.0));
-    let down_t = smoothstep(0.0, 0.75, max(-up, 0.0));
-    var color = mix(horizon, ceiling, up_t);
-    color = mix(color, floor_bounce, down_t);
-
-    // Dark horizon band gives metals crisp high-contrast studio reflections.
-    let hz = up / 0.14;
-    let horizon_band = exp(-(hz * hz));
-    color = mix(color, vec3<f32>(0.028, 0.030, 0.036), horizon_band * 0.65);
-
-    // Large overhead rectangular softbox panel (+Z).
-    let overhead = softbox_rect(
-        d,
-        vec3<f32>(0.0, 0.0, 1.0),
-        vec3<f32>(1.0, 0.0, 0.0),
-        vec3<f32>(0.0, 1.0, 0.0),
-        vec2<f32>(0.95, 0.55),
-        0.18,
-    );
-    color = color + vec3<f32>(1.0, 0.99, 0.97) * (overhead * 2.4);
-
-    // Warm-neutral key softbox aligned with key_light_dir plus soft wall halo.
-    let key_right = z_up_right(key_dir);
-    let key_up = cross(key_dir, key_right);
-    let key_panel = softbox_rect(
-        d,
-        key_dir,
-        key_right,
-        key_up,
-        vec2<f32>(0.46, 0.32),
-        0.12,
-    );
-    let key_glow = max(dot(d, key_dir), 0.0);
-    let key_glow4 = key_glow * key_glow * key_glow * key_glow;
-    color = color + vec3<f32>(1.0, 0.94, 0.85) * (key_panel * 3.8 + key_glow4 * 0.32);
-
-    // Cool side fill light strip on the opposite X/Y side from key_light_dir.
-    let k_xy = vec2<f32>(key_dir.x, key_dir.y);
-    let k_xy_len = length(k_xy);
-    let opp_xy = select(vec2<f32>(1.0, 0.0), -k_xy / max(k_xy_len, 1.0e-4), k_xy_len > 1.0e-3);
-    let fill_dir = normalize(vec3<f32>(opp_xy.x, opp_xy.y, 0.24));
-    let fill_right = z_up_right(fill_dir);
-    let fill_up = cross(fill_dir, fill_right);
-    let fill_strip = softbox_rect(
-        d,
-        fill_dir,
-        fill_right,
-        fill_up,
-        vec2<f32>(0.85, 0.14),
-        0.07,
-    );
-    color = color + vec3<f32>(0.68, 0.80, 1.0) * (fill_strip * 1.9);
-
-    // Subtle crisp back rim strip rotated off the fill axis and elevated.
-    let rim_xy = vec2<f32>(
-        opp_xy.x * 0.42 - opp_xy.y * 0.91,
-        opp_xy.x * 0.91 + opp_xy.y * 0.42,
-    );
-    let rim_dir = normalize(vec3<f32>(rim_xy.x, rim_xy.y, 0.50));
-    let rim_right = z_up_right(rim_dir);
-    let rim_up = cross(rim_dir, rim_right);
-    let rim_strip = softbox_rect(
-        d,
-        rim_dir,
-        rim_right,
-        rim_up,
-        vec2<f32>(0.58, 0.08),
-        0.035,
-    );
-    color = color + vec3<f32>(0.86, 0.92, 1.0) * (rim_strip * 2.6);
-
-    return color;
-}
-
+/// Pass 1 body: Hammersley GGX prefilter convolution calling `studio_env`.
+const PREFILTER_BODY_WGSL: &str = r#"
 fn radical_inverse_vdc(bits_in: u32) -> f32 {
     var bits = bits_in;
     bits = (bits << 16u) | (bits >> 16u);
@@ -264,6 +294,10 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(result, 1.0);
 }
 "#;
+
+fn prefilter_shader() -> String {
+    [PREFILTER_HEADER_WGSL, STUDIO_ENV_WGSL, PREFILTER_BODY_WGSL].concat()
+}
 
 /// Pass 2: Karis (2013) split-sum GGX BRDF integration LUT (`uv = (NdotV, roughness)`).
 const BRDF_LUT_SHADER: &str = r#"
@@ -491,10 +525,11 @@ impl StudioIbl {
             }],
         });
 
+        let prefilter_src = prefilter_shader();
         let prefilter_pipeline = make_fullscreen_pipeline(
             device,
             "studio-ibl-prefilter",
-            PREFILTER_SHADER,
+            &prefilter_src,
             &[Some(&prefilter_bgl)],
             IBL_FORMAT,
         );
@@ -730,8 +765,18 @@ mod tests {
     }
 
     #[test]
+    fn ibl_resolution_constants_are_upgraded() {
+        assert_eq!(IBL_CUBE_SIZE, 256);
+        assert_eq!(IBL_MIP_COUNT, 8);
+        assert_eq!(IBL_MAX_MIP, 7.0);
+        assert_eq!(BRDF_LUT_SIZE, 128);
+    }
+
+    #[test]
     fn wgsl_shaders_parse_and_validate() {
-        for (name, source) in [("prefilter", PREFILTER_SHADER), ("brdf_lut", BRDF_LUT_SHADER)] {
+        let prefilter_src = prefilter_shader();
+        for (name, source) in [("prefilter", prefilter_src.as_str()), ("brdf_lut", BRDF_LUT_SHADER)]
+        {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("{name} shader failed to parse: {error}"));
             let mut validator = wgpu::naga::valid::Validator::new(
@@ -755,7 +800,8 @@ mod tests {
             ("params", std::mem::offset_of!(PrefilterUniforms, params)),
         ];
 
-        let module = wgpu::naga::front::wgsl::parse_str(PREFILTER_SHADER)
+        let prefilter_src = prefilter_shader();
+        let module = wgpu::naga::front::wgsl::parse_str(&prefilter_src)
             .unwrap_or_else(|error| panic!("prefilter shader failed to parse: {error}"));
         let global = module
             .global_variables
@@ -828,8 +874,9 @@ mod tests {
             "case 4u: { dir = vec3<f32>(   a,  -b, 1.0); }",
             "default: { dir = vec3<f32>(  -a,  -b,-1.0); }",
         ];
+        let prefilter_src = prefilter_shader();
         for arm in expected_arms {
-            assert!(PREFILTER_SHADER.contains(arm), "PREFILTER_SHADER missing face arm: {arm}");
+            assert!(prefilter_src.contains(arm), "prefilter shader missing face arm: {arm}");
         }
     }
 }

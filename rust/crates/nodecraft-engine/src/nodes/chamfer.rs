@@ -23,17 +23,19 @@ impl BuiltinNode for Chamfer {
         let Some(source_part) = ctx.input_part(&["shape"])? else {
             return Err("Chamfer has no shape input".into());
         };
-        // A fresh edge node has no selected edges yet: pass the input through
-        // until the user picks edges.
-        if !super::has_edges(node.values) {
-            return Ok((*source_part).clone());
-        }
         let mut solids = source_part.realized_bodies()?;
         if solids.len() != 1 {
+            if !super::has_edges(node.values) {
+                return Ok((*source_part).clone());
+            }
             return Err(format!("Chamfer requires exactly one solid body, got {}", solids.len()));
         }
         let source = solids.pop().expect("one solid body");
-        let mut values = node.values.clone();
+        // A fresh edge node has no selected edges yet (and no wired SelectEdges):
+        // pass the input through until the user picks edges or wires a query.
+        let Some(mut values) = super::merge_edge_values(node.values, ctx, source.brep()) else {
+            return Ok((*source_part).clone());
+        };
         values["mode"] = serde_json::json!("chamfer");
         let result = ctx.execute_warned(ExactNodeTask::Chamfer { body: source, values })?;
         let crate::node_task::TaskResult { output, warnings } = result;

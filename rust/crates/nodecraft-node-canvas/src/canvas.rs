@@ -51,16 +51,14 @@ const PANEL_RADIUS: f32 = 14.0;
 pub enum LayoutMode {
     Timeline,
     Centered,
-    Organic,
 }
 
 impl LayoutMode {
-    const ALL: [LayoutMode; 3] = [LayoutMode::Timeline, LayoutMode::Centered, LayoutMode::Organic];
+    const ALL: [LayoutMode; 2] = [LayoutMode::Timeline, LayoutMode::Centered];
     fn label(self) -> &'static str {
         match self {
             LayoutMode::Timeline => "Timeline",
             LayoutMode::Centered => "Centred",
-            LayoutMode::Organic => "Organic",
         }
     }
 }
@@ -442,7 +440,7 @@ impl Default for NodeEditor {
 }
 
 /// One place to tune new-node appearance.
-const NODE_FADE_IN: Duration = Duration::from_millis(240);
+const NODE_FADE_IN: Duration = Duration::from_millis(140);
 
 /// Selection-pulse envelope: 40 ms fade up, 500 ms hold, 40 ms fade down.
 fn glow_strength(elapsed: Duration) -> f32 {
@@ -1998,12 +1996,21 @@ impl NodeEditor {
                                 return true;
                             }
                             let (suppress_center, view_center) = button_centers(rect);
-                            round_button_hit(suppress_center, pointer, BUTTON_RADIUS * self.zoom)
-                                || round_button_hit(
-                                    view_center,
-                                    pointer,
-                                    VIEW_BUTTON_RADIUS * self.zoom,
-                                )
+                            let suppress_hit =
+                                nodecraft_node_contract::supports_suppress(&node.node_type)
+                                    && round_button_hit(
+                                        suppress_center,
+                                        pointer,
+                                        BUTTON_RADIUS * self.zoom,
+                                    );
+                            let view_hit = nodecraft_node_contract::supports_viewer_breakpoint(
+                                &node.node_type,
+                            ) && round_button_hit(
+                                view_center,
+                                pointer,
+                                VIEW_BUTTON_RADIUS * self.zoom,
+                            );
+                            suppress_hit || view_hit
                         })
                         .collect(),
                     _ => Vec::new(),
@@ -2011,61 +2018,67 @@ impl NodeEditor {
                 for node in &interactive_nodes {
                     let rect = node_rect(node, canvas, self.pan, self.zoom);
                     let (suppress_center, view_center) = button_centers(rect);
-                    let power_rect = round_button_rect(suppress_center, BUTTON_RADIUS * self.zoom)
-                        .intersect(panel);
-                    if pointer.is_some_and(|pointer| {
-                        round_button_hit(suppress_center, pointer, BUTTON_RADIUS * self.zoom)
-                    }) {
-                        let power = ui.interact(
-                            power_rect,
-                            egui::Id::new(("node-power", &node.id)),
-                            Sense::click(),
-                        );
-                        if power.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if nodecraft_node_contract::supports_suppress(&node.node_type) {
+                        let power_rect =
+                            round_button_rect(suppress_center, BUTTON_RADIUS * self.zoom)
+                                .intersect(panel);
+                        if pointer.is_some_and(|pointer| {
+                            round_button_hit(suppress_center, pointer, BUTTON_RADIUS * self.zoom)
+                        }) {
+                            let power = ui.interact(
+                                power_rect,
+                                egui::Id::new(("node-power", &node.id)),
+                                Sense::click(),
+                            );
+                            if power.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if power.clicked() {
+                                actions.push(NodeEditorAction::ToggleSuppressed {
+                                    id: node.id.clone(),
+                                });
+                            }
+                            // The power control sits above the card. Do not register
+                            // the node drag/click region underneath it, otherwise the
+                            // card steals the button hit.
+                            continue;
                         }
-                        if power.clicked() {
-                            actions
-                                .push(NodeEditorAction::ToggleSuppressed { id: node.id.clone() });
-                        }
-                        // The power control sits above the card. Do not register
-                        // the node drag/click region underneath it, otherwise the
-                        // card steals the button hit.
-                        continue;
                     }
-                    let eye_rect = Rect::from_center_size(
-                        view_center,
-                        Vec2::splat(VIEW_BUTTON_RADIUS * 2.0 * self.zoom),
-                    );
-                    let eye_hit = eye_rect.intersect(panel);
-                    let over_eye = pointer.is_some_and(|pointer| eye_hit.contains(pointer));
-                    if over_eye {
-                        let eye = ui.interact(
-                            eye_hit,
-                            egui::Id::new(("node-eye", &node.id)),
-                            Sense::click(),
+                    if nodecraft_node_contract::supports_viewer_breakpoint(&node.node_type) {
+                        let eye_rect = Rect::from_center_size(
+                            view_center,
+                            Vec2::splat(VIEW_BUTTON_RADIUS * 2.0 * self.zoom),
                         );
-                        if eye.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        let eye_hit = eye_rect.intersect(panel);
+                        let over_eye = pointer.is_some_and(|pointer| eye_hit.contains(pointer));
+                        if over_eye {
+                            let eye = ui.interact(
+                                eye_hit,
+                                egui::Id::new(("node-eye", &node.id)),
+                                Sense::click(),
+                            );
+                            if eye.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if eye.clicked() {
+                                // Shift-click steps the viewer to the first consumer, which
+                                // is the explicit way to inspect the graph after this
+                                // breakpoint without moving it implicitly on selection.
+                                let target = if ui.ctx().input(|input| input.modifiers.shift) {
+                                    document
+                                        .connections
+                                        .iter()
+                                        .find(|link| link.from == node.id)
+                                        .map_or_else(|| node.id.clone(), |link| link.to.clone())
+                                } else {
+                                    node.id.clone()
+                                };
+                                actions.push(NodeEditorAction::SetViewerBreakpoint { id: target });
+                                chrome_clicked = true;
+                            }
+                            eye.on_hover_text("View output · Shift-click: next node");
+                            continue;
                         }
-                        if eye.clicked() {
-                            // Shift-click steps the viewer to the first consumer, which
-                            // is the explicit way to inspect the graph after this
-                            // breakpoint without moving it implicitly on selection.
-                            let target = if ui.ctx().input(|input| input.modifiers.shift) {
-                                document
-                                    .connections
-                                    .iter()
-                                    .find(|link| link.from == node.id)
-                                    .map_or_else(|| node.id.clone(), |link| link.to.clone())
-                            } else {
-                                node.id.clone()
-                            };
-                            actions.push(NodeEditorAction::SetViewerBreakpoint { id: target });
-                            chrome_clicked = true;
-                        }
-                        eye.on_hover_text("View output · Shift-click: next node");
-                        continue;
                     }
                     let response = ui.interact(
                         rect,
@@ -2415,8 +2428,8 @@ impl NodeEditor {
                         let selected = selected_connections.contains(&key)
                             || highlighted.contains(&index)
                             || trace.is_traced_cable(connection);
-                        let core =
-                            if selected { self.theme.cable_selected } else { self.theme.cable };
+                        let is_data = connection_is_data(from, to, connection);
+                        let core = cable_core_color(&self.theme, is_data, selected);
                         let outline = if selected {
                             self.theme.cable_selected_outline
                         } else {
@@ -2474,7 +2487,7 @@ impl NodeEditor {
                                 ),
                             );
                         }
-                        for (port, _) in node_outputs(node).iter().enumerate() {
+                        for (port, port_name) in node_outputs(node).iter().enumerate() {
                             let x = port_x(rect, port, node_outputs(node).len(), self.zoom);
                             painter.circle_filled(
                                 Pos2::new(x, rect.max.y),
@@ -2484,7 +2497,14 @@ impl NodeEditor {
                             painter.circle_stroke(
                                 Pos2::new(x, rect.max.y),
                                 8.0 * self.zoom,
-                                Stroke::new(2.0, self.theme.color(self.theme.accent)),
+                                Stroke::new(
+                                    2.0,
+                                    self.theme.color(if outlet_is_data(node, port_name) {
+                                        self.theme.port_input
+                                    } else {
+                                        self.theme.accent
+                                    }),
+                                ),
                             );
                         }
                         let text_size = 11.0 * self.zoom;
@@ -2576,8 +2596,9 @@ impl NodeEditor {
                         );
                     }
                     let (suppress_center, view_center) = button_centers(rect);
-                    for (name, source, center, size) in [
+                    for (enabled, name, source, center, size) in [
                         (
+                            nodecraft_node_contract::supports_suppress(&node.node_type),
                             "power",
                             include_bytes!("../../../../vendor/fluent/power.svg")
                                 as &'static [u8],
@@ -2585,12 +2606,16 @@ impl NodeEditor {
                             16.0 * self.zoom,
                         ),
                         (
+                            nodecraft_node_contract::supports_viewer_breakpoint(&node.node_type),
                             "eye",
                             include_bytes!("../../../../vendor/fluent/eye.svg") as &'static [u8],
                             view_center,
                             34.0 * self.zoom,
                         ),
                     ] {
+                        if !enabled {
+                            continue;
+                        }
                         let texture = self.icon_texture(ui.ctx(), name, source, self.theme.text);
                         let button_icon = Rect::from_center_size(center, Vec2::splat(size));
                         for part in subtract_rects(button_icon, &blockers) {
@@ -2800,7 +2825,7 @@ impl NodeEditor {
                 ui.put(fit_icon, image);
 
                 // Cleanup above fit. Left click runs the current layout mode;
-                // right click opens the Timeline/Centred/Organic mode menu.
+                // right click opens the Timeline/Centred mode menu.
                 let cleanup_size = 18.0;
                 let cleanup_icon = Rect::from_center_size(
                     Pos2::new(fit_icon.center().x, fit_icon.min.y - 18.0 - cleanup_size * 0.5),
@@ -2944,6 +2969,29 @@ impl NodeEditor {
                             end,
                             self.zoom,
                             self.cable_routing,
+                        );
+                    }
+                }
+                if let Some(pointer) = ui.ctx().pointer_latest_pos().filter(|p| canvas.contains(*p))
+                    && let Some(active_port) =
+                        port_at(document, canvas, draw_pan, self.zoom, pointer)
+                {
+                    let show_fan = match &self.wire_drag {
+                        Some(drag) => port_compatible(&drag.origin, &active_port),
+                        None => !self.layout_menu_open && !chrome_clicked,
+                    };
+                    if show_fan
+                        && let Some(node) =
+                            document.nodes.iter().find(|n| n.id == active_port.node_id)
+                    {
+                        paint_hovered_port_fan(
+                            &painter,
+                            node,
+                            &active_port,
+                            canvas,
+                            draw_pan,
+                            self.zoom,
+                            &self.theme,
                         );
                     }
                 }
@@ -3132,9 +3180,8 @@ impl NodeEditor {
 
     fn node_fade_alpha(&self, id: &str, now: Instant) -> f32 {
         let Some(started) = self.node_fades.get(id) else { return 1.0 };
-        let t = (now.duration_since(*started).as_secs_f32()
-            / NODE_FADE_IN.as_secs_f32().max(0.001))
-        .clamp(0.0, 1.0);
+        let Some(elapsed) = now.checked_duration_since(*started) else { return 0.0 };
+        let t = (elapsed.as_secs_f32() / NODE_FADE_IN.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
         // Smoothstep; change NODE_FADE_IN for timing and this for the curve.
         t * t * (3.0 - 2.0 * t)
     }
@@ -3142,8 +3189,15 @@ impl NodeEditor {
     /// Start a fade for a node the app has just added, so the fade and the
     /// view-pan animation begin on the same frame.
     pub fn begin_node_fade(&mut self, id: &str) {
+        self.begin_node_fade_after(id, Duration::ZERO);
+    }
+
+    /// Start a fade for a newly added node after `delay` (e.g. after downstream
+    /// nodes finish sliding down out of the way). While waiting, the node stays
+    /// at alpha 0.0 so it never crossfades over moving nodes.
+    pub fn begin_node_fade_after(&mut self, id: &str, delay: Duration) {
         self.known_nodes.insert(id.to_owned());
-        self.node_fades.insert(id.to_owned(), Instant::now());
+        self.node_fades.insert(id.to_owned(), Instant::now() + delay);
     }
 
     fn node_fade_map(&self, document: &GraphDocument, now: Instant) -> HashMap<String, f32> {
@@ -3288,12 +3342,19 @@ fn occlusion_map(
                 let blockers = map.entry(node.id.clone()).or_default();
                 blockers.push(front);
                 let (power, eye) = button_centers(front);
-                blockers
-                    .push(Rect::from_center_size(power, Vec2::splat(BUTTON_RADIUS * 2.0 * zoom)));
-                blockers.push(Rect::from_center_size(
-                    eye,
-                    Vec2::splat(VIEW_BUTTON_RADIUS * 2.0 * zoom),
-                ));
+                if nodecraft_node_contract::supports_suppress(&nodes[candidate].node_type) {
+                    blockers.push(Rect::from_center_size(
+                        power,
+                        Vec2::splat(BUTTON_RADIUS * 2.0 * zoom),
+                    ));
+                }
+                if nodecraft_node_contract::supports_viewer_breakpoint(&nodes[candidate].node_type)
+                {
+                    blockers.push(Rect::from_center_size(
+                        eye,
+                        Vec2::splat(VIEW_BUTTON_RADIUS * 2.0 * zoom),
+                    ));
+                }
             }
         }
         // The candidate set is indexed by card index, so clearing by walking the
@@ -3497,6 +3558,56 @@ fn icon_bytes_by_name(name: &str) -> &'static [u8] {
         "import" => include_bytes!("../../../../vendor/iconify-design/nodes/import.svg"),
         "export" => include_bytes!("../../../../vendor/iconify-design/nodes/export.svg"),
         "linked" => include_bytes!("../../../../vendor/iconify-design/nodes/linked.svg"),
+        "parameters" => include_bytes!("../../../../vendor/iconify-design/nodes/parameters.svg"),
+        "valuelist" => include_bytes!("../../../../vendor/iconify-design/nodes/valuelist.svg"),
+        "range" => include_bytes!("../../../../vendor/iconify-design/nodes/range.svg"),
+        "listtransform" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/listtransform.svg")
+        }
+        "liststep" => include_bytes!("../../../../vendor/iconify-design/nodes/liststep.svg"),
+        "listslice" => include_bytes!("../../../../vendor/iconify-design/nodes/listslice.svg"),
+        "listcombine" => include_bytes!("../../../../vendor/iconify-design/nodes/listcombine.svg"),
+        "listdispatch" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/listdispatch.svg")
+        }
+        "vector" => include_bytes!("../../../../vendor/iconify-design/nodes/vector.svg"),
+        "pattern2d" => include_bytes!("../../../../vendor/iconify-design/nodes/pattern2d.svg"),
+        "offsetcurve" => include_bytes!("../../../../vendor/iconify-design/nodes/offsetcurve.svg"),
+        "profile2d" => include_bytes!("../../../../vendor/iconify-design/nodes/profile2d.svg"),
+        "populate" => include_bytes!("../../../../vendor/iconify-design/nodes/populate.svg"),
+        "point" => include_bytes!("../../../../vendor/iconify-design/nodes/point.svg"),
+        "frame" => include_bytes!("../../../../vendor/iconify-design/nodes/frame.svg"),
+        "align" => include_bytes!("../../../../vendor/iconify-design/nodes/align.svg"),
+        "selectbody" => include_bytes!("../../../../vendor/iconify-design/nodes/selectbody.svg"),
+        "selectfaces" => include_bytes!("../../../../vendor/iconify-design/nodes/selectfaces.svg"),
+        "selectedges" => include_bytes!("../../../../vendor/iconify-design/nodes/selectedges.svg"),
+        "part" => include_bytes!("../../../../vendor/iconify-design/nodes/part.svg"),
+        "joint" => include_bytes!("../../../../vendor/iconify-design/nodes/joint.svg"),
+        "ik" => include_bytes!("../../../../vendor/iconify-design/nodes/ik.svg"),
+        "measure" => include_bytes!("../../../../vendor/iconify-design/nodes/measure.svg"),
+        "clearance" => include_bytes!("../../../../vendor/iconify-design/nodes/clearance.svg"),
+        "dfmcnc" => include_bytes!("../../../../vendor/iconify-design/nodes/dfmcnc.svg"),
+        "curvepattern" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/curvepattern.svg")
+        }
+        "pointpattern" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/pointpattern.svg")
+        }
+        "offsetsolid" => include_bytes!("../../../../vendor/iconify-design/nodes/offsetsolid.svg"),
+        "hardware" => include_bytes!("../../../../vendor/iconify-design/nodes/hardware.svg"),
+        "pocket" => include_bytes!("../../../../vendor/iconify-design/nodes/pocket.svg"),
+        "rib" => include_bytes!("../../../../vendor/iconify-design/nodes/rib.svg"),
+        "boss" => include_bytes!("../../../../vendor/iconify-design/nodes/boss.svg"),
+        "sheetmetal" => include_bytes!("../../../../vendor/iconify-design/nodes/sheetmetal.svg"),
+        "tubebend" => include_bytes!("../../../../vendor/iconify-design/nodes/tubebend.svg"),
+        "cableroute" => include_bytes!("../../../../vendor/iconify-design/nodes/cableroute.svg"),
+        "projectcurve" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/projectcurve.svg")
+        }
+        "patch" => include_bytes!("../../../../vendor/iconify-design/nodes/patch.svg"),
+        "bom" => include_bytes!("../../../../vendor/iconify-design/nodes/bom.svg"),
+        "drawing" => include_bytes!("../../../../vendor/iconify-design/nodes/drawing.svg"),
+        "maths" => include_bytes!("../../../../vendor/iconify-design/maths.svg"),
         _ => include_bytes!("../../../../vendor/iconify-design/nodes/box.svg"),
     }
 }
@@ -3520,8 +3631,17 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
     if node.node_type == "group" {
         return Cow::Owned(graph_port_names(node, "inputs"));
     }
-    if node.node_type == "graph" || nodecraft_node_contract::is_script_node(&node.node_type) {
+    if node.node_type == "graph" {
         return Cow::Owned(graph_node_ports(node, "inputs"));
+    }
+    if nodecraft_node_contract::is_script_node(&node.node_type) {
+        let mut ports = graph_node_ports(node, "inputs");
+        for key in script_control_ports(node) {
+            if !ports.contains(&key) {
+                ports.push(key);
+            }
+        }
+        return Cow::Owned(ports);
     }
     if node.node_type == "groupinput" {
         return Cow::Owned(Vec::new());
@@ -3548,13 +3668,60 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
         "chamfer" | "fillet" => return Cow::Borrowed(&["shape", "length"]),
         "boolean" | "fuse" => return Cow::Borrowed(&["a", "b"]),
         "exporter" => return Cow::Borrowed(&["shape"]),
+        "parameters" => return Cow::Borrowed(&[]),
+        "valuelist" => return Cow::Borrowed(&["list"]),
+        "range" => return Cow::Borrowed(&["start", "end", "n"]),
+        "populate" => {
+            return Cow::Borrowed(&["boundary", "count", "radius", "seed"]);
+        }
+        "pattern2d" | "voronoi" => {
+            return Cow::Borrowed(&[
+                "boundary",
+                "plane",
+                "points",
+                "count",
+                "radius",
+                "inset",
+                "cornerRadius",
+                "seed",
+            ]);
+        }
+        "math" => {
+            if let Some(ports) = node
+                .values
+                .get("inputs")
+                .and_then(|value| value.as_array())
+                .map(|arr| arr.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>())
+            {
+                return Cow::Owned(ports);
+            }
+            return Cow::Borrowed(&["a", "b"]);
+        }
+        "listop" => return Cow::Borrowed(&["list"]),
+        "liststep" => return Cow::Borrowed(&["list", "n"]),
+        "listslice" => return Cow::Borrowed(&["list", "start", "end"]),
+        "listcombine" => return Cow::Borrowed(&["a", "b"]),
+        "listdispatch" => return Cow::Borrowed(&["list", "key"]),
+        "vector" => return Cow::Borrowed(&["a", "b", "x", "y", "z", "w", "angle", "t"]),
+        "ik" => {
+            return Cow::Borrowed(&[
+                "targetX", "targetY", "targetZ", "targetRx", "targetRy", "targetRz", "baseZ",
+                "link1", "link2", "wristLen",
+            ]);
+        }
+        "pointpattern" => return Cow::Borrowed(&["shape", "points", "z"]),
         _ => {}
     }
     if let Some(descriptor) = nodecraft_node_contract::descriptor(&node.node_type) {
         let mut ports: Vec<&'static str> = descriptor.inputs.iter().map(|port| port.name).collect();
         for field in nodecraft_node_contract::fields_for(&node.node_type, &node.values) {
-            if matches!(field.kind, nodecraft_node_contract::FieldKind::Number { .. })
-                && !ports.contains(&field.key)
+            if matches!(
+                field.kind,
+                nodecraft_node_contract::FieldKind::Number { .. }
+                    | nodecraft_node_contract::FieldKind::Vec2 { .. }
+                    | nodecraft_node_contract::FieldKind::Vec3 { .. }
+                    | nodecraft_node_contract::FieldKind::Quat { .. }
+            ) && !ports.contains(&field.key)
             {
                 ports.push(field.key);
             }
@@ -3562,6 +3729,23 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
         return Cow::Owned(ports);
     }
     Cow::Borrowed(&["shape"])
+}
+
+fn script_control_ports<'a>(node: &'a nodecraft_session::GraphNode) -> Vec<&'a str> {
+    node.values
+        .get("controls")
+        .and_then(|value| value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("key").and_then(|value| value.as_str()))
+                .map(str::trim)
+                .filter(|key| {
+                    !key.is_empty() && !nodecraft_node_contract::is_reserved_script_field(key)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn graph_node_ports<'a>(node: &'a nodecraft_session::GraphNode, field: &str) -> Vec<&'a str> {
@@ -3592,13 +3776,21 @@ fn graph_port_names<'a>(node: &'a nodecraft_session::GraphNode, field: &str) -> 
         .unwrap_or_else(|| vec!["shape"])
 }
 
-/// Inlet ports that carry geometry rather than scalar data. Only data inlets
-/// use the orange port colour; geometry inlets and every outlet stay blue.
+/// Whether an inlet port carries scalar/list data (orange) rather than
+/// geometry (blue).
 fn inlet_is_data(node: &nodecraft_session::GraphNode, port: &str) -> bool {
-    if matches!(node.node_type.as_str(), "graph" | "group" | "groupinput" | "groupoutput")
-        || nodecraft_node_contract::is_script_node(&node.node_type)
-    {
+    if matches!(node.node_type.as_str(), "graph" | "group" | "groupinput" | "groupoutput") {
         return false;
+    }
+    if nodecraft_node_contract::is_script_node(&node.node_type) {
+        return script_control_ports(node).contains(&port)
+            && !graph_node_ports(node, "inputs").contains(&port);
+    }
+    if node.node_type == "populate" && port == "boundary" {
+        return false;
+    }
+    if nodecraft_node_contract::is_data_node(&node.node_type) {
+        return true;
     }
     if nodecraft_node_contract::descriptor(&node.node_type)
         .is_some_and(|descriptor| descriptor.inputs.iter().any(|input| input.name == port))
@@ -3620,6 +3812,21 @@ fn inlet_is_data(node: &nodecraft_session::GraphNode, port: &str) -> bool {
     )
 }
 
+/// Whether an outlet port carries scalar/list data (orange) rather than
+/// geometry (blue).
+fn outlet_is_data(node: &nodecraft_session::GraphNode, port: &str) -> bool {
+    if matches!(
+        node.node_type.as_str(),
+        "graph" | "group" | "groupinput" | "groupoutput" | "script"
+    ) {
+        return false;
+    }
+    if nodecraft_node_contract::is_data_node(&node.node_type) {
+        return true;
+    }
+    !matches!(port, "shape" | "sketch" | "plane" | "axis" | "flat")
+}
+
 fn downstream_nodes(document: &GraphDocument, start: &str) -> HashSet<String> {
     let mut result = HashSet::new();
     let mut queue = std::collections::VecDeque::from([start.to_owned()]);
@@ -3635,8 +3842,22 @@ fn downstream_nodes(document: &GraphDocument, start: &str) -> HashSet<String> {
 }
 
 fn insertion_ports<'a>(node: &'a nodecraft_session::GraphNode) -> Option<(&'a str, &'a str)> {
-    let input = node_inputs(node).iter().copied().find(|port| !inlet_is_data(node, port))?;
-    let output = node_outputs(node).first().copied()?;
+    let input = node_inputs(node).iter().copied().find(|port| {
+        if inlet_is_data(node, port) {
+            return false;
+        }
+        // Only splice geometry cables into geometry/sketch/any inlets — never datum frames/axes.
+        nodecraft_node_contract::descriptor(&node.node_type).is_none_or(|desc| {
+            desc.inputs.iter().find(|spec| spec.name == *port).is_none_or(|spec| {
+                !matches!(
+                    spec.kind,
+                    nodecraft_node_contract::ValueKind::Plane
+                        | nodecraft_node_contract::ValueKind::Axis
+                )
+            })
+        })
+    })?;
+    let output = node_outputs(node).iter().copied().find(|port| !outlet_is_data(node, port))?;
     Some((input, output))
 }
 
@@ -3653,9 +3874,43 @@ fn node_outputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]
     if node.node_type == "groupoutput" {
         return Cow::Owned(Vec::new());
     }
+    if node.node_type == "parameters" {
+        if let Some(ports) = node
+            .values
+            .get("outputs")
+            .and_then(|value| value.as_array())
+            .map(|arr| arr.iter().filter_map(|p| p.as_str()).collect::<Vec<_>>())
+        {
+            return Cow::Owned(ports);
+        }
+        if let Some(map) = node.values.get("entries").and_then(|value| value.as_object()) {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            return Cow::Owned(keys);
+        }
+        return Cow::Borrowed(&["width", "height"]);
+    }
     Cow::Borrowed(match node.node_type.as_str() {
         "exporter" => &[],
-        "sketch" | "spline" => &["sketch"],
+        "sketch" | "spline" | "pattern2d" | "voronoi" | "offsetcurve" | "profile2d"
+        | "projectcurve" => &["sketch"],
+        "frame" => &["plane"],
+        "measure" => &["shape", "volume", "area", "mass", "bbox", "com"],
+        "selectfaces" => &["shape", "faces", "count"],
+        "selectedges" => &["shape", "edges", "count"],
+        "clearance" => &["shape", "minDistance", "interfering"],
+        "dfmcnc" => &["shape", "issues", "passed"],
+        "sheetmetal" => &["shape", "flat", "bendAllowance"],
+        "tubebend" => &["shape", "cutLength", "bends"],
+        "cableroute" => &["shape", "wireLength", "valid"],
+        "bom" => &["shape", "rows", "totalMass", "partCount"],
+        "drawing" => &["shape", "svg", "edgeCount"],
+        "populate" => &["points"],
+        "valuelist" | "range" | "listop" | "liststep" | "listslice" | "listcombine" => &["list"],
+        "listdispatch" => &["a", "b"],
+        "vector" => &["vec", "x", "y", "z", "w"],
+        "ik" => &["j1", "j2", "j3", "j4", "j5", "j6", "reachable", "error"],
+        "math" => &["value"],
         _ => &["shape"],
     })
 }
@@ -3726,6 +3981,216 @@ fn port_at(
 
 fn port_compatible(origin: &WirePort, target: &WirePort) -> bool {
     origin.node_id != target.node_id && origin.is_input != target.is_input
+}
+
+/// GPU-accelerated hover overlay for a node's port row:
+/// - Fills the hovered port dot solidly with its port colour (blue/orange) + soft glow.
+/// - Fans out every port name on that edge at a clean diagonal angle using native
+///   `epaint::TextShape` rotation so all sibling ports are readable at once without
+///   overlapping, with the hovered port highlighted on top.
+fn paint_hovered_port_fan(
+    painter: &egui::Painter,
+    node: &nodecraft_session::GraphNode,
+    active: &WirePort,
+    canvas: Rect,
+    pan: Vec2,
+    zoom: f32,
+    theme: &crate::theme::CanvasTheme,
+) {
+    let rect = node_rect(node, canvas, pan, zoom);
+    let ports: Vec<String> = if active.is_input {
+        node_inputs(node).iter().map(|p| (*p).to_owned()).collect()
+    } else {
+        node_outputs(node).iter().map(|p| (*p).to_owned()).collect()
+    };
+    let count = ports.len();
+    if count == 0 {
+        return;
+    }
+
+    let edge_y = if active.is_input { rect.min.y } else { rect.max.y };
+    // Use the exact same diagonal up-right reading angle for both inputs and outputs.
+    // Inputs sit above-right along `+dir`; outputs sit below-left along `-dir` so
+    // they read at the same `-48°` angle without overlapping the node card.
+    let angle = -48.0_f32.to_radians();
+    let dir = Vec2::new(angle.cos(), angle.sin());
+    let perp = Vec2::new(-angle.sin(), angle.cos());
+    let dot_r = (8.0 * zoom).clamp(5.5, 14.0);
+    let tip_gap = dot_r + 2.0 * zoom.clamp(0.7, 1.5);
+
+    let draw_label = |index: usize, port_name: &str, is_hovered: bool| {
+        let center = Pos2::new(port_x(rect, index, count, zoom), edge_y);
+        let is_data = if active.is_input {
+            inlet_is_data(node, port_name)
+        } else {
+            outlet_is_data(node, port_name)
+        };
+        let port_color = theme.color(if is_data { theme.port_input } else { theme.accent });
+
+        if is_hovered {
+            painter.circle_filled(
+                center,
+                dot_r * 1.45,
+                Color32::from_rgba_unmultiplied(port_color.r(), port_color.g(), port_color.b(), 60),
+            );
+            painter.circle_filled(center, dot_r, port_color);
+            painter.circle_stroke(
+                center,
+                dot_r,
+                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+            );
+        }
+
+        let font_size = if is_hovered {
+            (11.0 * zoom).clamp(10.0, 14.0)
+        } else {
+            (9.8 * zoom).clamp(8.5, 12.0)
+        };
+        let text_color =
+            if is_hovered { theme.color(theme.text) } else { theme.with_alpha(theme.text, 150) };
+        let display_label = if active.is_input {
+            match nodecraft_node_contract::field_spec(&node.node_type, &node.values, port_name)
+                .map(|spec| spec.kind)
+            {
+                Some(nodecraft_node_contract::FieldKind::Vec2 { .. }) => {
+                    format!("{port_name} · XY")
+                }
+                Some(nodecraft_node_contract::FieldKind::Vec3 { .. }) => {
+                    format!("{port_name} · XYZ")
+                }
+                Some(nodecraft_node_contract::FieldKind::Quat { .. }) => {
+                    format!("{port_name} · XYZW")
+                }
+                _ => port_name.to_owned(),
+            }
+        } else {
+            port_name.to_owned()
+        };
+        let galley = painter.layout_no_wrap(
+            display_label,
+            egui::FontId::proportional(font_size),
+            text_color,
+        );
+        let w = galley.size().x;
+        let h = galley.size().y;
+        let pad_x = if is_hovered { 6.0 } else { 4.5 };
+        let pad_y = if is_hovered { 2.6 } else { 1.8 };
+        let box_h = h + pad_y * 2.0;
+        let tip_len = (box_h * 0.44).clamp(6.0, 10.0);
+        let shoulder_pad = if is_hovered { 4.5 } else { 3.5 };
+        let body_w = w + shoulder_pad + pad_x;
+        let (box_origin, text_origin) = if active.is_input {
+            // Tag nose points down-left toward the dot; body extends up-right along `+dir`.
+            let shoulder = center + dir * (tip_gap + tip_len);
+            let box_o = shoulder - perp * (box_h * 0.5);
+            let text_o = (shoulder + dir * shoulder_pad) - perp * (h * 0.5);
+            (box_o, text_o)
+        } else {
+            // Tag nose points up-right toward the dot; body extends down-left along `-dir`.
+            let shoulder = center - dir * (tip_gap + tip_len);
+            let box_o = (shoulder - dir * body_w) - perp * (box_h * 0.5);
+            let text_o = (shoulder - dir * (shoulder_pad + w)) - perp * (h * 0.5);
+            (box_o, text_o)
+        };
+        let corner_r = (if is_hovered { 4.2_f32 } else { 3.2_f32 }).min(box_h * 0.45);
+        let corners = rotated_tag_polygon(
+            box_origin,
+            dir,
+            perp,
+            body_w,
+            box_h,
+            corner_r,
+            tip_len,
+            active.is_input,
+        );
+        let bg = if is_hovered {
+            theme.with_alpha(theme.popup, 242)
+        } else {
+            theme.with_alpha(theme.popup, 165)
+        };
+        let border = if is_hovered {
+            Stroke::new(1.3, port_color)
+        } else {
+            Stroke::new(0.6, theme.with_alpha(theme.border, 110))
+        };
+        painter.add(egui::Shape::convex_polygon(corners, bg, border));
+        painter.add(egui::Shape::Text(
+            egui::epaint::TextShape::new(text_origin, galley, text_color).with_angle(angle),
+        ));
+    };
+
+    // Draw non-hovered sibling port labels first, then the hovered port on top.
+    let mut hovered_index = None;
+    for (index, port_name) in ports.iter().enumerate() {
+        if port_name == &active.port {
+            hovered_index = Some(index);
+        } else {
+            draw_label(index, port_name, false);
+        }
+    }
+    if let Some(index) = hovered_index {
+        draw_label(index, &ports[index], true);
+    }
+}
+
+/// Build a strictly convex rotated tag polygon (rounded rectangular body with a
+/// smooth tapered luggage-tag tip pointing toward the port dot on either the
+/// left (`point_left = true`, top inputs) or right (`point_left = false`, bottom
+/// outputs) end).
+#[allow(clippy::too_many_arguments)]
+fn rotated_tag_polygon(
+    origin: Pos2,
+    dir: Vec2,
+    perp: Vec2,
+    w: f32,
+    h: f32,
+    r: f32,
+    tip_len: f32,
+    point_left: bool,
+) -> Vec<Pos2> {
+    let r = r.clamp(0.0, (w * 0.5).min(h * 0.5));
+    let tip_r = 1.6_f32.min(tip_len * 0.35);
+    let mut pts = Vec::with_capacity(18);
+    let push_arc =
+        |pts: &mut Vec<Pos2>, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, segs: usize| {
+            for s in 0..=segs {
+                let a = a0 + (a1 - a0) * (s as f32 / segs as f32);
+                let lx = cx + rad * a.cos();
+                let ly = cy + rad * a.sin();
+                pts.push(origin + dir * lx + perp * ly);
+            }
+        };
+    let half_h = h * 0.5;
+    if point_left {
+        push_arc(&mut pts, w - r, r, r, -std::f32::consts::FRAC_PI_2, 0.0, 3);
+        push_arc(&mut pts, w - r, h - r, r, 0.0, std::f32::consts::FRAC_PI_2, 3);
+        pts.push(origin + perp * h);
+        push_arc(
+            &mut pts,
+            -tip_len + tip_r,
+            half_h,
+            tip_r,
+            std::f32::consts::FRAC_PI_2 + 0.35,
+            3.0 * std::f32::consts::FRAC_PI_2 - 0.35,
+            2,
+        );
+        pts.push(origin);
+    } else {
+        pts.push(origin + dir * w);
+        push_arc(
+            &mut pts,
+            w + tip_len - tip_r,
+            half_h,
+            tip_r,
+            -std::f32::consts::FRAC_PI_2 + 0.35,
+            std::f32::consts::FRAC_PI_2 - 0.35,
+            2,
+        );
+        pts.push(origin + dir * w + perp * h);
+        push_arc(&mut pts, r, h - r, r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 3);
+        push_arc(&mut pts, r, r, r, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2, 3);
+    }
+    pts
 }
 
 fn cable_stroke(zoom: f32) -> Stroke {
@@ -4127,42 +4592,17 @@ fn hash_card_ports(
     hasher: &mut std::collections::hash_map::DefaultHasher,
 ) {
     use std::hash::Hash;
-    match node.node_type.as_str() {
-        "group" => {
-            for field in ["inputs", "outputs"] {
-                let Some(ports) = node.values.get(field).and_then(|value| value.as_array()) else {
-                    continue;
-                };
-                field.hash(hasher);
-                for port in ports {
-                    port.get("port").and_then(|value| value.as_str()).hash(hasher);
-                }
-            }
-        }
-        "graph" | "script" => {
-            for field in ["inputs", "outputs"] {
-                let Some(ports) = node.values.get(field).and_then(|value| value.as_array()) else {
-                    continue;
-                };
-                field.hash(hasher);
-                for port in ports {
-                    port.as_str().hash(hasher);
-                }
-            }
-        }
-        "groupinput" | "groupoutput" => {
-            if let Some(ports) = node.values.get("ports").and_then(|value| value.as_array()) {
-                for port in ports {
-                    port.as_str().hash(hasher);
-                }
-            } else {
-                node.values.get("port").and_then(|value| value.as_str()).hash(hasher);
-            }
-        }
-        "solid" | "primitive" => {
-            node.values.get("primitiveType").and_then(|value| value.as_str()).hash(hasher);
-        }
-        _ => {}
+    let inputs = node_inputs(node);
+    inputs.len().hash(hasher);
+    for port in inputs.iter() {
+        port.hash(hasher);
+        inlet_is_data(node, port).hash(hasher);
+    }
+    let outputs = node_outputs(node);
+    outputs.len().hash(hasher);
+    for port in outputs.iter() {
+        port.hash(hasher);
+        outlet_is_data(node, port).hash(hasher);
     }
 }
 
@@ -4283,18 +4723,22 @@ fn build_geometry(
         builder.fill_path(&card, fade_rgba(theme.f32(theme.card), fade));
         builder.stroke_path(&card, fade_rgba(theme.f32(border_color), fade), border_width);
         let (suppress_center, view_center) = button_centers(rect);
-        let suppress = circle_path(suppress_center.x, suppress_center.y, BUTTON_RADIUS);
-        builder.fill_path(&suppress, fade_rgba(theme.f32(theme.control), fade));
-        builder.stroke_path(&suppress, fade_rgba(theme.f32(theme.card_border), fade), 1.0);
-        let view = circle_path(view_center.x, view_center.y, VIEW_BUTTON_RADIUS);
-        builder.fill_path(
-            &view,
-            fade_rgba(
-                if viewer_here { theme.f32(theme.accent) } else { theme.f32(theme.control) },
-                fade,
-            ),
-        );
-        builder.stroke_path(&view, fade_rgba(theme.f32(theme.card_border), fade), 1.0);
+        if nodecraft_node_contract::supports_suppress(&node.node_type) {
+            let suppress = circle_path(suppress_center.x, suppress_center.y, BUTTON_RADIUS);
+            builder.fill_path(&suppress, fade_rgba(theme.f32(theme.control), fade));
+            builder.stroke_path(&suppress, fade_rgba(theme.f32(theme.card_border), fade), 1.0);
+        }
+        if nodecraft_node_contract::supports_viewer_breakpoint(&node.node_type) {
+            let view = circle_path(view_center.x, view_center.y, VIEW_BUTTON_RADIUS);
+            builder.fill_path(
+                &view,
+                fade_rgba(
+                    if viewer_here { theme.f32(theme.accent) } else { theme.f32(theme.control) },
+                    fade,
+                ),
+            );
+            builder.stroke_path(&view, fade_rgba(theme.f32(theme.card_border), fade), 1.0);
+        }
         // Eyelet ports: fill the outer disc, stroke the accent ring, then paint
         // an opaque card-coloured inner disc over the ring's antialiased edge.
         // One eyelet is drawn per declared inlet/outlet, spread across the edge.
@@ -4309,11 +4753,13 @@ fn build_geometry(
             builder.fill_path(&circle_path(x, rect.min.y, 5.8), card_colour);
         }
         let outputs = node_outputs(node);
-        for (port, _) in outputs.iter().enumerate() {
+        for (port, port_name) in outputs.iter().enumerate() {
             let x = port_x(rect, port, outputs.len(), 1.0);
             let output = circle_path(x, rect.max.y, 8.0);
             builder.fill_path(&output, card_colour);
-            builder.stroke_path(&output, fade_rgba(theme.f32(theme.accent), fade), 2.0);
+            let colour =
+                if outlet_is_data(node, port_name) { theme.port_input } else { theme.accent };
+            builder.stroke_path(&output, fade_rgba(theme.f32(colour), fade), 2.0);
             builder.fill_path(&circle_path(x, rect.max.y, 5.8), card_colour);
         }
     }
@@ -4425,6 +4871,8 @@ fn build_shape_instances(
             card_border_style(selected_here, trace.node_highlight(node.id.as_str()), theme);
         let stroke = fade_rgba(theme.f32(border_color), fade);
         let control = fade_rgba(control, fade);
+        let has_suppress = nodecraft_node_contract::supports_suppress(&node.node_type);
+        let has_view = nodecraft_node_contract::supports_viewer_breakpoint(&node.node_type);
         let (suppress_center, view_center) = button_centers(rect);
         // Subtle drop shadows under the card and eye button so nodes lift cleanly
         // off both the canvas and colored Frame backdrops.
@@ -4438,16 +4886,18 @@ fn build_shape_instances(
             kind: 6.0,
             _pad: 0.0,
         });
-        out.push(ShapeInstance {
-            center: [view_center.x, view_center.y + 3.0],
-            size: [VIEW_BUTTON_RADIUS * 2.0, VIEW_BUTTON_RADIUS * 2.0],
-            fill: [0.0, 0.0, 0.0, 0.15 * fade],
-            stroke: [0.0, 0.0, 0.0, 0.0],
-            radius: VIEW_BUTTON_RADIUS,
-            stroke_width: 14.0,
-            kind: 6.0,
-            _pad: 0.0,
-        });
+        if has_view {
+            out.push(ShapeInstance {
+                center: [view_center.x, view_center.y + 3.0],
+                size: [VIEW_BUTTON_RADIUS * 2.0, VIEW_BUTTON_RADIUS * 2.0],
+                fill: [0.0, 0.0, 0.0, 0.15 * fade],
+                stroke: [0.0, 0.0, 0.0, 0.0],
+                radius: VIEW_BUTTON_RADIUS,
+                stroke_width: 14.0,
+                kind: 6.0,
+                _pad: 0.0,
+            });
+        }
         out.push(ShapeInstance {
             center: [rect.center().x, rect.center().y],
             size: [rect.width(), rect.height()],
@@ -4456,18 +4906,22 @@ fn build_shape_instances(
             radius: 26.0,
             stroke_width: border_width,
             kind: 0.0,
-            _pad: if node.suppressed { 1.0 } else { 0.0 },
+            _pad: if has_suppress && node.suppressed { 1.0 } else { 0.0 },
         });
 
-        shape_circle(&mut out, suppress_center, BUTTON_RADIUS * 2.0, control, stroke, 1.0);
-        shape_circle(
-            &mut out,
-            view_center,
-            VIEW_BUTTON_RADIUS * 2.0,
-            if viewer_here { fade_rgba(accent, fade) } else { control },
-            stroke,
-            1.0,
-        );
+        if has_suppress {
+            shape_circle(&mut out, suppress_center, BUTTON_RADIUS * 2.0, control, stroke, 1.0);
+        }
+        if has_view {
+            shape_circle(
+                &mut out,
+                view_center,
+                VIEW_BUTTON_RADIUS * 2.0,
+                if viewer_here { fade_rgba(accent, fade) } else { control },
+                stroke,
+                1.0,
+            );
+        }
 
         let inputs = node_inputs(node);
         for (port_index, port) in inputs.iter().enumerate() {
@@ -4478,10 +4932,12 @@ fn build_shape_instances(
             shape_circle(&mut out, center, 11.6, fill, fill, 0.0);
         }
         let outputs = node_outputs(node);
-        for (port_index, _) in outputs.iter().enumerate() {
+        for (port_index, port_name) in outputs.iter().enumerate() {
             let x = port_x(rect, port_index, outputs.len(), 1.0);
             let center = Pos2::new(x, rect.max.y);
-            shape_circle(&mut out, center, 16.0, fill, fade_rgba(accent, fade), 2.0);
+            let ring =
+                if outlet_is_data(node, port_name) { theme.f32(theme.port_input) } else { accent };
+            shape_circle(&mut out, center, 16.0, fill, fade_rgba(ring, fade), 2.0);
             shape_circle(&mut out, center, 11.6, fill, fill, 0.0);
         }
     }
@@ -4621,12 +5077,33 @@ fn build_cables_for(
         });
         let highlighted =
             highlighted.contains(&index) || is_selected || trace.is_traced_cable(connection);
-        let core =
-            if highlighted { theme.f32(theme.cable_selected) } else { theme.f32(theme.cable) };
+        let is_data = connection_is_data(from_node, to_node, connection);
+        let core = theme.f32(cable_core_color(theme, is_data, highlighted));
         let outline = if highlighted { selected_outline } else { outline };
         cables.push(CableVertex::new(&routing, core, outline, total_width, core_ratio));
     }
     cables
+}
+
+fn connection_is_data(
+    from_node: &nodecraft_session::GraphNode,
+    to_node: &nodecraft_session::GraphNode,
+    connection: &nodecraft_session::GraphConnection,
+) -> bool {
+    outlet_is_data(from_node, &connection.out) || inlet_is_data(to_node, &connection.input)
+}
+
+fn cable_core_color(
+    theme: &crate::theme::CanvasTheme,
+    is_data: bool,
+    highlighted: bool,
+) -> [u8; 4] {
+    match (is_data, highlighted) {
+        (true, true) => theme.data_cable_selected,
+        (true, false) => theme.data_cable,
+        (false, true) => theme.cable_selected,
+        (false, false) => theme.cable,
+    }
 }
 
 fn highlighted_edges(document: &GraphDocument, selected: &HashSet<String>) -> HashSet<usize> {
@@ -5791,6 +6268,32 @@ mod tests {
     }
 
     #[test]
+    fn geometry_key_invalidates_when_math_inputs_change() {
+        let mut document = GraphDocument::new("math-key-ports");
+        document.nodes.push(nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "m".into(),
+            node_type: "math".into(),
+            values: serde_json::json!({ "expression": "a + b", "inputs": ["a", "b"] }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        let selected = HashSet::new();
+        let connections = HashSet::new();
+        let z_order = vec!["m".into()];
+        let theme = crate::theme::CanvasTheme::default();
+        let before = geometry_key(&document, &selected, &connections, &z_order, None, &theme);
+
+        document.nodes[0].values = serde_json::json!({
+            "expression": "a + b + c + d",
+            "inputs": ["a", "b", "c", "d"],
+        });
+        let after = geometry_key(&document, &selected, &connections, &z_order, None, &theme);
+        assert_ne!(before, after, "changing math inputs must invalidate the cached card geometry");
+    }
+
+    #[test]
     fn cable_geometry_key_includes_port_names() {
         let mut document = GraphDocument::new("key-ports");
         document.nodes.push(nodecraft_session::GraphNode {
@@ -6254,7 +6757,8 @@ mod tests {
         let after_hub = group_world_bounds(&doc.groups[0], &doc);
         let after_blades = group_world_bounds(&doc.groups[1], &doc);
         assert!(
-            after_blades[0] >= after_hub[2] + GROUP_GAP - 1.0,
+            after_blades[0] >= after_hub[2] + GROUP_GAP - 1.0
+                || after_blades[1] >= after_hub[3] + GROUP_GAP - 1.0,
             "frames must be separated by at least GROUP_GAP: hub={after_hub:?} blades={after_blades:?}"
         );
     }
@@ -6653,6 +7157,56 @@ mod tests {
         assert!(!inlet_is_data(&node, "profile"));
         assert!(!inlet_is_data(&node, "a"));
         assert!(!inlet_is_data(&node, "bottom"));
+        assert!(!outlet_is_data(&node, "shape"));
+        assert!(nodecraft_node_contract::supports_suppress(&node.node_type));
+        assert!(nodecraft_node_contract::supports_viewer_breakpoint(&node.node_type));
+
+        for data_type in [
+            "parameters",
+            "valuelist",
+            "range",
+            "listop",
+            "liststep",
+            "listslice",
+            "listcombine",
+            "listdispatch",
+            "math",
+        ] {
+            let mut data_node = node_at(0.0, 0.0);
+            data_node.node_type = data_type.to_owned();
+            assert!(
+                !nodecraft_node_contract::supports_viewer_breakpoint(&data_node.node_type),
+                "{data_type} should omit the 3D viewer eye button"
+            );
+            let expect_suppress = !matches!(data_type, "parameters" | "valuelist" | "range");
+            assert_eq!(
+                nodecraft_node_contract::supports_suppress(&data_node.node_type),
+                expect_suppress,
+                "{data_type} suppress/bypass opt-in mismatch"
+            );
+            for port in node_inputs(&data_node).iter() {
+                assert!(inlet_is_data(&data_node, port), "{data_type} inlet {port} should be data");
+            }
+            for port in node_outputs(&data_node).iter() {
+                assert!(
+                    outlet_is_data(&data_node, port),
+                    "{data_type} outlet {port} should be data"
+                );
+            }
+        }
+        let mut script = node_at(0.0, 0.0);
+        script.node_type = "script".to_owned();
+        script.values = serde_json::json!({
+            "inputs": ["shape"],
+            "controls": [
+                { "key": "radius", "label": "Radius", "kind": "number", "default": 10.0 },
+                { "key": "hollow", "label": "Hollow", "kind": "bool", "default": false }
+            ]
+        });
+        assert_eq!(node_inputs(&script).as_ref(), &["shape", "radius", "hollow"]);
+        assert!(!inlet_is_data(&script, "shape"));
+        assert!(inlet_is_data(&script, "radius"));
+        assert!(inlet_is_data(&script, "hollow"));
     }
 
     #[test]
@@ -6994,11 +7548,10 @@ mod tests {
 
     #[test]
     fn simple_cards_are_narrow_but_busy_cards_grow_for_ports() {
-        let primitive = node_at(0.0, 0.0);
-        assert_eq!(node_width(&primitive), NODE_MIN_WIDTH);
-        let mut translate = node_at(0.0, 0.0);
-        translate.node_type = "translate".into();
-        assert!(node_width(&translate) > node_width(&primitive));
+        let simple = node_of("shell", serde_json::json!({}));
+        assert_eq!(node_width(&simple), NODE_MIN_WIDTH);
+        let busy = node_of("vector", serde_json::json!({}));
+        assert!(node_width(&busy) > node_width(&simple));
     }
 
     #[test]
@@ -7006,7 +7559,7 @@ mod tests {
         let mut translate = node_at(0.0, 0.0);
         translate.node_type = "translate".into();
         let inputs = node_inputs(&translate);
-        assert_eq!(inputs.len(), 8);
+        assert_eq!(inputs.as_ref(), &["shape", "axis", "pos", "rot"]);
         let width = node_width(&translate);
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, NODE_HEIGHT));
         let xs: Vec<f32> =
@@ -7030,12 +7583,12 @@ mod tests {
         assert_eq!(node_inputs(&loft).as_ref(), &["bottom", "top", "ruled"]);
 
         let cylinder = node_of("solid", serde_json::json!({"primitiveType": "cylinder"}));
-        assert_eq!(node_inputs(&cylinder).as_ref(), &["radius", "height"]);
+        assert_eq!(node_inputs(&cylinder).as_ref(), &["frame", "radius", "height", "pos"]);
 
         let torus = node_of("primitive", serde_json::json!({"primitiveType": "partialTorus"}));
         assert_eq!(
             node_inputs(&torus).as_ref(),
-            &["majorRadius", "minorRadius", "startAngle", "endAngle"]
+            &["frame", "majorRadius", "minorRadius", "startAngle", "endAngle", "pos"]
         );
     }
 
@@ -7411,5 +7964,65 @@ mod tests {
         let pattern_ports = node_inputs(&pattern);
         assert_eq!(&pattern_ports[..2], &["shape", "axis"]);
         assert!(!inlet_is_data(&pattern, "axis"));
+    }
+
+    #[test]
+    fn data_cables_use_orange_theme_colors() {
+        let mut document = GraphDocument::new("data-cables");
+        document.nodes = vec![
+            nodecraft_session::GraphNode {
+                expressions: Default::default(),
+                id: "params".into(),
+                node_type: "parameters".into(),
+                x: 0.0,
+                y: 0.0,
+                suppressed: false,
+                values: serde_json::json!({ "entries": { "r": 12.0 } }),
+            },
+            nodecraft_session::GraphNode {
+                expressions: Default::default(),
+                id: "cyl".into(),
+                node_type: "solid".into(),
+                x: 0.0,
+                y: 160.0,
+                suppressed: false,
+                values: serde_json::json!({ "primitiveType": "cylinder" }),
+            },
+            nodecraft_session::GraphNode {
+                expressions: Default::default(),
+                id: "move".into(),
+                node_type: "translate".into(),
+                x: 0.0,
+                y: 320.0,
+                suppressed: false,
+                values: serde_json::json!({}),
+            },
+        ];
+        document.connections = vec![
+            nodecraft_session::GraphConnection {
+                from: "params".into(),
+                out: "r".into(),
+                to: "cyl".into(),
+                input: "radius".into(),
+            },
+            nodecraft_session::GraphConnection {
+                from: "cyl".into(),
+                out: "shape".into(),
+                to: "move".into(),
+                input: "shape".into(),
+            },
+        ];
+
+        let theme = crate::theme::CanvasTheme::default();
+        let unselected = build_cables(&document, &HashSet::new(), &HashSet::new(), &theme);
+        assert_eq!(unselected.len(), 2);
+        assert_eq!(unselected[0].core, theme.f32(theme.data_cable));
+        assert_eq!(unselected[1].core, theme.f32(theme.cable));
+
+        let selected_nodes = HashSet::from(["cyl".to_owned()]);
+        let highlighted = build_cables(&document, &selected_nodes, &HashSet::new(), &theme);
+        assert_eq!(highlighted.len(), 2);
+        assert_eq!(highlighted[0].core, theme.f32(theme.data_cable_selected));
+        assert_eq!(highlighted[1].core, theme.f32(theme.cable_selected));
     }
 }

@@ -52,6 +52,10 @@ pub struct Theme {
         deserialize_with = "deserialize_cable_outline"
     )]
     pub cable_outline: [u8; 4],
+    #[serde(default = "default_data_cable")]
+    pub data_cable: [u8; 4],
+    #[serde(default = "default_data_cable_selected")]
+    pub data_cable_selected: [u8; 4],
     #[serde(default = "default_cable_width")]
     pub cable_width: f32,
     #[serde(default = "default_cable_outline_width")]
@@ -129,6 +133,14 @@ fn default_cable_selected() -> [u8; 4] {
 
 fn default_cable_selected_outline() -> [u8; 4] {
     [0, 0, 0, 191]
+}
+
+fn default_data_cable() -> [u8; 4] {
+    [255, 159, 10, 77]
+}
+
+fn default_data_cable_selected() -> [u8; 4] {
+    [255, 159, 10, 255]
 }
 
 fn default_cable_width() -> f32 {
@@ -361,6 +373,8 @@ impl Theme {
             "cable_selected" => self.cable_selected = value,
             "cable_outline" => self.cable_outline = value,
             "cable_selected_outline" => self.cable_selected_outline = value,
+            "data_cable" => self.data_cable = value,
+            "data_cable_selected" => self.data_cable_selected = value,
             "blur_tint" | "panel_glass" => self.blur_tint = value,
             "minimap_bg" => self.minimap_bg = value,
             "minimap_border" => self.minimap_border = value,
@@ -1141,6 +1155,13 @@ pub fn palette_groups(theme: &Theme) -> Vec<ThemeGroup> {
                     "Selected outline",
                     "Outline for selected or highlighted cables",
                     theme.cable_selected_outline,
+                ),
+                color("data_cable", "Data cable", "Data cable core colour", theme.data_cable),
+                color(
+                    "data_cable_selected",
+                    "Selected data cable",
+                    "Data cable core when selected or highlighted",
+                    theme.data_cable_selected,
                 ),
                 number(
                     "cable_width",

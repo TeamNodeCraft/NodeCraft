@@ -467,6 +467,32 @@ fn solid_variants() -> &'static [ToolItem] {
     })
 }
 
+/// Rich hover tooltip for any dock tool or submenu variant, reading the single
+/// source of truth from `nodecraft-node-contract` (description + port signature).
+fn tool_tooltip(tool: ToolItem) -> String {
+    let mut map = serde_json::Map::new();
+    if let Some(primitive) = tool.primitive {
+        map.insert("primitiveType".to_owned(), serde_json::Value::String(primitive.to_owned()));
+    }
+    if let Some(mode) = tool.mode {
+        map.insert("mode".to_owned(), serde_json::Value::String(mode.to_owned()));
+    }
+    let values = serde_json::Value::Object(map);
+    let mut lines = Vec::new();
+    if let Some(desc) = nodecraft_node_contract::description(tool.node_type, &values) {
+        lines.push(desc);
+    }
+    if let Some(desc) = nodecraft_node_contract::descriptor(tool.node_type) {
+        let inputs: Vec<&str> = desc.inputs.iter().map(|p| p.name).collect();
+        let in_str = if inputs.is_empty() { "none".to_owned() } else { inputs.join(", ") };
+        lines.push(format!("In: {in_str}  ->  Out: {:?}", desc.output));
+    }
+    if lines.is_empty() {
+        lines.push(tool.label.to_owned());
+    }
+    lines.join("\n")
+}
+
 impl NodeCraftApp {
     pub(super) fn active_tool_menu(&self) -> Option<ToolSection> {
         match self.tool_dock_focus {
@@ -503,6 +529,204 @@ impl NodeCraftApp {
         self.tool_dock_focus = Some(ToolDockFocus::Root { index });
         self.tool_menu_index = None;
         self.tool_dock_keyboard_active = true;
+    }
+
+    pub(super) fn show_drawing_tool_dock(&mut self, ctx: &egui::Context, workspace: egui::Rect) {
+        use crate::drawing_editor::DrawingTool;
+
+        let Some(active_tool) = self.drawing_editor.as_ref().map(|e| e.active_tool) else {
+            return;
+        };
+        let show_frames = self.drawing_editor.as_ref().is_some_and(|e| e.show_frames);
+        let theme = crate::theme::get();
+        let panel = self.node_editor.panel_rect(workspace);
+        // 4 tools + separator + 3 actions + grip
+        let mut height = TOOL_METRICS.padding * 2.0
+            + TOOL_METRICS.row_size() * 7.0
+            + TOOL_METRICS.gap * 8.0
+            + TOOL_METRICS.search_separator
+            + TOOL_METRICS.grip_height;
+        if self.tool_dock_measured_height > 0.0 && self.tool_dock_measured_height < height * 1.4 {
+            height = self.tool_dock_measured_height;
+        }
+        let dock = tool_dock_rect(panel, self.tool_dock_offset_y, height);
+
+        let mut selected_tool: Option<DrawingTool> = None;
+        let mut toggle_frames = false;
+        let mut reset_layout = false;
+        let mut export_svg = false;
+
+        let dock_content = egui::Area::new(egui::Id::new("drawing-tool-dock"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(dock.min + TOOL_METRICS.content_offset())
+            .show(ctx, |ui| {
+                ui.set_width(TOOL_METRICS.width);
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let style = tool_dock_style(&theme);
+
+                let tools: &[(DrawingTool, &str, &[u8])] = &[
+                    (
+                        DrawingTool::SelectMove,
+                        "drawing-select",
+                        include_bytes!("../../../../../vendor/iconify-design/sketch/select.svg"),
+                    ),
+                    (
+                        DrawingTool::Pan,
+                        "drawing-pan",
+                        include_bytes!("../../../../../vendor/iconify-design/nodes/translate.svg"),
+                    ),
+                    (
+                        DrawingTool::Dimension,
+                        "drawing-dim",
+                        include_bytes!("../../../../../vendor/iconify-design/nodes/measure.svg"),
+                    ),
+                    (
+                        DrawingTool::Note,
+                        "drawing-note",
+                        include_bytes!("../../../../../vendor/iconify-design/nodes/drawing.svg"),
+                    ),
+                ];
+
+                let mut last_tool_rect = None;
+                for (index, &(tool, icon_name, icon_bytes)) in tools.iter().enumerate() {
+                    let response = nodecraft_dock::icon_button(
+                        ui,
+                        TOOL_METRICS,
+                        style,
+                        DockItem::new(tool.label(), icon_name, icon_bytes)
+                            .active(active_tool == tool),
+                    );
+                    if response.clicked_by(egui::PointerButton::Primary) {
+                        selected_tool = Some(tool);
+                    }
+                    last_tool_rect = Some(response.rect);
+                    if index + 1 < tools.len() {
+                        ui.add_space(TOOL_METRICS.gap);
+                    }
+                }
+
+                ui.add_space(TOOL_METRICS.gap);
+                let (sep_rect, _) = ui.allocate_exact_size(
+                    egui::Vec2::new(TOOL_METRICS.width, TOOL_METRICS.search_separator),
+                    egui::Sense::hover(),
+                );
+                ui.add_space(TOOL_METRICS.gap);
+
+                let frames_resp = nodecraft_dock::icon_button(
+                    ui,
+                    TOOL_METRICS,
+                    style,
+                    DockItem::new(
+                        if show_frames { "Hide View Frames" } else { "Show View Frames" },
+                        "drawing-frames",
+                        include_bytes!(
+                            "../../../../../vendor/iconify-design/viewport/orthographic.svg"
+                        ),
+                    )
+                    .active(show_frames),
+                );
+                if frames_resp.clicked_by(egui::PointerButton::Primary) {
+                    toggle_frames = true;
+                }
+                ui.add_space(TOOL_METRICS.gap);
+
+                let reset_resp = nodecraft_dock::icon_button(
+                    ui,
+                    TOOL_METRICS,
+                    style,
+                    DockItem::new(
+                        "Reset View Layout",
+                        "drawing-reset",
+                        include_bytes!("../../../../../vendor/iconify-design/restore.svg"),
+                    ),
+                );
+                if reset_resp.clicked_by(egui::PointerButton::Primary) {
+                    reset_layout = true;
+                }
+                ui.add_space(TOOL_METRICS.gap);
+
+                let export_resp = nodecraft_dock::icon_button(
+                    ui,
+                    TOOL_METRICS,
+                    style,
+                    DockItem::new(
+                        "Export SVG",
+                        "drawing-export",
+                        include_bytes!("../../../../../vendor/iconify-design/nodes/export.svg"),
+                    ),
+                );
+                if export_resp.clicked_by(egui::PointerButton::Primary) {
+                    export_svg = true;
+                }
+
+                ui.add_space(TOOL_METRICS.gap);
+                let (grip_rect, grip_response) = ui.allocate_exact_size(
+                    egui::Vec2::new(TOOL_METRICS.width, TOOL_METRICS.grip_height),
+                    egui::Sense::click_and_drag(),
+                );
+                if grip_response.double_clicked() {
+                    self.tool_dock_offset_y = 0.0;
+                    self.view_save_due =
+                        Some(Instant::now() + std::time::Duration::from_millis(500));
+                    ui.ctx().request_repaint();
+                }
+                if grip_response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if grip_response.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let max_offset =
+                        ((panel.height() - self.tool_dock_measured_height) * 0.5 - 12.0).max(0.0);
+                    self.tool_dock_offset_y = (self.tool_dock_offset_y
+                        + grip_response.drag_delta().y)
+                        .clamp(-max_offset, max_offset);
+                    self.view_save_due =
+                        Some(Instant::now() + std::time::Duration::from_millis(500));
+                    ui.ctx().request_repaint();
+                }
+                let dot = theme.with_alpha(theme.border, 220);
+                for row in 0..2 {
+                    for column in 0..3 {
+                        let centre = grip_rect.center()
+                            + egui::vec2((column as f32 - 1.0) * 5.0, (row as f32 - 0.5) * 5.0);
+                        ui.painter().circle_filled(centre, 1.4, dot);
+                    }
+                }
+                if let Some(last_rect) = last_tool_rect {
+                    let centre = egui::Pos2::new(last_rect.center().x, sep_rect.center().y);
+                    ui.painter().line_segment(
+                        [
+                            egui::Pos2::new(centre.x - 12.0, centre.y),
+                            egui::Pos2::new(centre.x + 12.0, centre.y),
+                        ],
+                        egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
+                    );
+                }
+            });
+
+        let content = dock_content.response.rect;
+        let bg_dock = nodecraft_dock::background_rect(content, TOOL_METRICS);
+        let background = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drawing-tool-dock-background"),
+        ));
+        paint_background(&background, bg_dock, TOOL_METRICS, tool_dock_style(&theme));
+        self.tool_dock_measured_height = bg_dock.height();
+
+        if let Some(tool) = selected_tool
+            && let Some(editor) = self.drawing_editor.as_mut()
+        {
+            editor.set_tool(tool);
+        }
+        if toggle_frames && let Some(editor) = self.drawing_editor.as_mut() {
+            editor.show_frames = !editor.show_frames;
+        }
+        if reset_layout {
+            self.reset_drawing_layout();
+        }
+        if export_svg {
+            self.export_active_drawing_svg(ctx);
+        }
     }
 
     pub(super) fn show_tool_dock(
@@ -1010,10 +1234,7 @@ impl NodeCraftApp {
                     .iter()
                     .map(|tool| MenuItem {
                         label: tool.label.to_owned(),
-                        hover: match tool.primitive {
-                            Some(primitive) => format!("Add {} ({primitive})", tool.label),
-                            None => format!("Add {}", tool.label),
-                        },
+                        hover: tool_tooltip(*tool),
                         submenu: tool.submenu,
                         action: MenuAction::Tool(*tool),
                     })
@@ -1331,10 +1552,7 @@ impl NodeCraftApp {
                                     submenu_font.clone(),
                                     theme.color(theme.text),
                                 );
-                                let response = response.on_hover_text(match tool.primitive {
-                                    Some(primitive) => format!("Add {} ({primitive})", tool.label),
-                                    None => format!("Add {}", tool.label),
-                                });
+                                let response = response.on_hover_text(tool_tooltip(*tool));
                                 if response.clicked() {
                                     chosen = Some(MenuAction::Tool(*tool));
                                 }
@@ -1382,13 +1600,23 @@ mod tests {
                 "Sketch",
                 "Spline",
                 "Helix",
+                "Profile 2D",
+                "Pattern 2D",
+                "Offset Curve",
+                "Project Curve",
                 "Solid",
                 "Extrude",
                 "Loft",
                 "Surface Loft",
                 "Revolve",
                 "Sweep",
-                "Pipe"
+                "Pipe",
+                "Boundary Patch",
+                "COTS Hardware",
+                "Sheet Metal",
+                "Tube Bend",
+                "Cable Route",
+                "Spur Gear",
             ]
         );
         let solid = groups
@@ -1437,11 +1665,34 @@ mod tests {
         assert_eq!(
             shape(ToolSection::Create),
             vec![
-                (Some("Sketch"), vec!["Sketch", "Spline", "Helix"]),
+                (
+                    Some("Sketch"),
+                    vec![
+                        "Sketch",
+                        "Spline",
+                        "Helix",
+                        "Profile 2D",
+                        "Pattern 2D",
+                        "Offset Curve",
+                        "Project Curve",
+                    ],
+                ),
                 (None, vec!["Solid"]),
                 (
                     Some("Features"),
-                    vec!["Extrude", "Loft", "Surface Loft", "Revolve", "Sweep", "Pipe"],
+                    vec![
+                        "Extrude",
+                        "Loft",
+                        "Surface Loft",
+                        "Revolve",
+                        "Sweep",
+                        "Pipe",
+                        "Boundary Patch",
+                    ],
+                ),
+                (
+                    Some("Manufacture"),
+                    vec!["COTS Hardware", "Sheet Metal", "Tube Bend", "Cable Route", "Spur Gear"],
                 ),
             ],
         );
@@ -1456,6 +1707,21 @@ mod tests {
                     Some("Planes"),
                     vec!["Plane / Face", "Tangent to Face", "Midplane", "Plane on Path"],
                 ),
+                (
+                    Some("Points"),
+                    vec![
+                        "World XYZ",
+                        "Body Center",
+                        "Top Center (+Z)",
+                        "Bottom Center (-Z)",
+                        "Min Corner",
+                        "Max Corner",
+                    ],
+                ),
+                (
+                    Some("Frames"),
+                    vec!["World Frame", "Body Center", "Top Face (+Z)", "Bottom Face (-Z)"],
+                ),
             ],
         );
         for tool in ToolSection::Axis.groups().iter().flat_map(|group| group.tools.iter()) {
@@ -1463,35 +1729,63 @@ mod tests {
         }
         assert_eq!(
             shape(ToolSection::Modify),
-            vec![(
-                None,
-                vec![
-                    "Transform",
-                    "Chamfer",
-                    "Fillet",
-                    "Shell",
-                    "Offset Faces",
-                    "Scale",
-                    "Draft",
-                    "Hole",
-                    "Thicken",
-                    "Sheet to Solid",
-                ]
-            )],
+            vec![
+                (
+                    None,
+                    vec![
+                        "Transform",
+                        "Chamfer",
+                        "Align",
+                        "Fillet",
+                        "Shell",
+                        "Offset Faces",
+                        "Scale",
+                        "Draft",
+                        "Hole",
+                        "Thicken",
+                        "Sheet to Solid",
+                        "Offset Solid",
+                        "CNC Pocket",
+                        "Rib / Web",
+                        "Mounting Boss",
+                        "Deform",
+                        "Fabrication",
+                        "Fillet Weld",
+                    ]
+                ),
+                (Some("Select"), vec!["Select Body", "Select Faces", "Select Edges"]),
+            ],
         );
         assert_eq!(shape(ToolSection::Boolean), vec![(None, vec!["Boolean", "Split"])]);
         assert_eq!(
             shape(ToolSection::Pattern),
-            vec![(None, vec!["Mirror", "Circular Pattern", "Scatter", "Linear Pattern"])],
+            vec![(
+                None,
+                vec![
+                    "Mirror",
+                    "Circular Pattern",
+                    "Scatter",
+                    "Linear Pattern",
+                    "Curve Pattern",
+                    "Point Pattern",
+                ]
+            )],
         );
         assert_eq!(
             shape(ToolSection::Organise),
-            vec![(None, vec!["Combine to Part", "Graph", "Look", "Frame"])],
+            vec![
+                (None, vec!["Combine to Part", "Graph", "Look", "Frame"]),
+                (Some("Assembly"), vec!["Part", "Joint", "IK Solver"]),
+                (Some("Inspect"), vec!["Measure", "Clearance Check", "CNC DFM Check"]),
+            ],
         );
         assert_eq!(shape(ToolSection::Animate), vec![(None, vec![])]);
         assert_eq!(
             shape(ToolSection::Io),
-            vec![(None, vec!["Import CAD", "Linked Part", "Export STEP"])],
+            vec![(
+                None,
+                vec!["Import CAD", "Linked Part", "Export STEP", "BOM / Cut List", "2D Drawing"],
+            )],
         );
         assert_eq!(shape(ToolSection::Scripts), vec![(None, vec!["New Script"])]);
 

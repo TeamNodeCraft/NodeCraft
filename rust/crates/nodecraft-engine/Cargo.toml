@@ -13,6 +13,7 @@ nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
 rayon = { workspace = true }
 nodecraft-protocol = { path = "../nodecraft-protocol" }
 nodecraft-exact = { path = "../nodecraft-exact" }
+nodecraft-expr = { path = "../nodecraft-expr" }
 nodecraft-node-contract = { path = "../nodecraft-node-contract" }
 nodecraft-layers = { path = "../nodecraft-layers" }
 nodecraft-display = { path = "../nodecraft-display" }
@@ -34,6 +35,22 @@ scx-planar = { workspace = true }
 scx-profile = { workspace = true }
 scx-stitch = { workspace = true }
 scx-surface = { workspace = true }
+scx-hlr = { workspace = true }
+scx-drawing = { workspace = true }
+scx-dxf = { workspace = true }
+scx-sheetmetal = { workspace = true }
+scx-prismatic = { workspace = true }
+scx-fabrication = { workspace = true }
+scx-gears = { workspace = true }
+scx-gears-scx = { workspace = true }
+scx-teeth = { workspace = true }
+scx-threads = { workspace = true }
+scx-deform = { workspace = true }
+scx-surfacing = { workspace = true }
+scx-weld = { workspace = true }
+scx-local = { workspace = true }
+scx-check = { workspace = true }
+serde.workspace = true
 serde_json.workspace = true
 rhai.workspace = true
 base64 = "0.22"

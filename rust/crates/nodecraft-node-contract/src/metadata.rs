@@ -88,6 +88,12 @@ pub struct NodeMetadata {
     pub description: &'static str,
     pub description_kind: DescriptionKind,
     pub dock: Option<DockPlacement>,
+    /// Optional explicit input port names for nodes whose canvas port signature
+    /// includes data inputs beyond [`crate::NodeDescriptor::inputs`] (or pure
+    /// data nodes without a geometry descriptor).
+    pub input_ports: Option<&'static [&'static str]>,
+    /// Optional explicit output port names.
+    pub output_ports: Option<&'static [&'static str]>,
 }
 
 /// A primitive kind's icon key and tool-dock order. The label stays in
@@ -132,7 +138,19 @@ const fn plain(
         description,
         description_kind: DescriptionKind::Static,
         dock: None,
+        input_ports: None,
+        output_ports: None,
     }
+}
+
+const fn with_ports(
+    mut metadata: NodeMetadata,
+    input_ports: &'static [&'static str],
+    output_ports: &'static [&'static str],
+) -> NodeMetadata {
+    metadata.input_ports = Some(input_ports);
+    metadata.output_ports = Some(output_ports);
+    metadata
 }
 
 const fn with_section(mut metadata: NodeMetadata, section: &'static str) -> NodeMetadata {
@@ -606,7 +624,11 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         None,
     ),
     docked(
-        plain("sketch", "sketch", "Sketch", "Sketch", ""),
+        with_ports(
+            plain("sketch", "sketch", "Sketch", "Sketch", ""),
+            &["plane", "scaleX", "scaleY", "offsetX", "offsetY"],
+            &["sketch"],
+        ),
         DockSection::Create,
         "Sketch",
         0,
@@ -632,6 +654,620 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         DockSection::Create,
         "Sketch",
         2,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "pattern2d",
+                "pattern2d",
+                "Sketch",
+                "Pattern 2D",
+                "Generates a 2D Voronoi, hex, triangular, square, or radial cellular sketch clipped to an arbitrary boundary profile (with holes).",
+            ),
+            &["boundary", "plane", "points", "count", "radius", "inset", "cornerRadius", "seed"],
+            &["sketch"],
+        ),
+        DockSection::Create,
+        "Sketch",
+        3,
+        false,
+        None,
+    ),
+    with_ports(
+        plain("voronoi", "pattern2d", "Sketch", "Pattern 2D", "Legacy alias for Pattern 2D."),
+        &["boundary", "plane", "points", "count", "radius", "inset", "cornerRadius", "seed"],
+        &["sketch"],
+    ),
+    docked(
+        with_ports(
+            plain(
+                "profile2d",
+                "profile2d",
+                "Sketch",
+                "Profile 2D",
+                "Parametric 2D sketch primitives (rectangle, circle/ring, slot/stadium, tapered link, polygon) with optional inner holes.",
+            ),
+            &["plane", "width", "height", "radius", "radiusB", "innerRadius", "cornerRadius"],
+            &["sketch"],
+        ),
+        DockSection::Create,
+        "Sketch",
+        2,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "offsetcurve",
+                "offsetcurve",
+                "Sketch",
+                "Offset Curve",
+                "Offsets closed 2D sketch loops inward or outward and optionally rounds polygon corners.",
+            ),
+            &["profile", "distance", "cornerRadius"],
+            &["sketch"],
+        ),
+        DockSection::Create,
+        "Sketch",
+        4,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "point",
+                "point",
+                "Datum",
+                "Point",
+                "Defines a 3D reference point from coordinates or a geometry bounding anchor, emitting XYZ and X/Y/Z data.",
+            ),
+            &["shape", "pos"],
+            &["shape", "pos", "x", "y", "z"],
+        ),
+        DockSection::Axis,
+        "Points",
+        30,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "frame",
+                "frame",
+                "Datum",
+                "Coordinate Frame",
+                "Defines a 3D (origin, X, Y, Z) mate frame for alignment, joints, and local machining origins.",
+            ),
+            &["shape", "pos", "rot"],
+            &["plane"],
+        ),
+        DockSection::Axis,
+        "Frames",
+        40,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "align",
+                "align",
+                "Transform",
+                "Align",
+                "Transforms a body from one coordinate frame to another with optional local offset and Z flip.",
+            ),
+            &["shape", "from", "to", "offset"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        1,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "selectbody",
+                "selectbody",
+                "Modify",
+                "Select Body",
+                "Extracts one or more bodies from a multi-body part by index, name, size, or elevation.",
+            ),
+            &["shape", "index"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "Select",
+        1,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "selectfaces",
+                "selectfaces",
+                "Modify",
+                "Select Faces",
+                "Parametrically queries faces by normal, surface kind, area, or elevation for downstream features.",
+            ),
+            &["shape", "tolerance"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "Select",
+        2,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "selectedges",
+                "selectedges",
+                "Modify",
+                "Select Edges",
+                "Parametrically queries edges by convexity, orientation, radius range, or elevation for fillets and chamfers.",
+            ),
+            &["shape", "minRadius", "maxRadius"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "Select",
+        3,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "part",
+                "part",
+                "Assembly",
+                "Part",
+                "Tags geometry with part number, name, engineering material density, manufacturing process, and quantity.",
+            ),
+            &["shape", "quantity"],
+            &["shape"],
+        ),
+        DockSection::Organise,
+        "Assembly",
+        1,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "joint",
+                "joint",
+                "Assembly",
+                "Joint",
+                "Articulates a child part relative to a parent via a Revolute, Prismatic, Cylindrical, Ball, or Rigid mate.",
+            ),
+            &["parent", "child", "parentFrame", "childFrame", "angle", "travel"],
+            &["shape"],
+        ),
+        DockSection::Organise,
+        "Assembly",
+        2,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "measure",
+                "measure",
+                "Inspect",
+                "Measure",
+                "Computes exact volume, area, mass, bounding box, and center of mass and publishes them as data outputs.",
+            ),
+            &["shape", "density"],
+            &[
+                "shape", "mass", "volume", "area", "sizeX", "sizeY", "sizeZ", "minZ", "maxZ",
+                "comX", "comY", "comZ",
+            ],
+        ),
+        DockSection::Organise,
+        "Inspect",
+        1,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "clearance",
+                "clearance",
+                "Inspect",
+                "Clearance Check",
+                "Detects solid overlaps and checks minimum clearance between parts, reporting collisions and pass/fail data.",
+            ),
+            &["a", "b", "minClearance"],
+            &["shape", "collisions", "minDistance", "passed"],
+        ),
+        DockSection::Organise,
+        "Inspect",
+        2,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "dfmcnc",
+                "dfmcnc",
+                "Inspect",
+                "CNC DFM Check",
+                "Checks a solid against 3-axis CNC rules (min tool radius, min wall thickness, pocket depth ratio).",
+            ),
+            &["shape", "minToolRadius", "minWall", "maxDepthRatio"],
+            &["shape", "issues", "passed"],
+        ),
+        DockSection::Organise,
+        "Inspect",
+        3,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "curvepattern",
+                "curvepattern",
+                "Pattern",
+                "Curve Pattern",
+                "Arrays a body along a 3D spline or helix path with optional tangent alignment.",
+            ),
+            &["shape", "path", "count", "start", "end"],
+            &["shape"],
+        ),
+        DockSection::Pattern,
+        "",
+        4,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "pointpattern",
+                "pointpattern",
+                "Pattern",
+                "Point Pattern",
+                "Instantiates a body at every [x, y] or [x, y, z] coordinate in a wired Points list.",
+            ),
+            &["shape", "points", "z"],
+            &["shape"],
+        ),
+        DockSection::Pattern,
+        "",
+        5,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "offsetsolid",
+                "offsetsolid",
+                "Modify",
+                "Offset Solid",
+                "Uniformly expands or shrinks a 3D solid for clearance envelopes, tolerances, or keep-out zones.",
+            ),
+            &["shape", "distance"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        9,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "hardware",
+                "hardware",
+                "Hardware",
+                "COTS Hardware",
+                "Generates parametric ISO bolts, nuts, washers, dowel pins, and ball bearings (or mating clearance cutters).",
+            ),
+            &["frame", "length"],
+            &["shape"],
+        ),
+        DockSection::Create,
+        "Manufacture",
+        30,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "pocket",
+                "pocket",
+                "Feature",
+                "CNC Pocket",
+                "Cuts a weight-relief pocket from a 2D profile with wall inset and machinable tool corner radius.",
+            ),
+            &["shape", "profile", "depth", "wall", "cornerRadius"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        10,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "rib",
+                "rib",
+                "Feature",
+                "Rib / Web",
+                "Builds a structural stiffening rib from a 2D curve profile and fuses it to the target solid.",
+            ),
+            &["shape", "profile", "thickness", "height"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        11,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "boss",
+                "boss",
+                "Feature",
+                "Mounting Boss",
+                "Creates a cylindrical screw/pin standoff with central bore and optional radial gusset ribs.",
+            ),
+            &["shape", "frame", "diameter", "innerDiameter", "height", "x", "y", "z", "gussets"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        12,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "deform",
+                "tubebend",
+                "Feature",
+                "Deform",
+                "Applies an exact closed-form B-rep bend or twist deformation along a chosen axis.",
+            ),
+            &["shape", "angle", "radius"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        13,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "fabrication",
+                "dfmcnc",
+                "Feature",
+                "Fabrication",
+                "Cuts exact CNC dogbone inside-corner reliefs or interlocking laser-cut finger joints between crossing plates.",
+            ),
+            &["shape", "mate", "toolRadius", "depth", "fingerCount", "tabWidth"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        14,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "weld",
+                "fillet",
+                "Feature",
+                "Fillet Weld",
+                "Builds exact fillet weld beads along selected inside-corner edges with configurable legs and crown.",
+            ),
+            &["shape", "leg1", "leg2", "crown"],
+            &["shape"],
+        ),
+        DockSection::Modify,
+        "",
+        15,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "sheetmetal",
+                "sheetmetal",
+                "Feature",
+                "Sheet Metal",
+                "Creates sheet-metal base plates, bent edge flanges with K-factor allowance, and unfolded 2D flat patterns.",
+            ),
+            &[
+                "shape",
+                "profile",
+                "thickness",
+                "bendRadius",
+                "kFactor",
+                "flangeLength",
+                "bendAngle",
+                "edgeIndex",
+            ],
+            &["shape", "flat", "bendAllowance"],
+        ),
+        DockSection::Create,
+        "Manufacture",
+        31,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "tubebend",
+                "tubebend",
+                "Feature",
+                "Tube Bend",
+                "Sweeps a hollow bent tube along a 3D path, validating minimum CLR and outputting cut length and bend table.",
+            ),
+            &["path", "outerDiameter", "wallThickness", "minBendRadius"],
+            &["shape", "cutLength", "bends"],
+        ),
+        DockSection::Create,
+        "Manufacture",
+        32,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "cableroute",
+                "cableroute",
+                "Feature",
+                "Cable Route",
+                "Routes a cylindrical wire harness along a 3D path, validating bend radius and computing wire length with slack.",
+            ),
+            &["path", "diameter", "minBendRadius", "slackPercent"],
+            &["shape", "wireLength", "valid"],
+        ),
+        DockSection::Create,
+        "Manufacture",
+        33,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "gear",
+                "hardware",
+                "Hardware",
+                "Spur Gear",
+                "Generates an exact involute spur gear solid from tooth count, module, pressure angle, face width, bore, and profile shift.",
+            ),
+            &["frame", "teeth", "module", "thickness", "boreDiameter"],
+            &["shape"],
+        ),
+        DockSection::Create,
+        "Manufacture",
+        34,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "projectcurve",
+                "projectcurve",
+                "Curve",
+                "Project Curve",
+                "Projects a 2D curve or sketch onto a 3D solid's surface along a chosen axis.",
+            ),
+            &["curve", "shape", "samples"],
+            &["sketch"],
+        ),
+        DockSection::Create,
+        "Sketch",
+        5,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "patch",
+                "patch",
+                "Surface",
+                "Boundary Patch",
+                "Caps a closed 2D profile with a planar or domed boundary patch, optionally thickened to a solid.",
+            ),
+            &["profile", "bulge", "thickness"],
+            &["shape"],
+        ),
+        DockSection::Create,
+        "Features",
+        26,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "bom",
+                "bom",
+                "Output",
+                "BOM / Cut List",
+                "Aggregates assembly parts into a grouped Bill of Materials with quantities, stock bounding boxes, and mass, optionally exporting CSV or JSON.",
+            ),
+            &["shape", "density"],
+            &["shape", "rows", "totalMass", "partCount"],
+        ),
+        DockSection::Io,
+        "",
+        3,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "drawing",
+                "drawing",
+                "Output",
+                "2D Drawing",
+                "Generates multi-view orthographic SVG engineering drawings with overall dimensions and a title block.",
+            ),
+            &["shape", "scale"],
+            &["shape", "svg", "edgeCount"],
+        ),
+        DockSection::Io,
+        "",
+        4,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "ik",
+                "ik",
+                "Kinematics",
+                "IK Solver",
+                "Sub-microsecond closed-form inverse kinematics solver (6-DOF arm, 3-DOF arm, 2-link planar) outputting joint angles j1–j6.",
+            ),
+            &[
+                "targetX", "targetY", "targetZ", "targetRx", "targetRy", "targetRz", "baseZ",
+                "link1", "link2", "wristLen",
+            ],
+            &["j1", "j2", "j3", "j4", "j5", "j6", "reachable", "error"],
+        ),
+        DockSection::Organise,
+        "Assembly",
+        5,
         false,
         None,
     ),
@@ -716,6 +1352,168 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         DockSection::Organise,
         "",
         3,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "parameters",
+            "parameters",
+            "Data",
+            "Parameters",
+            "Named key/value parameters (numbers, XY/XYZ/XYZW vectors, bools, text, lists) or loaded JSON config with one orange output port per key.",
+        ),
+        DockSection::Maths,
+        "Parameters",
+        0,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "vector",
+                "vector",
+                "Data",
+                "Vector / Quat",
+                "Packs, unpacks, and computes XY (Vec2), XYZ (Vec3), and XYZW (Quaternion) values — including Euler°/Axis-Angle to Quat, dot, cross, normalize, and slerp.",
+            ),
+            &["a", "b", "x", "y", "z", "w", "angle", "t"],
+            &["vec", "x", "y", "z", "w"],
+        ),
+        DockSection::Maths,
+        "Maths",
+        1,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "valuelist",
+            "valuelist",
+            "Data",
+            "Value List",
+            "Holds an editable list or JSON array, or relays and previews an upstream list live.",
+        ),
+        DockSection::Maths,
+        "List",
+        0,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "range",
+            "range",
+            "Data",
+            "Range",
+            "Generates a numeric list by count (linspace), step increment, or seeded random.",
+        ),
+        DockSection::Maths,
+        "List",
+        1,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "listop",
+            "listtransform",
+            "Data",
+            "List Transform",
+            "Unary list transforms and reductions (reverse, flatten, graft, transpose, sort, unique, stats).",
+        ),
+        DockSection::Maths,
+        "List",
+        2,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "liststep",
+            "liststep",
+            "Data",
+            "List Step",
+            "Single-parameter list operations (get item, shift, chunk, repeat, cull Nth, take, drop).",
+        ),
+        DockSection::Maths,
+        "List",
+        3,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "listslice",
+            "listslice",
+            "Data",
+            "List Slice",
+            "Extracts a sub-list by start + count or start + end.",
+        ),
+        DockSection::Maths,
+        "List",
+        4,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "listcombine",
+            "listcombine",
+            "Data",
+            "List Combine",
+            "Combines two lists via join, zip, weave, or boolean mask filter.",
+        ),
+        DockSection::Maths,
+        "List",
+        5,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "listdispatch",
+            "listdispatch",
+            "Data",
+            "List Dispatch",
+            "Splits one list into two outputs (A and B) by boolean mask or split index.",
+        ),
+        DockSection::Maths,
+        "List",
+        6,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "populate",
+                "populate",
+                "Data",
+                "Populate",
+                "Generates a deterministic 2D list of [x, y] points inside any wired boundary sketch (or fallback circle).",
+            ),
+            &["boundary", "count", "radius", "seed"],
+            &["points"],
+        ),
+        DockSection::Maths,
+        "List",
+        7,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "math",
+            "maths",
+            "Maths",
+            "Math",
+            "Evaluates a formula over wired numbers or nested lists.",
+        ),
+        DockSection::Maths,
+        "Maths",
+        0,
         false,
         None,
     ),
@@ -824,6 +1622,59 @@ pub fn boolean_description(mode: &str) -> &'static str {
         .map_or("Combines both input shapes into one result.", |(_, text)| *text)
 }
 
+fn mode_or_primitive_description(node_type: &str, values: &Value) -> Option<&'static str> {
+    let mode = values.get("mode").and_then(Value::as_str);
+    match node_type {
+        "axis" => match mode {
+            Some("through-face") => Some(
+                "Creates a construction axis along the centerline of a cylindrical or conical face.",
+            ),
+            Some("edge") => {
+                Some("Creates a construction axis aligned to a selected straight edge.")
+            }
+            Some("two-planes") => {
+                Some("Creates a construction axis along the intersection line of two datum planes.")
+            }
+            Some("two-points") => Some(
+                "Creates a construction axis passing through two 3D points (origin -> point B).",
+            ),
+            _ => None,
+        },
+        "plane" => match mode {
+            Some("face") => {
+                Some("Creates a construction plane on or offset from a planar face or base plane.")
+            }
+            Some("tangent") => {
+                Some("Creates a construction plane tangent to a curved face at an angle.")
+            }
+            Some("midplane") => {
+                Some("Creates a construction plane centered halfway between two faces or planes.")
+            }
+            Some("along-path") => Some(
+                "Creates a construction plane perpendicular to a curve or edge at parameter t.",
+            ),
+            _ => None,
+        },
+        "solid" | "primitive" => match values.get("primitiveType").and_then(Value::as_str) {
+            Some("box") => Some("Creates an exact parametric rectangular box solid."),
+            Some("cylinder") => Some("Creates an exact parametric cylinder solid."),
+            Some("cone") => Some("Creates an exact parametric cone or frustum solid."),
+            Some("sphere") => Some("Creates an exact parametric sphere solid."),
+            Some("torus") => Some("Creates an exact parametric torus ring solid."),
+            Some("wedge") => Some("Creates an exact parametric tapered wedge solid."),
+            Some("pyramid") => Some("Creates an exact parametric square-base pyramid solid."),
+            Some("partialSphere") => {
+                Some("Creates an exact partial sphere solid between start and end angles.")
+            }
+            Some("partialTorus") => {
+                Some("Creates an exact partial torus solid between start and end angles.")
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The description shown for a node, or `None` when the type has none.
 ///
 /// Boolean and Group descriptions depend on the node's values; both are
@@ -833,6 +1684,9 @@ pub fn description(node_type: &str, values: &Value) -> Option<String> {
     let metadata = metadata(node_type)?;
     match metadata.description_kind {
         DescriptionKind::Static => {
+            if let Some(specific) = mode_or_primitive_description(node_type, values) {
+                return Some(specific.to_owned());
+            }
             (!metadata.description.is_empty()).then(|| metadata.description.to_owned())
         }
         DescriptionKind::BooleanMode => {
@@ -965,5 +1819,47 @@ mod tests {
             Some((DockSection::Scripts, "", 0))
         );
         assert!(description("script", &serde_json::json!({})).is_some());
+    }
+
+    #[test]
+    fn pattern_and_sketch_metadata_ports_match_contract() {
+        let populate = metadata("populate").expect("populate metadata");
+        assert_eq!(populate.label, "Populate");
+        assert_eq!(populate.category, "Data");
+        assert_eq!(populate.input_ports, Some(&["boundary", "count", "radius", "seed"][..]));
+        assert_eq!(populate.output_ports, Some(&["points"][..]));
+
+        let pattern2d = metadata("pattern2d").expect("pattern2d metadata");
+        assert_eq!(pattern2d.label, "Pattern 2D");
+        assert_eq!(pattern2d.category, "Sketch");
+        assert_eq!(
+            pattern2d.input_ports,
+            Some(
+                &[
+                    "boundary",
+                    "plane",
+                    "points",
+                    "count",
+                    "radius",
+                    "inset",
+                    "cornerRadius",
+                    "seed"
+                ][..]
+            )
+        );
+        assert_eq!(pattern2d.output_ports, Some(&["sketch"][..]));
+
+        let offsetcurve = metadata("offsetcurve").expect("offsetcurve metadata");
+        assert_eq!(offsetcurve.label, "Offset Curve");
+        assert_eq!(offsetcurve.category, "Sketch");
+        assert_eq!(offsetcurve.input_ports, Some(&["profile", "distance", "cornerRadius"][..]));
+        assert_eq!(offsetcurve.output_ports, Some(&["sketch"][..]));
+
+        let sketch = metadata("sketch").expect("sketch metadata");
+        assert_eq!(
+            sketch.input_ports,
+            Some(&["plane", "scaleX", "scaleY", "offsetX", "offsetY"][..])
+        );
+        assert_eq!(sketch.output_ports, Some(&["sketch"][..]));
     }
 }

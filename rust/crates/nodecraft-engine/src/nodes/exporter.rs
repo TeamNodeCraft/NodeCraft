@@ -137,6 +137,16 @@ fn step_options(values: &serde_json::Value) -> Result<nodecraft_step::StepExport
             .and_then(serde_json::Value::as_str)
             .unwrap_or("solid")
             .to_string(),
+        part_number: values
+            .get("partNumber")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        revision: values
+            .get("revision")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         schema: values
             .get("schema")
             .and_then(serde_json::Value::as_str)
@@ -165,6 +175,40 @@ fn export_exact_or_part(
     options: &nodecraft_step::StepExportOptions,
 ) -> Result<(), String> {
     let part = input.part.as_ref().map_err(Clone::clone)?;
+    let is_iges = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("igs") || e.eq_ignore_ascii_case("iges"));
+    if is_iges {
+        let solids = part.realized_bodies()?;
+        if solids.is_empty() {
+            return Err("no exact B-rep bodies to export".into());
+        }
+        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+        let export_bodies: Vec<nodecraft_step::ExportBody> = solids
+            .iter()
+            .enumerate()
+            .map(|(i, s)| nodecraft_step::ExportBody {
+                name: part
+                    .bodies
+                    .get(i)
+                    .and_then(|b| b.name.clone())
+                    .unwrap_or_else(|| format!("{stem}_{}", i + 1)),
+                color: part.bodies.get(i).and_then(|b| b.color),
+                placement: None,
+                sheet: false,
+                brep: s.brep().clone(),
+            })
+            .collect();
+        return nodecraft_step::write_iges(path, &export_bodies);
+    }
+    // Preserve hierarchical Part names and per-body colours (from `Part` or
+    // `Look` nodes) when exporting multi-part or named assemblies.
+    if part.bodies.iter().any(|body| body.name.is_some() || body.color.is_some()) {
+        if export_part_bodies(part, path, options).is_ok() {
+            return Ok(());
+        }
+    }
     match &input.breps {
         Ok(breps) if !breps.is_empty() => {
             nodecraft_step::write_breps_exact_with_options(path, breps, options)

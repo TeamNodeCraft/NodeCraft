@@ -10,7 +10,7 @@ use scx_surface::Surface;
 pub const MAX_INPUT_BYTES: u64 = 512 << 20;
 
 /// File extensions read through `nodecraft-step` (lower case).
-pub const CAD_EXTS: [&str; 4] = ["step", "stp", "fcstd", "3dm"];
+pub const CAD_EXTS: [&str; 6] = ["step", "stp", "igs", "iges", "fcstd", "3dm"];
 
 /// Is this a supported CAD path?
 pub fn is_cad_path(path: &str) -> bool {
@@ -183,19 +183,30 @@ pub fn read_cad(bytes: &[u8], path: &str) -> Result<CadImport, String> {
     if crate::cadmpeg_import::is_non_step(bytes, path) {
         return crate::cadmpeg_import::read(bytes, path);
     }
+    let is_iges = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("igs") || e.eq_ignore_ascii_case("iges"));
     let text = std::str::from_utf8(bytes)
-        .map_err(|error| format!("STEP file is not valid UTF-8: {error}"))?;
-    let parsed = scx_p21::parse(text).map_err(|error| format!("STEP parse: {error}"))?;
+        .map_err(|error| format!("CAD file is not valid UTF-8: {error}"))?;
     let opts = ReadOptions::default().closing_gaps();
-    let imported = with_cx(|cx| scx_step::import(&parsed.exchange, &opts, cx))
-        .map_err(|error| format!("STEP import: {error}"))?;
+    let (imported, exchange) = if is_iges {
+        let (imp, tr) = with_cx(|cx| scx_iges::import(text, &opts, cx))
+            .map_err(|error| format!("IGES import: {error}"))?;
+        (imp, tr.exchange)
+    } else {
+        let parsed = scx_p21::parse(text).map_err(|error| format!("STEP parse: {error}"))?;
+        let imp = with_cx(|cx| scx_step::import(&parsed.exchange, &opts, cx))
+            .map_err(|error| format!("STEP import: {error}"))?;
+        (imp, parsed.exchange)
+    };
 
     let mut bodies = Vec::new();
     let mut failures = Vec::new();
     let mut types = CadTypeReport::default();
 
     // Each body's colour is the style of its solid item (`STYLED_ITEM` → `COLOUR_RGB`).
-    let styles = scx_step::presentation::presentation(&parsed.exchange).styles;
+    let styles = scx_step::presentation::presentation(&exchange).styles;
     let mut placements_by_body: HashMap<u64, Vec<Option<[[f64; 4]; 4]>>> = HashMap::new();
     for placed in &imported.read.products.placed {
         // An unplaced body is `None`, NodeCraft's convention, not an identity matrix.

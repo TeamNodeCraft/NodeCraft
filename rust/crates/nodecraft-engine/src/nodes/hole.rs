@@ -19,17 +19,18 @@ use nodecraft_solidcore::scx_num::frame::Frame;
 use nodecraft_solidcore::scx_num::vector2d::Point2;
 use nodecraft_solidcore::scx_num::vector3d::{Point3, Vec3};
 use nodecraft_solidcore::{Brep, SolidBody, scx_make};
+use scx_threads::{metric, tap_drills, unified};
 
 use super::plane::surface_point_and_normal;
 use super::{BuiltinNode, NodeView, PartEval};
 use crate::face_ref::{parse_face_references, resolve_face_references};
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
-use crate::{Part, RequestIndex, contract_bool, contract_number, contract_text};
+use crate::{Part, RequestIndex, contract_bool, contract_number, contract_text, contract_vec2};
 
 /// Registered for the `hole` contract id.
 pub(crate) struct Hole;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HoleSpec {
     kind: HoleKind,
     diameter: f64,
@@ -39,6 +40,14 @@ struct HoleSpec {
     cb_depth: f64,
     cs_angle_deg: f64,
     flip: bool,
+    bolt_circle: bool,
+    bolt_count: usize,
+    bolt_radius: f64,
+    start_angle_deg: f64,
+    offset_x: f64,
+    offset_y: f64,
+    custom_angles_deg: Vec<f64>,
+    thread_spec: Option<ThreadHoleSpec>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +55,102 @@ enum HoleKind {
     Simple,
     Counterbore,
     Countersink,
+    Tapped,
+}
+
+/// Exact thread & tap-drill specification computed from [`scx_threads`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ThreadHoleSpec {
+    pub designation: String,
+    pub major_diameter_mm: f64,
+    pub pitch_mm: f64,
+    pub tap_drill_mm: f64,
+    pub tpi: Option<f64>,
+}
+
+const MM_PER_INCH: f64 = 25.4;
+
+/// Look up exact ISO metric / UNC / UNF / pipe thread dimensions and tap-drill
+/// diameter (mm) directly from [`scx_threads`].
+pub(crate) fn lookup_thread_spec(designation: &str) -> Result<ThreadHoleSpec, String> {
+    let trimmed = designation.trim();
+    if trimmed.is_empty() {
+        return Err("Hole: thread designation must not be empty.".into());
+    }
+
+    if let Ok(thread) = tap_drills::Thread::from_designation(trimmed) {
+        let basic = thread
+            .basic()
+            .map_err(|e| format!("Hole: thread {trimmed:?} basic dimensions failed: {e}"))?;
+        let to_mm = |m: tap_drills::Measured| match m {
+            tap_drills::Measured::Millimetres(l) => l.mm(),
+            tap_drills::Measured::Inches(i) => i.inches() * MM_PER_INCH,
+        };
+        let preferred_class = if thread.classes().contains(&tap_drills::Class::Iso) {
+            tap_drills::Class::Iso
+        } else if thread.classes().contains(&tap_drills::Class::B1And2B) {
+            tap_drills::Class::B1And2B
+        } else {
+            thread.classes().into_iter().next().unwrap_or(tap_drills::Class::Iso)
+        };
+        let drills = thread
+            .drills(preferred_class)
+            .map_err(|e| format!("Hole: tap drill lookup for {trimmed:?} failed: {e}"))?;
+        let drill = drills
+            .first()
+            .ok_or_else(|| format!("Hole: no tap drill available for {trimmed:?}"))?;
+        return Ok(ThreadHoleSpec {
+            designation: thread.designation(),
+            major_diameter_mm: to_mm(basic.major),
+            pitch_mm: to_mm(basic.pitch),
+            tap_drill_mm: drill.diameter_mm.mm(),
+            tpi: basic.tpi,
+        });
+    }
+
+    if let Ok(m) = metric::Thread::from_designation(trimmed) {
+        let drill = tap_drills::iso_metric_drill(m.diameter(), m.pitch())
+            .map_err(|e| format!("Hole: ISO metric tap drill for {trimmed:?} failed: {e}"))?;
+        return Ok(ThreadHoleSpec {
+            designation: m.designation(),
+            major_diameter_mm: m.diameter().mm(),
+            pitch_mm: m.pitch().mm(),
+            tap_drill_mm: drill.mm(),
+            tpi: None,
+        });
+    }
+
+    if let Ok(u) = unified::Thread::from_designation(trimmed) {
+        let tap_drill_mm = if let Some(hb) =
+            tap_drills::Thread::new(tap_drills::Series::Handbook, tap_drills::Of::Unified(u))
+        {
+            let class = if hb.classes().contains(&tap_drills::Class::B1And2B) {
+                tap_drills::Class::B1And2B
+            } else {
+                hb.classes().into_iter().next().unwrap_or(tap_drills::Class::B3)
+            };
+            hb.drills(class).ok().and_then(|d| d.into_iter().next()).map(|d| d.diameter_mm.mm())
+        } else {
+            None
+        };
+        let tap_drill_mm = match tap_drill_mm {
+            Some(d) => d,
+            None => {
+                let basic = unified::basic(u.diameter(), u.tpi())
+                    .map_err(|e| format!("Hole: unified thread {trimmed:?} failed: {e}"))?;
+                basic.minor_internal.inches() * MM_PER_INCH
+            }
+        };
+        return Ok(ThreadHoleSpec {
+            designation: u.designation(),
+            major_diameter_mm: u.diameter().inches() * MM_PER_INCH,
+            pitch_mm: MM_PER_INCH / u.tpi(),
+            tap_drill_mm,
+            tpi: Some(u.tpi()),
+        });
+    }
+
+    Err(format!("Hole: unrecognized thread designation {trimmed:?}"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,13 +166,26 @@ impl HoleSpec {
             "simple" => HoleKind::Simple,
             "counterbore" => HoleKind::Counterbore,
             "countersink" => HoleKind::Countersink,
+            "tapped" | "threaded" => HoleKind::Tapped,
             other => {
                 return Err(format!(
-                    "Hole: unsupported holeType {other:?}; expected simple, counterbore, or countersink"
+                    "Hole: unsupported holeType {other:?}; expected simple, counterbore, countersink, or tapped"
                 ));
             }
         };
-        let diameter = contract_number("hole", values, "diameter");
+        let thread_spec = values
+            .get("threadSize")
+            .or_else(|| values.get("thread"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(lookup_thread_spec)
+            .transpose()?;
+        let diameter = if let Some(ref ts) = thread_spec {
+            ts.tap_drill_mm
+        } else {
+            contract_number("hole", values, "diameter")
+        };
         let through_all = contract_bool("hole", values, "throughAll");
         let depth = contract_number("hole", values, "depth");
         let cb_diameter = if matches!(kind, HoleKind::Counterbore | HoleKind::Countersink) {
@@ -86,6 +204,26 @@ impl HoleSpec {
             90.0
         };
         let flip = contract_bool("hole", values, "flip");
+        let pattern = contract_text("hole", values, "pattern").to_ascii_lowercase();
+        let bolt_circle = pattern == "bolt_circle";
+        let bolt_count =
+            contract_number("hole", values, "boltCount").round().clamp(1.0, 128.0) as usize;
+        let bolt_radius = contract_number("hole", values, "boltRadius").max(0.0);
+        let start_angle_deg = contract_number("hole", values, "startAngle");
+        let [offset_x, offset_y] = contract_vec2("hole", values, "offset");
+        let custom_angles_deg = values
+            .get("angles")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                    })
+                    .filter(|v| v.is_finite())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
 
         if !diameter.is_finite() || diameter <= 1.0e-4 {
             return Err("Hole: diameter must be positive.".into());
@@ -107,7 +245,24 @@ impl HoleSpec {
             return Err("Hole: countersink angle must be between 10° and 175°.".into());
         }
 
-        Ok(Self { kind, diameter, through_all, depth, cb_diameter, cb_depth, cs_angle_deg, flip })
+        Ok(Self {
+            kind,
+            diameter,
+            through_all,
+            depth,
+            cb_diameter,
+            cb_depth,
+            cs_angle_deg,
+            flip,
+            bolt_circle,
+            bolt_count,
+            bolt_radius,
+            start_angle_deg,
+            offset_x,
+            offset_y,
+            custom_angles_deg,
+            thread_spec,
+        })
     }
 }
 
@@ -149,7 +304,7 @@ impl BuiltinNode for Hole {
                 input_axis,
                 sketch_points.as_deref(),
                 &selected_faces,
-                spec,
+                &spec,
             )?;
             if placements.is_empty() {
                 if let Some(inst) = source_inst {
@@ -170,8 +325,9 @@ impl BuiltinNode for Hole {
                 }
                 continue;
             }
+            let spec_clone = spec.clone();
             let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
-                let drilled = drill_body(kernel, &body, &placements, spec)?;
+                let drilled = drill_body(kernel, &body, &placements, &spec_clone)?;
                 Ok(TaskResult::from(NodeOutput::Shape(drilled)))
             }))?;
             if !result.warnings.is_empty() {
@@ -311,9 +467,57 @@ fn push_unique_placement(placements: &mut Vec<HolePlacement>, candidate: HolePla
     }
 }
 
-fn expand_on_plane(plane: nodecraft_exact::DatumPlane, sign: f64) -> HolePlacement {
+fn expand_on_plane(
+    plane: nodecraft_exact::DatumPlane,
+    sign: f64,
+    spec: &HoleSpec,
+) -> Vec<HolePlacement> {
     let dir = [-plane.normal[0] * sign, -plane.normal[1] * sign, -plane.normal[2] * sign];
-    HolePlacement { origin: plane.origin, dir }
+    let base = [
+        plane.origin[0] + plane.x[0] * spec.offset_x + plane.y[0] * spec.offset_y,
+        plane.origin[1] + plane.x[1] * spec.offset_x + plane.y[1] * spec.offset_y,
+        plane.origin[2] + plane.x[2] * spec.offset_x + plane.y[2] * spec.offset_y,
+    ];
+    if !spec.custom_angles_deg.is_empty() && spec.bolt_radius > 1.0e-6 {
+        return spec
+            .custom_angles_deg
+            .iter()
+            .map(|&deg| {
+                let rad = (spec.start_angle_deg + deg).to_radians();
+                let (s, c) = rad.sin_cos();
+                let u = spec.bolt_radius * c;
+                let v = spec.bolt_radius * s;
+                HolePlacement {
+                    origin: [
+                        base[0] + plane.x[0] * u + plane.y[0] * v,
+                        base[1] + plane.x[1] * u + plane.y[1] * v,
+                        base[2] + plane.x[2] * u + plane.y[2] * v,
+                    ],
+                    dir,
+                }
+            })
+            .collect();
+    }
+    if spec.bolt_circle && spec.bolt_count >= 1 && spec.bolt_radius > 1.0e-6 {
+        let step = 360.0 / spec.bolt_count as f64;
+        return (0..spec.bolt_count)
+            .map(|i| {
+                let rad = (spec.start_angle_deg + step * i as f64).to_radians();
+                let (s, c) = rad.sin_cos();
+                let u = spec.bolt_radius * c;
+                let v = spec.bolt_radius * s;
+                HolePlacement {
+                    origin: [
+                        base[0] + plane.x[0] * u + plane.y[0] * v,
+                        base[1] + plane.x[1] * u + plane.y[1] * v,
+                        base[2] + plane.x[2] * u + plane.y[2] * v,
+                    ],
+                    dir,
+                }
+            })
+            .collect();
+    }
+    vec![HolePlacement { origin: base, dir }]
 }
 
 fn resolve_target_planes(
@@ -321,7 +525,7 @@ fn resolve_target_planes(
     input_plane: Option<nodecraft_exact::DatumPlane>,
     input_axis: Option<nodecraft_exact::DatumAxis>,
     selected_faces: &[usize],
-    spec: HoleSpec,
+    spec: &HoleSpec,
 ) -> Result<Vec<(nodecraft_exact::DatumPlane, f64)>, String> {
     let sign = if spec.flip { -1.0 } else { 1.0 };
 
@@ -374,7 +578,7 @@ fn resolve_placements(
     input_axis: Option<nodecraft_exact::DatumAxis>,
     sketch_points: Option<&[SketchPointGroup]>,
     selected_faces: &[usize],
-    spec: HoleSpec,
+    spec: &HoleSpec,
 ) -> Result<Vec<HolePlacement>, String> {
     let sign = if spec.flip { -1.0 } else { 1.0 };
 
@@ -436,7 +640,9 @@ fn resolve_placements(
     let planes = resolve_target_planes(body, input_plane, input_axis, selected_faces, spec)?;
     let mut placements = Vec::new();
     for (plane, plane_sign) in planes {
-        placements.push(expand_on_plane(plane, plane_sign));
+        for p in expand_on_plane(plane, plane_sign, spec) {
+            push_unique_placement(&mut placements, p);
+        }
     }
     Ok(placements)
 }
@@ -470,7 +676,7 @@ fn drill_body(
     kernel: &mut crate::kernel_pool::Kernel,
     body: &SolidBody,
     placements: &[HolePlacement],
-    spec: HoleSpec,
+    spec: &HoleSpec,
 ) -> Result<SolidBody, String> {
     body.prove().map_err(|error| format!("Hole: {error}"))?;
     let mut cutters = Vec::with_capacity(placements.len());
@@ -487,7 +693,7 @@ fn drill_body(
 fn build_hole_cutter(
     kernel: &mut crate::kernel_pool::Kernel,
     placement: HolePlacement,
-    spec: HoleSpec,
+    spec: &HoleSpec,
     cut_depth: f64,
 ) -> Result<SolidBody, String> {
     let dir = Vec3::new(placement.dir[0], placement.dir[1], placement.dir[2]);
@@ -517,7 +723,7 @@ fn build_hole_cutter(
     profile.push((0.0, d_top));
 
     match spec.kind {
-        HoleKind::Simple => {
+        HoleKind::Simple | HoleKind::Tapped => {
             profile.push((r_bore, d_top));
         }
         HoleKind::Counterbore => {
@@ -813,6 +1019,51 @@ mod tests {
         assert_eq!(
             passthrough.bodies[0].placement, upstream.bodies[0].placement,
             "suppressed Hole must preserve upstream rotation without double-applying it"
+        );
+    }
+
+    #[test]
+    fn scx_threads_lookup_computes_exact_metric_unc_and_unf_tap_drills() {
+        let m6 = super::lookup_thread_spec("M6").expect("M6");
+        assert!((m6.major_diameter_mm - 6.0).abs() < 1.0e-9);
+        assert!((m6.pitch_mm - 1.0).abs() < 1.0e-9);
+        assert!((m6.tap_drill_mm - 5.0).abs() < 1.0e-9);
+
+        // ISO 2306: M8 coarse pitch 1.25 rounds to 1.2 (banker's rounding) -> 8.0 - 1.2 = 6.8 mm.
+        let m8 = super::lookup_thread_spec("M8").expect("M8");
+        assert!((m8.pitch_mm - 1.25).abs() < 1.0e-9);
+        assert!((m8.tap_drill_mm - 6.8).abs() < 1.0e-9);
+
+        let m8_fine = super::lookup_thread_spec("M8x1").expect("M8x1");
+        assert!((m8_fine.pitch_mm - 1.0).abs() < 1.0e-9);
+        assert!((m8_fine.tap_drill_mm - 7.0).abs() < 1.0e-9);
+
+        // ISO 2306 Table 3: 1/4-20 UNC -> 5.10 mm tap drill.
+        let unc = super::lookup_thread_spec("1/4-20 UNC").expect("1/4-20 UNC");
+        assert_eq!(unc.tpi, Some(20.0));
+        assert!((unc.tap_drill_mm - 5.10).abs() < 1.0e-9);
+
+        // ISO 2306 Table 4: #10-32 UNF -> 4.10 mm tap drill.
+        let unf = super::lookup_thread_spec("#10-32 UNF").expect("#10-32 UNF");
+        assert_eq!(unf.tpi, Some(32.0));
+        assert!((unf.tap_drill_mm - 4.10).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn tapped_hole_drills_exact_scx_threads_tap_drill_diameter() {
+        let out = eval_box_hole(serde_json::json!({
+            "holeType": "tapped",
+            "threadSize": "M8",
+            "throughAll": true
+        }));
+        assert!(out.response.node_errors.is_empty(), "errors: {:?}", out.response.node_errors);
+        let part = out.exact_parts.get("hole").expect("tapped hole part");
+        assert_eq!(part.bodies[0].brep.faces().count(), 7);
+        let vol = nodecraft_layers::kernel_volume(&part.bodies[0].brep).expect("volume");
+        let expected_vol = 20.0 * 20.0 * 10.0 - std::f64::consts::PI * 3.4_f64.powi(2) * 10.0;
+        assert!(
+            (vol - expected_vol).abs() < 1.0,
+            "expected M8 tap drill (6.8 mm) remaining volume ≈ {expected_vol}, got {vol}"
         );
     }
 }

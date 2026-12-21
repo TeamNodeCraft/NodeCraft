@@ -8,6 +8,7 @@ use base64::Engine as _;
 use nodecraft_kernel::ProceduralKernel;
 pub mod blend;
 mod cache;
+pub mod data_eval;
 mod display_eval;
 mod exact_eval;
 pub mod import_io;
@@ -76,6 +77,10 @@ pub fn workload_profiler_enabled() -> bool {
     WORKLOAD_PROFILER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub mod nodes;
+pub use nodes::drawing::{
+    DrawingAutoDim, DrawingLayoutOverrides, DrawingSheet, DrawingUserDimension, DrawingUserNote,
+    DrawingViewData, render_sheet_svg,
+};
 
 pub mod sketch {
     pub use nodecraft_sketch::*;
@@ -174,18 +179,26 @@ pub(crate) fn contract_text<'a>(
         .unwrap_or_else(|| panic!("node contract has no text field {node_type}.{key}"))
 }
 
+pub(crate) fn contract_vec2(node_type: &str, values: &serde_json::Value, key: &str) -> [f64; 2] {
+    nodecraft_node_contract::resolve_vec2(node_type, values, key)
+        .unwrap_or_else(|| panic!("node contract has no vec2 field {node_type}.{key}"))
+}
+
+pub(crate) fn contract_vec3(node_type: &str, values: &serde_json::Value, key: &str) -> [f64; 3] {
+    nodecraft_node_contract::resolve_vec3(node_type, values, key)
+        .unwrap_or_else(|| panic!("node contract has no vec3 field {node_type}.{key}"))
+}
+
+pub(crate) fn contract_quat(node_type: &str, values: &serde_json::Value, key: &str) -> [f64; 4] {
+    nodecraft_node_contract::resolve_quat(node_type, values, key)
+        .unwrap_or_else(|| panic!("node contract has no quat field {node_type}.{key}"))
+}
+
 /// One translate placement, read through the contract.
 fn translate_placement(values: &serde_json::Value) -> ([f64; 3], [f64; 3]) {
-    let offset = [
-        contract_number("translate", values, "x"),
-        contract_number("translate", values, "y"),
-        contract_number("translate", values, "z"),
-    ];
-    let rotation = [
-        contract_number("translate", values, "rx"),
-        contract_number("translate", values, "ry"),
-        contract_number("translate", values, "rz"),
-    ];
+    let offset = contract_vec3("translate", values, "pos");
+    let rotation =
+        nodecraft_node_contract::quat_to_euler_deg(contract_quat("translate", values, "rot"));
     (offset, rotation)
 }
 
@@ -1940,6 +1953,9 @@ struct Eval<'req, 'prog> {
     sketches: HashMap<String, Arc<SketchOutput>>,
     /// Memoized content seeds per node id so diamond DAGs stay O(V + E).
     content_seeds: HashMap<String, u64>,
+    /// Upstream Maths/List/Parameters ancestors per CAD node, captured before
+    /// `resolve_dataflow_wires` strips data-only nodes from the request.
+    data_ancestors: HashMap<String, Vec<String>>,
     #[cfg(test)]
     parallel_worker_threads: HashSet<std::thread::ThreadId>,
     progress: Option<&'prog mut dyn FnMut(ProgressEvent)>,
@@ -2002,6 +2018,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
             needs_brep,
             sketches: HashMap::new(),
             content_seeds: HashMap::new(),
+            data_ancestors: HashMap::new(),
             #[cfg(test)]
             parallel_worker_threads: HashSet::new(),
             progress,
@@ -2273,6 +2290,139 @@ fn prove_part_for_export(
     Ok(())
 }
 
+struct DataflowResolution {
+    errors: BTreeMap<String, String>,
+    ancestors: HashMap<String, Vec<String>>,
+}
+
+/// Evaluate all `Maths & List` (`f(x)`) dataflow nodes in `request`, apply any
+/// wires that target CAD node parameter ports onto `node.values` (folding their
+/// digest into `node.cache.key`), and strip dataflow nodes/edges before B-rep
+/// evaluation so geometry evaluators never see data-only nodes.
+fn resolve_dataflow_wires(request: &mut Request) -> DataflowResolution {
+    let data_ids: HashSet<String> = request
+        .nodes
+        .iter()
+        .filter(|n| data_eval::is_data_node(&n.node_type))
+        .map(|n| n.id.clone())
+        .collect();
+    let has_script = request.nodes.iter().any(|n| n.node_type == "script");
+    if data_ids.is_empty() && !has_script {
+        return DataflowResolution { errors: BTreeMap::new(), ancestors: HashMap::new() };
+    }
+
+    // Capture upstream dataflow ancestors per non-data node before stripping
+    // data-only nodes from the request so body provenance traces all the way
+    // back through Math, List, and Parameters nodes.
+    let mut incoming_data: HashMap<&str, Vec<&str>> = HashMap::new();
+    for conn in &request.connections {
+        if data_ids.contains(&conn.from) {
+            incoming_data.entry(conn.to.as_str()).or_default().push(conn.from.as_str());
+        }
+    }
+    fn collect_data_ancestors<'a>(
+        node_id: &'a str,
+        incoming_data: &HashMap<&'a str, Vec<&'a str>>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut Vec<String>,
+    ) {
+        if let Some(sources) = incoming_data.get(node_id) {
+            for &from in sources {
+                if !visited.insert(from) {
+                    continue;
+                }
+                collect_data_ancestors(from, incoming_data, visited, out);
+                push_provenance(out, from);
+            }
+        }
+    }
+    let mut ancestors: HashMap<String, Vec<String>> = HashMap::new();
+    for node in &request.nodes {
+        if data_ids.contains(&node.id) {
+            continue;
+        }
+        let mut visited = HashSet::new();
+        let mut chain = Vec::new();
+        collect_data_ancestors(&node.id, &incoming_data, &mut visited, &mut chain);
+        if !chain.is_empty() {
+            ancestors.insert(node.id.clone(), chain);
+        }
+    }
+
+    let data_nodes: Vec<data_eval::DataNodeRef<'_>> = request
+        .nodes
+        .iter()
+        .map(|n| data_eval::DataNodeRef {
+            id: &n.id,
+            node_type: &n.node_type,
+            values: &n.values,
+            suppressed: n.suppressed,
+        })
+        .collect();
+    let data_conns: Vec<data_eval::DataConnectionRef<'_>> = request
+        .connections
+        .iter()
+        .map(|c| data_eval::DataConnectionRef {
+            from: &c.from,
+            out: &c.out,
+            to: &c.to,
+            input: &c.input,
+        })
+        .collect();
+    let eval_out = data_eval::evaluate_data_nodes_with_boundaries(&data_nodes, &data_conns);
+
+    let mut overlays: HashMap<String, BTreeMap<String, serde_json::Value>> = HashMap::new();
+    for conn in &request.connections {
+        if data_ids.contains(&conn.to) {
+            continue;
+        }
+        let Some(val) = eval_out.output_value(&conn.from, &conn.out) else {
+            continue;
+        };
+        let json_val = match val.as_number() {
+            Some(n) if matches!(val, data_eval::DataValue::Number(_)) => serde_json::json!(n),
+            Some(n) if matches!(val, data_eval::DataValue::List(items) if items.len() == 1) => {
+                serde_json::json!(n)
+            }
+            _ => val.to_json(),
+        };
+        overlays.entry(conn.to.clone()).or_default().insert(conn.input.clone(), json_val);
+    }
+
+    for node in &mut request.nodes {
+        let Some(ports) = overlays.remove(&node.id) else {
+            continue;
+        };
+        let mut values = match &node.values {
+            serde_json::Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let mut resolved_overlay = BTreeMap::new();
+        for (port, val) in ports {
+            let field = match (node.node_type.as_str(), port.as_str()) {
+                ("fillet", "length") => "radius".to_owned(),
+                ("chamfer", "length") => "distance".to_owned(),
+                _ => port,
+            };
+            resolved_overlay.insert(field.clone(), val.clone());
+            values.insert(field, val);
+        }
+        node.values = serde_json::Value::Object(values);
+        if !resolved_overlay.is_empty()
+            && let Some(cache) = node.cache.as_mut()
+            && let Some(key) = cache.key.as_mut()
+        {
+            let digest = serde_json::to_string(&resolved_overlay).unwrap_or_default();
+            *key = format!("{key}#data:{:016x}", fnv_seed(&digest));
+        }
+    }
+
+    request.connections.retain(|c| !data_ids.contains(&c.from) && !data_ids.contains(&c.to));
+    request.nodes.retain(|n| !data_ids.contains(&n.id));
+
+    DataflowResolution { errors: eval_out.errors.into_iter().collect(), ancestors }
+}
+
 fn resolve_script_expressions(request: &mut Request) -> BTreeMap<String, String> {
     let mut param_scope = BTreeMap::new();
     let mut errors = BTreeMap::new();
@@ -2361,11 +2511,35 @@ fn evaluate_mode(
     nodecraft_mesh::set_display_tolerance(request.mesh_tolerance);
     let (request_id, tab_id, graph_revision) =
         (request.request_id, request.tab_id.clone(), request.graph_revision.clone());
+    let contract_warnings: BTreeMap<String, Vec<String>> = {
+        let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
+        for conn in &request.connections {
+            incoming.entry(conn.to.as_str()).or_default().push(conn.input.as_str());
+        }
+        let mut out = BTreeMap::new();
+        for node in &request.nodes {
+            let ports = incoming.get(node.id.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let warnings =
+                nodecraft_node_contract::contract_warnings(&node.node_type, &node.values, ports);
+            if !warnings.is_empty() {
+                out.insert(node.id.clone(), warnings);
+            }
+        }
+        out
+    };
+    let dataflow = resolve_dataflow_wires(&mut request);
     let expr_errors = resolve_script_expressions(&mut request);
     // Proofs are queued during this pass and start only when the guard drops at return, so
     // the critical path below never waits for one.
     let proof_guard = proof_queue::begin(&request);
     let mut eval = Eval::new(&request, progress);
+    for (node_id, warnings) in contract_warnings {
+        eval.warnings.entry(node_id).or_default().extend(warnings);
+    }
+    eval.data_ancestors = dataflow.ancestors;
+    for (node_id, error) in dataflow.errors {
+        eval.errors.entry(node_id).or_insert(error);
+    }
     for (node_id, error) in expr_errors {
         eval.errors.entry(node_id).or_insert(error);
     }
@@ -2668,6 +2842,17 @@ fn evaluate_mode(
         tail_ms,
         total_ms,
     });
+    let mut node_reports: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
+    for (node_id, part) in &eval.parts {
+        if let Some(node) = eval.index.node(node_id)
+            && !node.suppressed
+            && let Some(builtin) = crate::nodes::find(&node.node_type)
+            && let Some(report) = builtin.node_report(crate::nodes::NodeView::from(node), part)
+            && !report.is_empty()
+        {
+            node_reports.insert(node_id.clone(), report);
+        }
+    }
     let response = Response {
         request_id,
         tab_id,
@@ -2675,6 +2860,7 @@ fn evaluate_mode(
         empty_targets,
         node_errors: eval.errors,
         node_warnings: eval.warnings,
+        node_reports,
         evaluation_order: eval.order,
         timings: eval.timings,
         brep_timings: eval.brep_timings,
@@ -8202,6 +8388,62 @@ mod tests {
     }
 
     #[test]
+    fn dataflow_parameters_and_math_drive_solid_dimensions() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["box1"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "p",
+                    "type": "parameters",
+                    "values": {
+                        "entries": { "w": 40.0, "h": 25.0 },
+                        "outputs": ["w", "h"]
+                    }
+                },
+                {
+                    "id": "m",
+                    "type": "math",
+                    "values": {
+                        "expression": "a * 2",
+                        "inputs": ["a"]
+                    }
+                },
+                {
+                    "id": "box1",
+                    "type": "solid",
+                    "values": {
+                        "primitiveType": "box",
+                        "length": 10.0,
+                        "width": 10.0,
+                        "height": 10.0
+                    }
+                }
+            ],
+            "connections": [
+                { "from": "p", "out": "w", "to": "m", "in": "a" },
+                { "from": "m", "out": "value", "to": "box1", "in": "length" },
+                { "from": "p", "out": "h", "to": "box1", "in": "height" }
+            ]
+        }))
+        .expect("dataflow-driven box request");
+
+        let output = evaluate_exact(request, EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let box_part = output.exact_parts.get("box1").expect("box part");
+        assert_eq!(box_part.bodies.len(), 1);
+        let record =
+            nodecraft_step::record_of_brep(box_part.bodies[0].brep.as_ref()).expect("brep record");
+        let (min, max) = nodecraft_step::record_bounds(&record).expect("box bounds");
+        let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+        assert!((size[0] - 80.0).abs() <= 1.0e-3, "length (X) should be 80.0, got {}", size[0]);
+        assert!((size[1] - 10.0).abs() <= 1.0e-3, "width (Y) should be 10.0, got {}", size[1]);
+        assert!((size[2] - 25.0).abs() <= 1.0e-3, "height (Z) should be 25.0, got {}", size[2]);
+    }
+
+    #[test]
     fn script_param_map_drives_solid_cylinder_via_expressions() {
         let request: Request = serde_json::from_value(serde_json::json!({
             "requestId": 1,
@@ -8372,5 +8614,156 @@ mod tests {
         );
         assert_eq!(body.face_origins.len(), body.brep.faces().count());
         assert!(body.face_origins.iter().all(|origin| origin.as_deref() == Some("u")));
+    }
+
+    #[test]
+    fn generator_provenance_includes_upstream_spline_and_transform() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["look"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "spline",
+                    "type": "spline",
+                    "cache": {"key": "spline"},
+                    "values": {
+                        "points": [
+                            {"x": 0.0, "y": 0.0, "z": 0.0},
+                            {"x": 20.0, "y": 10.0, "z": 0.0},
+                            {"x": 40.0, "y": 0.0, "z": 0.0}
+                        ]
+                    }
+                },
+                {
+                    "id": "move",
+                    "type": "translate",
+                    "cache": {"key": "move"},
+                    "values": {"x": 0.0, "y": 0.0, "z": 10.0}
+                },
+                {
+                    "id": "pipe",
+                    "type": "pipe",
+                    "cache": {"key": "pipe"},
+                    "values": {"diameter": 6.0, "wall": 0.0}
+                },
+                {
+                    "id": "look",
+                    "type": "look",
+                    "cache": {"key": "look"},
+                    "values": {"color": "#3366ff"}
+                }
+            ],
+            "connections": [
+                {"from": "spline", "out": "sketch", "to": "move", "in": "shape"},
+                {"from": "move", "out": "shape", "to": "pipe", "in": "path"},
+                {"from": "pipe", "out": "shape", "to": "look", "in": "shape"}
+            ]
+        }))
+        .expect("generator provenance request");
+
+        let output = evaluate_exact(request, EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("look").expect("look exact part");
+        assert_eq!(part.bodies.len(), 1);
+        assert_eq!(
+            part.bodies[0].provenance,
+            vec!["spline", "move", "pipe", "look"],
+            "pipe provenance must include upstream spline and transform in earliest-to-latest order"
+        );
+    }
+
+    #[test]
+    fn dataflow_provenance_traces_parameters_and_math_without_siblings() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["combine"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "params",
+                    "type": "parameters",
+                    "cache": {"key": "params"},
+                    "values": {
+                        "entries": {
+                            "core_r": 12.0,
+                            "stage_h": 40.0,
+                            "other_r": 5.0
+                        }
+                    }
+                },
+                {
+                    "id": "math_r",
+                    "type": "math",
+                    "cache": {"key": "math_r"},
+                    "values": {"expression": "a + 1.0"}
+                },
+                {
+                    "id": "math_z",
+                    "type": "math",
+                    "cache": {"key": "math_z"},
+                    "values": {"expression": "a * 2.0"}
+                },
+                {
+                    "id": "math_other",
+                    "type": "math",
+                    "cache": {"key": "math_other"},
+                    "values": {"expression": "a * 3.0"}
+                },
+                {
+                    "id": "cyl_a",
+                    "type": "solid",
+                    "cache": {"key": "cyl_a"},
+                    "values": {"primitiveType": "cylinder", "radius": 10.0, "height": 20.0}
+                },
+                {
+                    "id": "move_a",
+                    "type": "translate",
+                    "cache": {"key": "move_a"},
+                    "values": {"x": 0.0, "y": 0.0, "z": 0.0}
+                },
+                {
+                    "id": "cyl_b",
+                    "type": "solid",
+                    "cache": {"key": "cyl_b"},
+                    "values": {"primitiveType": "cylinder", "radius": 5.0, "height": 10.0}
+                },
+                {
+                    "id": "combine",
+                    "type": "combine",
+                    "cache": {"key": "combine"},
+                    "values": {}
+                }
+            ],
+            "connections": [
+                {"from": "params", "out": "core_r", "to": "math_r", "in": "a"},
+                {"from": "math_r", "out": "value", "to": "cyl_a", "in": "radius"},
+                {"from": "params", "out": "stage_h", "to": "math_z", "in": "a"},
+                {"from": "math_z", "out": "value", "to": "move_a", "in": "z"},
+                {"from": "cyl_a", "out": "shape", "to": "move_a", "in": "shape"},
+                {"from": "params", "out": "other_r", "to": "math_other", "in": "a"},
+                {"from": "math_other", "out": "value", "to": "cyl_b", "in": "radius"},
+                {"from": "move_a", "out": "shape", "to": "combine", "in": "shape"},
+                {"from": "cyl_b", "out": "shape", "to": "combine", "in": "shape"}
+            ]
+        }))
+        .expect("dataflow provenance request");
+
+        let output = evaluate_exact(request, EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("combine").expect("combine exact part");
+        assert_eq!(part.bodies.len(), 2);
+        assert_eq!(
+            part.bodies[0].provenance,
+            vec!["params", "math_r", "cyl_a", "math_z", "move_a", "combine"],
+            "body A provenance must include Parameters and both Math nodes without sibling math_other"
+        );
+        assert_eq!(
+            part.bodies[1].provenance,
+            vec!["params", "math_other", "cyl_b", "combine"],
+            "body B provenance must include only its own Parameters and Math chain"
+        );
     }
 }

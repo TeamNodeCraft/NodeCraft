@@ -39,27 +39,54 @@ use crate::node_task::{ExactNodeTask, TaskResult};
 use crate::{Eval, Part, RequestIndex, SketchOutput};
 
 mod axis;
+pub(crate) mod bom;
 mod boolean;
+mod boss;
+pub(crate) mod cable_route;
 mod chamfer;
 mod circularpattern;
+pub(crate) mod clearance;
 mod combine;
+mod curve_pattern;
+mod deform;
+pub(crate) mod dfm_cnc;
 mod draft;
+pub(crate) mod drawing;
+mod drawing_hlr;
 mod exporter;
 mod extrude;
+mod fabrication;
 mod fillet;
+pub(crate) mod frame;
+mod gear;
+pub(crate) mod hardware;
 mod helix;
 mod hole;
+mod joint;
 mod linearpattern;
 mod loft;
 mod look;
+pub(crate) mod measure;
 mod mirror;
+mod offset_solid;
+pub(crate) mod offsetcurve;
 mod offsetfaces;
+pub(crate) mod part;
+mod patch;
 mod plane;
+mod pocket;
+mod point_pattern;
 mod primitive;
+mod profile2d;
+mod project_curve;
 mod revolve;
+mod rib;
 mod scale;
 mod scatter;
 mod script;
+mod select_body;
+pub(crate) mod select_topo;
+pub(crate) mod sheet_metal;
 mod sheettosolid;
 mod shell;
 mod sketch;
@@ -70,6 +97,9 @@ mod surfaceloft;
 mod sweep;
 mod thicken;
 mod translate;
+pub(crate) mod tube_bend;
+pub(crate) mod voronoi;
+mod weld;
 
 #[cfg(test)]
 pub(crate) use primitive::primitive_brep;
@@ -456,6 +486,28 @@ pub(crate) trait BuiltinNode: Sync {
         None
     }
 
+    /// Optional parametric edge ordinals selected by a query node (such as
+    /// `SelectEdges`), consumed by downstream `Fillet` and `Chamfer`.
+    fn selected_edge_ordinals(&self, _node: NodeView<'_>, _brep: &Brep) -> Option<Vec<usize>> {
+        None
+    }
+
+    /// Optional parametric face ordinals selected by a query node (such as
+    /// `SelectFaces`), consumed by downstream `Shell`, `Draft`, and `OffsetFaces`.
+    fn selected_face_ordinals(&self, _node: NodeView<'_>, _brep: &Brep) -> Option<Vec<usize>> {
+        None
+    }
+
+    /// Optional structured analysis/report key-value outputs produced from the
+    /// evaluated `Part` (displayed in the Inspector REPORT panel).
+    fn node_report(
+        &self,
+        _node: NodeView<'_>,
+        _part: &Part,
+    ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+        None
+    }
+
     /// Whether this node turns one input body into several displayed copies, so
     /// a drag preview anchors at copy 0 (the untouched source body). Mirror is
     /// conditional on its `combine` value, so the view is required.
@@ -620,6 +672,18 @@ pub(crate) trait PartEval {
     /// did evaluate but still reports the failed ones, as it did before the
     /// port.
     fn record_error(&mut self, message: String);
+
+    /// Parametric edge ordinals from a wired upstream query node (`edges` or
+    /// `shape` port), if any.
+    fn upstream_selected_edges(&self, _brep: &Brep) -> Option<Vec<usize>> {
+        None
+    }
+
+    /// Parametric face ordinals from a wired upstream query node (`faces` or
+    /// `shape` port), if any.
+    fn upstream_selected_faces(&self, _brep: &Brep) -> Option<Vec<usize>> {
+        None
+    }
 }
 
 /// One source file for an import: either the user's path or a temp file that
@@ -926,6 +990,34 @@ impl PartEval for EnginePartEval<'_, '_, '_> {
     fn record_error(&mut self, message: String) {
         self.eval.errors.insert(self.node_id.clone(), message);
     }
+
+    fn upstream_selected_edges(&self, brep: &Brep) -> Option<Vec<usize>> {
+        for port in ["edges", "shape"] {
+            if let Some(link) = self.eval.index.first_incoming(&self.node_id, port)
+                && let Some(upstream) = self.eval.index.node(&link.from)
+                && let Some(builtin) = find(&upstream.node_type)
+                && let Some(ordinals) =
+                    builtin.selected_edge_ordinals(NodeView::from(upstream), brep)
+            {
+                return Some(ordinals);
+            }
+        }
+        None
+    }
+
+    fn upstream_selected_faces(&self, brep: &Brep) -> Option<Vec<usize>> {
+        for port in ["faces", "shape"] {
+            if let Some(link) = self.eval.index.first_incoming(&self.node_id, port)
+                && let Some(upstream) = self.eval.index.node(&link.from)
+                && let Some(builtin) = find(&upstream.node_type)
+                && let Some(ordinals) =
+                    builtin.selected_face_ordinals(NodeView::from(upstream), brep)
+            {
+                return Some(ordinals);
+            }
+        }
+        None
+    }
 }
 
 /// Snapshot of one ready node's pre-resolved inputs for parallel evaluation on a
@@ -933,6 +1025,7 @@ impl PartEval for EnginePartEval<'_, '_, '_> {
 pub(crate) struct ParallelNodeInputs {
     pub node: Node,
     pub incoming: Vec<(String, String)>,
+    pub upstream_nodes: HashMap<String, Node>,
     pub upstream_parts: HashMap<String, Result<std::sync::Arc<Part>, String>>,
     pub input_states: HashMap<String, InputState>,
     pub union_run: Option<UnionRun>,
@@ -1087,6 +1180,79 @@ impl PartEval for ParallelPartEval<'_> {
     fn record_error(&mut self, message: String) {
         self.non_fatal_error = Some(message);
     }
+
+    fn upstream_selected_edges(&self, brep: &Brep) -> Option<Vec<usize>> {
+        for target_port in ["edges", "shape"] {
+            if let Some((_, source)) =
+                self.inputs.incoming.iter().find(|(port, _)| port == target_port)
+                && let Some(upstream) = self.inputs.upstream_nodes.get(source)
+                && let Some(builtin) = find(&upstream.node_type)
+                && let Some(ordinals) =
+                    builtin.selected_edge_ordinals(NodeView::from(upstream), brep)
+            {
+                return Some(ordinals);
+            }
+        }
+        None
+    }
+
+    fn upstream_selected_faces(&self, brep: &Brep) -> Option<Vec<usize>> {
+        for target_port in ["faces", "shape"] {
+            if let Some((_, source)) =
+                self.inputs.incoming.iter().find(|(port, _)| port == target_port)
+                && let Some(upstream) = self.inputs.upstream_nodes.get(source)
+                && let Some(builtin) = find(&upstream.node_type)
+                && let Some(ordinals) =
+                    builtin.selected_face_ordinals(NodeView::from(upstream), brep)
+            {
+                return Some(ordinals);
+            }
+        }
+        None
+    }
+}
+
+/// Resolve edge selections for `Fillet` / `Chamfer`: uses explicit viewport
+/// picks in `values["edges"]` when present, otherwise queries any wired
+/// upstream `SelectEdges` node.
+pub(crate) fn merge_edge_values(
+    values: &serde_json::Value,
+    ctx: &dyn PartEval,
+    brep: &Brep,
+) -> Option<serde_json::Value> {
+    if has_edges(values) {
+        return Some(values.clone());
+    }
+    let ordinals = ctx.upstream_selected_edges(brep)?;
+    if ordinals.is_empty() {
+        return None;
+    }
+    let mut merged = values.clone();
+    let entries: Vec<serde_json::Value> =
+        ordinals.into_iter().map(|ordinal| serde_json::json!({ "ordinal": ordinal })).collect();
+    merged["edges"] = serde_json::Value::Array(entries);
+    Some(merged)
+}
+
+/// Resolve face references for `Shell` / `Draft` / `OffsetFaces`: uses explicit
+/// viewport picks in `values["faces"]` when present, otherwise queries any
+/// wired upstream `SelectFaces` node.
+pub(crate) fn merge_face_references(
+    values: &serde_json::Value,
+    ctx: &dyn PartEval,
+    brep: &Brep,
+) -> Result<Vec<crate::face_ref::FaceReference>, String> {
+    let refs = crate::face_ref::parse_face_references(values)?;
+    if !refs.is_empty() {
+        return Ok(refs);
+    }
+    if let Some(ordinals) = ctx.upstream_selected_faces(brep) {
+        return Ok(ordinals
+            .into_iter()
+            .map(|face| crate::face_ref::FaceReference { body: None, face })
+            .collect());
+    }
+    Ok(Vec::new())
 }
 
 /// Evaluate a single ready [`BuiltinNode`] directly on a [`KernelPool`] worker thread.
@@ -1132,12 +1298,15 @@ static NODES: &[&dyn BuiltinNode] = &[
     &translate::Translate,
     &look::Look,
     &mirror::Mirror,
+    &offsetcurve::OffsetCurve,
+    &profile2d::Profile2D,
     &offsetfaces::OffsetFaces,
     &scatter::Scatter,
     &script::ScriptNode,
     &shell::Shell,
     &sketch::SketchNode,
     &spline::Spline,
+    &voronoi::Voronoi,
     &helix::Helix,
     &axis::Axis,
     &plane::Plane,
@@ -1157,6 +1326,35 @@ static NODES: &[&dyn BuiltinNode] = &[
     &sheettosolid::SheetToSolid,
     &draft::Draft,
     &hole::Hole,
+    &measure::Measure,
+    &select_body::SelectBody,
+    &select_topo::SelectFaces,
+    &select_topo::SelectEdges,
+    &frame::PointNode,
+    &frame::FrameNode,
+    &frame::AlignNode,
+    &part::PartNode,
+    &clearance::ClearanceNode,
+    &joint::JointNode,
+    &curve_pattern::CurvePattern,
+    &point_pattern::PointPattern,
+    &offset_solid::OffsetSolid,
+    &hardware::HardwareNode,
+    &pocket::PocketNode,
+    &rib::RibNode,
+    &boss::BossNode,
+    &dfm_cnc::DfmCncNode,
+    &sheet_metal::SheetMetalNode,
+    &tube_bend::TubeBendNode,
+    &cable_route::CableRouteNode,
+    &project_curve::ProjectCurveNode,
+    &patch::PatchNode,
+    &bom::BomNode,
+    &drawing::DrawingNode,
+    &gear::GearNode,
+    &deform::DeformNode,
+    &fabrication::FabricationNode,
+    &weld::WeldNode,
 ];
 
 fn registry() -> &'static HashMap<&'static str, &'static dyn BuiltinNode> {

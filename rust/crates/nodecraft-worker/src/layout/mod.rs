@@ -1,9 +1,8 @@
 //! Top-down layered layout for NodeCraft's node graph.
 //!
-//! Pipeline: longest-path ranking, barycentre ordering, median x-placement,
-//! then a small organic x-refinement. Inputs sit above consumers, so every cable
-//! flows downwards; joins are centred below their inputs.
-pub mod organic;
+//! Pipeline: longest-path ranking, barycentre ordering, and 1D cluster-merging
+//! (PAVA) x-placement. Inputs sit above consumers, so every cable flows
+//! downwards; joins are centred below their inputs.
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -165,164 +164,226 @@ fn layout(
             items[node].rank = parents[node].iter().map(|&p| items[p].rank + 1).max().unwrap_or(0);
         }
     }
+    // Pull upstream branches down toward their earliest consumer so helper nodes
+    // (frames, sketches, parameters) sit directly above the node that uses them
+    // instead of floating at rank 0 many rows away.
+    for &node in topo.iter().rev() {
+        if !children[node].is_empty() {
+            let target_rank = children[node]
+                .iter()
+                .map(|&c| items[c].rank.saturating_sub(1))
+                .min()
+                .unwrap_or(items[node].rank);
+            if target_rank > items[node].rank {
+                items[node].rank = target_rank;
+            }
+        }
+    }
     let rank_count = items.iter().map(|n| n.rank).max().unwrap_or(0) + 1;
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); rank_count];
     for (i, node) in items.iter().enumerate() {
         layers[node.rank].push(i);
     }
 
-    // Model order first, then alternating barycentre sweeps.
+    // Model order first, then alternating barycentre sweeps to minimise edge crossings
+    // and place every node adjacent to its connected parents/children.
     for layer in &mut layers {
         layer.sort_unstable();
     }
-    for _ in 0..7 {
-        for layer in 1..rank_count {
-            let rank: BTreeMap<usize, usize> =
-                layers[layer - 1].iter().enumerate().map(|(r, &n)| (n, r)).collect();
-            layers[layer].sort_by_key(|&node| {
-                if parents[node].is_empty() {
-                    usize::MAX / 2
-                } else {
-                    parents[node].iter().map(|p| rank.get(p).copied().unwrap_or(0)).sum::<usize>()
-                        / parents[node].len()
-                }
-            });
+    let mut order_in_layer = vec![0usize; items.len()];
+    let update_layer_orders = |layers: &[Vec<usize>], order: &mut [usize]| {
+        for layer in layers {
+            for (pos, &node) in layer.iter().enumerate() {
+                order[node] = pos;
+            }
         }
-        for layer in (0..rank_count.saturating_sub(1)).rev() {
-            let rank: BTreeMap<usize, usize> =
-                layers[layer + 1].iter().enumerate().map(|(r, &n)| (n, r)).collect();
-            layers[layer].sort_by_key(|&node| {
-                if children[node].is_empty() {
-                    usize::MAX / 2
-                } else {
-                    children[node].iter().map(|c| rank.get(c).copied().unwrap_or(0)).sum::<usize>()
-                        / children[node].len()
-                }
+    };
+    update_layer_orders(&layers, &mut order_in_layer);
+    for _ in 0..10 {
+        for r in 1..rank_count {
+            let cur_order = order_in_layer.clone();
+            layers[r].sort_by(|&a, &b| {
+                let key = |node: usize| -> f64 {
+                    if parents[node].is_empty() {
+                        cur_order[node] as f64
+                    } else {
+                        parents[node].iter().map(|&p| cur_order[p] as f64).sum::<f64>()
+                            / parents[node].len() as f64
+                    }
+                };
+                key(a)
+                    .partial_cmp(&key(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| cur_order[a].cmp(&cur_order[b]))
             });
+            update_layer_orders(&layers[r..=r], &mut order_in_layer);
+        }
+        for r in (0..rank_count.saturating_sub(1)).rev() {
+            let cur_order = order_in_layer.clone();
+            layers[r].sort_by(|&a, &b| {
+                let key = |node: usize| -> f64 {
+                    if children[node].is_empty() {
+                        cur_order[node] as f64
+                    } else {
+                        children[node].iter().map(|&c| cur_order[c] as f64).sum::<f64>()
+                            / children[node].len() as f64
+                    }
+                };
+                key(a)
+                    .partial_cmp(&key(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| cur_order[a].cmp(&cur_order[b]))
+            });
+            update_layer_orders(&layers[r..=r], &mut order_in_layer);
         }
     }
 
-    let compact = true;
-    // Timeline lanes: each chain keeps one vertical lane. A split opens a new lane;
-    // a join reuses one parent lane, and lanes whose branch has ended are recycled.
-    let mut lane_of = vec![usize::MAX; items.len()];
-    let mut inherited = vec![false; items.len()];
-    let mut lane_holder: Vec<Option<usize>> = Vec::new();
-    let mut free_lanes: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-    let mut next_lane = 0usize;
-    let mut pending_children: Vec<usize> = children.iter().map(Vec::len).collect();
-    for &node in &topo {
-        let node_parents = parents[node].clone();
-        let lane = if node_parents.is_empty() {
-            if compact {
-                if let Some(lane) = free_lanes.iter().next().copied() {
-                    free_lanes.remove(&lane);
-                    lane
+    // Horizontal coordinate assignment on the crossing-minimised `layers` using
+    // iterative median/mean alignment + 1D cluster merging (Pool Adjacent Violators)
+    // so every node sits directly above its consumers / below its inputs with zero
+    // horizontal overlap and zero arbitrary left-packing into column 0.
+    const NODE_GAP: f64 = 28.0;
+    for layer in &layers {
+        let mut cursor_x = 0.0f64;
+        for &node in layer {
+            items[node].x = cursor_x;
+            cursor_x += items[node].width + NODE_GAP;
+        }
+    }
+
+    // Project a layer's desired node centers onto the closest non-overlapping
+    // left-to-right placement preserving `layer` order (exact 1D PAVA).
+    let pack_layer = |layer: &[usize], targets: &[f64], items: &mut [Node]| {
+        if layer.is_empty() {
+            return;
+        }
+        // Prefix offsets from the start of a cluster: for node k in layer,
+        // `offset[k]` is its center position relative to the start of the whole
+        // layer if all nodes were tightly packed with `NODE_GAP`.
+        let mut rel_center = Vec::with_capacity(layer.len());
+        let mut cursor = 0.0f64;
+        for &node in layer {
+            let w = items[node].width;
+            rel_center.push(cursor + w * 0.5);
+            cursor += w + NODE_GAP;
+        }
+        // Each cluster `first..=last` is placed by a single shift `s` such that
+        // node `k` has center `s + rel_center[k]`. Optimal `s` minimising squared
+        // distance to `targets[k]` is `mean(targets[k] - rel_center[k])`.
+        struct Cluster {
+            first: usize,
+            last: usize,
+            shift_sum: f64,
+            count: usize,
+        }
+        impl Cluster {
+            fn shift(&self) -> f64 {
+                self.shift_sum / self.count as f64
+            }
+        }
+        let mut stack: Vec<Cluster> = Vec::with_capacity(layer.len());
+        for i in 0..layer.len() {
+            let mut cur =
+                Cluster { first: i, last: i, shift_sum: targets[i] - rel_center[i], count: 1 };
+            while let Some(prev) = stack.last() {
+                // Non-overlap between `prev.last` and `cur.first` holds iff
+                // `prev.shift() <= cur.shift()` (since `rel_center` already
+                // includes exact half-widths + NODE_GAP).
+                if prev.shift() > cur.shift() {
+                    let prev = stack.pop().unwrap();
+                    cur = Cluster {
+                        first: prev.first,
+                        last: cur.last,
+                        shift_sum: prev.shift_sum + cur.shift_sum,
+                        count: prev.count + cur.count,
+                    };
                 } else {
-                    let lane = next_lane;
-                    next_lane += 1;
-                    lane
+                    break;
                 }
-            } else {
-                let lane = next_lane;
-                next_lane += 1;
-                lane
             }
-        } else if node_parents.len() == 1 {
-            let parent = node_parents[0];
-            if !inherited[parent] {
-                inherited[parent] = true;
-                lane_of[parent]
-            } else if compact {
-                if let Some(lane) = free_lanes.iter().next().copied() {
-                    free_lanes.remove(&lane);
-                    lane
-                } else {
-                    let lane = next_lane;
-                    next_lane += 1;
-                    lane
-                }
-            } else {
-                let lane = next_lane;
-                next_lane += 1;
-                lane
-            }
-        } else {
-            node_parents.iter().map(|&parent| lane_of[parent]).min().unwrap_or(0)
-        };
-        if lane_holder.len() <= lane {
-            lane_holder.resize(lane + 1, None);
+            stack.push(cur);
         }
-        lane_holder[lane] = Some(node);
-        lane_of[node] = lane;
-        for parent in node_parents {
-            pending_children[parent] = pending_children[parent].saturating_sub(1);
-            let parent_lane = lane_of[parent];
-            if compact
-                && pending_children[parent] == 0
-                && lane_holder.get(parent_lane) == Some(&Some(parent))
-            {
-                lane_holder[parent_lane] = None;
-                free_lanes.insert(parent_lane);
+        for cluster in stack {
+            let s = cluster.shift();
+            for i in cluster.first..=cluster.last {
+                let node = layer[i];
+                items[node].x = s + rel_center[i] - items[node].width * 0.5;
             }
         }
-    }
-    // Horizontal compaction: pack timeline lanes into shared columns when their
-    // occupied rank ranges do not overlap. Disjoint timelines can reuse a column.
-    let mut lane_column: std::collections::BTreeMap<usize, usize> =
-        std::collections::BTreeMap::new();
-    if compact {
-        let mut lane_first: std::collections::BTreeMap<usize, usize> =
-            std::collections::BTreeMap::new();
-        let mut lane_min_rank: std::collections::BTreeMap<usize, usize> =
-            std::collections::BTreeMap::new();
-        let mut lane_max_rank: std::collections::BTreeMap<usize, usize> =
-            std::collections::BTreeMap::new();
-        for node in 0..items.len() {
-            let lane = lane_of[node];
-            if lane == usize::MAX {
-                continue;
-            }
-            let rank = items[node].rank;
-            lane_first.entry(lane).or_insert(rank);
-            lane_min_rank
-                .entry(lane)
-                .and_modify(|value| *value = (*value).min(rank))
-                .or_insert(rank);
-            lane_max_rank
-                .entry(lane)
-                .and_modify(|value| *value = (*value).max(rank))
-                .or_insert(rank);
+    };
+
+    for _ in 0..14 {
+        // Downward sweep: align each node below the mean center of its parents.
+        for r in 1..rank_count {
+            let targets: Vec<f64> = layers[r]
+                .iter()
+                .map(|&node| {
+                    if parents[node].is_empty() {
+                        if children[node].is_empty() {
+                            items[node].x + items[node].width * 0.5
+                        } else {
+                            children[node]
+                                .iter()
+                                .map(|&c| items[c].x + items[c].width * 0.5)
+                                .sum::<f64>()
+                                / children[node].len() as f64
+                        }
+                    } else {
+                        parents[node]
+                            .iter()
+                            .map(|&p| items[p].x + items[p].width * 0.5)
+                            .sum::<f64>()
+                            / parents[node].len() as f64
+                    }
+                })
+                .collect();
+            pack_layer(&layers[r], &targets, &mut items);
         }
-        let mut lanes: Vec<usize> = lane_first.keys().copied().collect();
-        lanes.sort_by_key(|lane| lane_min_rank[lane]);
-        let mut column_end: Vec<usize> = Vec::new();
-        for lane in lanes {
-            let start = lane_min_rank[&lane];
-            let end = lane_max_rank[&lane];
-            let column = column_end.iter().position(|&last| last < start).unwrap_or_else(|| {
-                column_end.push(0);
-                column_end.len() - 1
-            });
-            lane_column.insert(lane, column);
-            column_end[column] = end;
-        }
-    } else {
-        for node in 0..items.len() {
-            let lane = lane_of[node];
-            if lane != usize::MAX {
-                lane_column.entry(lane).or_insert(lane);
-            }
+        // Upward sweep: align each node above the mean center of its children
+        // (and softly blend with parents when it has both).
+        for r in (0..rank_count.saturating_sub(1)).rev() {
+            let targets: Vec<f64> = layers[r]
+                .iter()
+                .map(|&node| {
+                    let child_avg = if children[node].is_empty() {
+                        None
+                    } else {
+                        Some(
+                            children[node]
+                                .iter()
+                                .map(|&c| items[c].x + items[c].width * 0.5)
+                                .sum::<f64>()
+                                / children[node].len() as f64,
+                        )
+                    };
+                    let parent_avg = if parents[node].is_empty() {
+                        None
+                    } else {
+                        Some(
+                            parents[node]
+                                .iter()
+                                .map(|&p| items[p].x + items[p].width * 0.5)
+                                .sum::<f64>()
+                                / parents[node].len() as f64,
+                        )
+                    };
+                    match (parent_avg, child_avg) {
+                        (Some(p), Some(c)) => 0.45 * p + 0.55 * c,
+                        (None, Some(c)) => c,
+                        (Some(p), None) => p,
+                        (None, None) => items[node].x + items[node].width * 0.5,
+                    }
+                })
+                .collect();
+            pack_layer(&layers[r], &targets, &mut items);
         }
     }
-    let lane_pitch = items.iter().map(|node| node.width).fold(0.0f64, f64::max) + 8.0;
-    for node in 0..items.len() {
-        let column = lane_column.get(&lane_of[node]).copied().unwrap_or(0);
-        items[node].x = column as f64 * lane_pitch;
-    }
-    // Fanout-based layer Y offsets. A layer's base offset grows with how many
-    // downstream cables leave it, so dense fan-out regions get more vertical room.
+    // Fanout-based layer Y offsets, always respecting each row's tallest node/group.
     let rank_count = items.iter().map(|node| node.rank).max().unwrap_or(0) + 1;
+    let mut row_heights = vec![0.0f64; rank_count];
+    for node in &items {
+        row_heights[node.rank] = row_heights[node.rank].max(node.height);
+    }
     let mut fanout = vec![0usize; rank_count];
     for &(from, to) in &edges {
         if items[to].rank == items[from].rank + 1 {
@@ -335,10 +396,13 @@ fn layout(
         row_y[rank] = y;
         let gap = if rank + 1 >= rank_count {
             0.0
-        } else if rank == 0 {
-            181.0 + 24.0
         } else {
-            180.0 + 40.0 * (fanout[rank] as f64).sqrt() + 24.0
+            let base = if rank == 0 {
+                181.0 + 24.0
+            } else {
+                180.0 + 40.0 * (fanout[rank] as f64).sqrt() + 24.0
+            };
+            base.max(row_heights[rank] + 64.0)
         };
         y += gap;
         if spaced && rank + 1 < rank_count {
@@ -484,17 +548,199 @@ fn layout(
     }))
 }
 
-/// Compute positions for the node graph using one of the Swift app's layout modes.
+/// Compute positions for the node graph using one of the layout modes.
 ///
-/// `mode` is `"timeline"`, `"centered"` or `"organic"`; unknown modes fall back to
+/// `mode` is `"timeline"` or `"centered"`; unknown modes fall back to
 /// the timeline layout.
 #[allow(dead_code)] // public worker API; the app calls it through the worker
 pub fn compute(mode: &str, nodes: &[Value], connections: &[Value]) -> Result<Value, String> {
     match mode {
-        "organic" => organic::layout_organic(nodes, connections),
         "centered" => layout(nodes, connections, false, true),
         _ => layout(nodes, connections, true, false),
     }
+}
+
+/// Compute positions for a grouped node graph: each group's internal subgraph is
+/// laid out tightly first, then groups (and ungrouped nodes) are arranged as
+/// super-nodes using the same top-down layout so group frames stay compact,
+/// readable, and non-overlapping.
+#[allow(dead_code)]
+pub fn compute_grouped(
+    mode: &str,
+    nodes: &[Value],
+    connections: &[Value],
+    groups: &[Vec<String>],
+) -> Result<Value, String> {
+    if groups.is_empty() {
+        return compute(mode, nodes, connections);
+    }
+
+    let node_by_id: BTreeMap<&str, &Value> =
+        nodes.iter().filter_map(|n| Some((n.get("id")?.as_str()?, n))).collect();
+
+    // Assign each node to its first (outermost) group.
+    let mut node_group: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut active_groups: Vec<(usize, Vec<&str>)> = Vec::new();
+    for (g_idx, members) in groups.iter().enumerate() {
+        let mut owned = Vec::new();
+        for id in members {
+            let id_str = id.as_str();
+            if node_by_id.contains_key(id_str) && !node_group.contains_key(id_str) {
+                node_group.insert(id_str, active_groups.len());
+                owned.push(id_str);
+            }
+        }
+        if !owned.is_empty() {
+            active_groups.push((g_idx, owned));
+        }
+    }
+    if active_groups.is_empty() {
+        return compute(mode, nodes, connections);
+    }
+
+    const GROUP_PAD_X: f64 = 44.0;
+    const GROUP_PAD_TOP: f64 = 72.0;
+    const GROUP_PAD_BOTTOM: f64 = 44.0;
+
+    // 1. Lay out each group internally and record its local positions and size.
+    let mut group_local: Vec<(Vec<(String, f64, f64)>, f64, f64, f64, f64)> =
+        Vec::with_capacity(active_groups.len());
+    let mut super_nodes: Vec<Value> = Vec::new();
+
+    for (super_idx, (_, members)) in active_groups.iter().enumerate() {
+        let member_set: BTreeSet<&str> = members.iter().copied().collect();
+        let sub_nodes: Vec<Value> =
+            members.iter().filter_map(|id| node_by_id.get(id).cloned().cloned()).collect();
+        let sub_conns: Vec<Value> = connections
+            .iter()
+            .filter(|c| {
+                let f = c.get("from").and_then(Value::as_str).unwrap_or("");
+                let t = c.get("to").and_then(Value::as_str).unwrap_or("");
+                member_set.contains(f) && member_set.contains(t)
+            })
+            .cloned()
+            .collect();
+
+        let sub_layout = compute(mode, &sub_nodes, &sub_conns)?;
+        let mut local_pos = Vec::with_capacity(members.len());
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        if let Some(arr) = sub_layout.get("positions").and_then(Value::as_array) {
+            for p in arr {
+                if let (Some(id), Some(x), Some(y)) = (
+                    p.get("id").and_then(Value::as_str),
+                    p.get("x").and_then(Value::as_f64),
+                    p.get("y").and_then(Value::as_f64),
+                ) {
+                    let w =
+                        node_by_id.get(id).map(|n| number(n.get("width"), 200.0)).unwrap_or(200.0);
+                    let h =
+                        node_by_id.get(id).map(|n| number(n.get("height"), 130.0)).unwrap_or(130.0);
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x + w);
+                    max_y = max_y.max(y + h);
+                    local_pos.push((id.to_owned(), x, y));
+                }
+            }
+        }
+        if !min_x.is_finite() {
+            min_x = 0.0;
+            min_y = 0.0;
+            max_x = 200.0;
+            max_y = 130.0;
+        }
+        let box_w = (max_x - min_x) + GROUP_PAD_X * 2.0;
+        let box_h = (max_y - min_y) + GROUP_PAD_TOP + GROUP_PAD_BOTTOM;
+        group_local.push((local_pos, min_x, min_y, box_w, box_h));
+        super_nodes.push(json!({
+            "id": format!("__grp_{super_idx}"),
+            "width": box_w,
+            "height": box_h,
+        }));
+    }
+
+    // Add ungrouped nodes directly as singleton super-nodes.
+    for node in nodes {
+        if let Some(id) = node.get("id").and_then(Value::as_str)
+            && !node_group.contains_key(id)
+        {
+            super_nodes.push(json!({
+                "id": id,
+                "width": number(node.get("width"), 200.0),
+                "height": number(node.get("height"), 130.0),
+            }));
+        }
+    }
+
+    // 2. Build inter-group edges and lay out super-nodes top-down.
+    let super_id_of = |node_id: &str| -> String {
+        if let Some(&g) = node_group.get(node_id) {
+            format!("__grp_{g}")
+        } else {
+            node_id.to_owned()
+        }
+    };
+    let mut super_edges_set: BTreeSet<(String, String)> = BTreeSet::new();
+    for c in connections {
+        let (Some(f), Some(t)) =
+            (c.get("from").and_then(Value::as_str), c.get("to").and_then(Value::as_str))
+        else {
+            continue;
+        };
+        let sf = super_id_of(f);
+        let st = super_id_of(t);
+        if sf != st {
+            super_edges_set.insert((sf, st));
+        }
+    }
+    let super_conns: Vec<Value> =
+        super_edges_set.into_iter().map(|(f, t)| json!({"from": f, "to": t})).collect();
+
+    let meta_layout = compute(mode, &super_nodes, &super_conns)?;
+    let meta_pos: BTreeMap<String, (f64, f64)> = meta_layout
+        .get("positions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    Some((
+                        p.get("id")?.as_str()?.to_owned(),
+                        (p.get("x")?.as_f64()?, p.get("y")?.as_f64()?),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 3. Combine super-node origin + local node offset.
+    let mut out_positions: Vec<Value> = Vec::with_capacity(nodes.len());
+    for (super_idx, (local_pos, min_x, min_y, _, _)) in group_local.into_iter().enumerate() {
+        let (gx, gy) = meta_pos.get(&format!("__grp_{super_idx}")).copied().unwrap_or((0.0, 0.0));
+        for (id, lx, ly) in local_pos {
+            out_positions.push(json!({
+                "id": id,
+                "x": gx + GROUP_PAD_X + (lx - min_x),
+                "y": gy + GROUP_PAD_TOP + (ly - min_y),
+            }));
+        }
+    }
+    for node in nodes {
+        if let Some(id) = node.get("id").and_then(Value::as_str)
+            && !node_group.contains_key(id)
+            && let Some(&(x, y)) = meta_pos.get(id)
+        {
+            out_positions.push(json!({"id": id, "x": x, "y": y}));
+        }
+    }
+
+    Ok(json!({
+        "positions": out_positions,
+        "width": meta_layout.get("width").and_then(Value::as_f64).unwrap_or(0.0),
+        "height": meta_layout.get("height").and_then(Value::as_f64).unwrap_or(0.0),
+    }))
 }
 
 /// Node-graph auto-layout entry point. Kept in the worker binary so the app
@@ -519,7 +765,6 @@ impl GraphLayout {
             payload.get("connections").and_then(Value::as_array).cloned().unwrap_or_default();
         let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("timeline-compact");
         let result = match mode {
-            "organic" => organic::layout_organic(&nodes, &connections),
             "centered" => layout(&nodes, &connections, false, true),
             _ => layout(&nodes, &connections, true, false),
         };
@@ -545,5 +790,69 @@ mod tests {
         let by = |id: &str| positions.iter().find(|p| p["id"] == id).unwrap();
         assert!(by("a")["y"].as_f64().unwrap() < by("b")["y"].as_f64().unwrap());
         assert!(by("a")["y"].as_f64().unwrap() < by("c")["y"].as_f64().unwrap());
+    }
+
+    #[test]
+    fn grouped_layout_keeps_groups_compact_and_pulls_sources_near_consumers() {
+        let nodes = vec![
+            json!({"id":"a1","width":120.0,"height":80.0}),
+            json!({"id":"a2","width":120.0,"height":80.0}),
+            json!({"id":"a3","width":120.0,"height":80.0}),
+            json!({"id":"f1","width":120.0,"height":80.0}),
+            json!({"id":"j1","width":120.0,"height":80.0}),
+        ];
+        let links = vec![
+            json!({"from":"a1","to":"a2"}),
+            json!({"from":"a2","to":"a3"}),
+            json!({"from":"a3","to":"j1"}),
+            json!({"from":"f1","to":"j1"}),
+        ];
+        let groups =
+            vec![vec!["a1".into(), "a2".into(), "a3".into()], vec!["f1".into(), "j1".into()]];
+        let res = compute_grouped("timeline", &nodes, &links, &groups).unwrap();
+        let pos = res["positions"].as_array().unwrap();
+        let by = |id: &str| {
+            let p = pos.iter().find(|p| p["id"] == id).unwrap();
+            (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap())
+        };
+        let (f1x, f1y) = by("f1");
+        let (j1x, j1y) = by("j1");
+        let (_, a3y) = by("a3");
+        assert!(f1y > a3y, "group 2 should sit below group 1");
+        assert!(j1y > f1y, "j1 should sit below f1");
+        assert!((f1x - j1x).abs() < 300.0, "f1 should stay close to j1 horizontally");
+    }
+
+    #[test]
+    fn leaf_input_aligns_above_its_far_right_consumer() {
+        // Three parallel chains on the left/middle/right, plus a standalone
+        // helper node `helper` whose ONLY consumer is `r2` on the far right.
+        // Previously, greedy lane recycling shoved `helper` into column 0 on
+        // the far left, stretching a cable across the entire graph.
+        let nodes = vec![
+            json!({"id":"l1","width":160.0,"height":80.0}),
+            json!({"id":"l2","width":160.0,"height":80.0}),
+            json!({"id":"m1","width":160.0,"height":80.0}),
+            json!({"id":"m2","width":160.0,"height":80.0}),
+            json!({"id":"r1","width":160.0,"height":80.0}),
+            json!({"id":"r2","width":160.0,"height":80.0}),
+            json!({"id":"r3","width":160.0,"height":80.0}),
+            json!({"id":"helper","width":160.0,"height":80.0}),
+        ];
+        let links = vec![
+            json!({"from":"l1","to":"l2"}),
+            json!({"from":"m1","to":"m2"}),
+            json!({"from":"r1","to":"r2"}),
+            json!({"from":"helper","to":"r2"}),
+            json!({"from":"r2","to":"r3"}),
+        ];
+        let res = compute("timeline", &nodes, &links).unwrap();
+        let pos = res["positions"].as_array().unwrap();
+        let x_of = |id: &str| pos.iter().find(|p| p["id"] == id).unwrap()["x"].as_f64().unwrap();
+        let dx = (x_of("helper") - x_of("r2")).abs();
+        assert!(
+            dx < 200.0,
+            "helper must align directly above its sole consumer r2, got dx={dx:.1}"
+        );
     }
 }

@@ -43,14 +43,13 @@ pub struct TranslateValues {
 /// Resolve a Translate node's fields through the node contract.
 #[must_use]
 pub fn translate_values(values: &serde_json::Value) -> TranslateValues {
-    TranslateValues {
-        x: contract_number("translate", values, "x"),
-        y: contract_number("translate", values, "y"),
-        z: contract_number("translate", values, "z"),
-        rx: contract_number("translate", values, "rx"),
-        ry: contract_number("translate", values, "ry"),
-        rz: contract_number("translate", values, "rz"),
-    }
+    let [x, y, z] =
+        nodecraft_node_contract::resolve_vec3("translate", values, "pos").unwrap_or([0.0; 3]);
+    let [rx, ry, rz] = nodecraft_node_contract::quat_to_euler_deg(
+        nodecraft_node_contract::resolve_quat("translate", values, "rot")
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]),
+    );
+    TranslateValues { x, y, z, rx, ry, rz }
 }
 
 /// The gizmo's affine placement value.
@@ -479,25 +478,25 @@ mod tests {
             translate,
             TranslateValues { x: 0.0, y: 0.0, z: 0.0, rx: 0.0, ry: 0.0, rz: 0.0 }
         );
-        // All six Translate defaults are 0.0, so the contract default is
-        // observably equal to the old private fallback. Pin the resolver path
-        // itself: the frame, placement and gizmo all consume this helper, and
-        // the promoted contract-defaults-only rule rejects the old read.
-        for key in ["x", "y", "z", "rx", "ry", "rz"] {
-            assert_eq!(
-                nodecraft_node_contract::resolve_number("translate", &missing, key),
-                Some(0.0),
-                "translate.{key}"
-            );
-        }
+        assert_eq!(
+            nodecraft_node_contract::resolve_vec3("translate", &missing, "pos"),
+            Some([0.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            nodecraft_node_contract::resolve_quat("translate", &missing, "rot"),
+            Some([0.0, 0.0, 0.0, 1.0])
+        );
         assert_eq!(Affine3::from_translate(&missing).apply_point([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
         let explicit = serde_json::json!({
             "x": 2.0, "y": 3.0, "z": 4.0, "rx": 5.0, "ry": 6.0, "rz": 7.0
         });
-        assert_eq!(
-            translate_values(&explicit),
-            TranslateValues { x: 2.0, y: 3.0, z: 4.0, rx: 5.0, ry: 6.0, rz: 7.0 }
-        );
+        let got = translate_values(&explicit);
+        assert!((got.x - 2.0).abs() < 1e-9);
+        assert!((got.y - 3.0).abs() < 1e-9);
+        assert!((got.z - 4.0).abs() < 1e-9);
+        assert!((got.rx - 5.0).abs() < 1e-6);
+        assert!((got.ry - 6.0).abs() < 1e-6);
+        assert!((got.rz - 7.0).abs() < 1e-6);
     }
 
     #[test]

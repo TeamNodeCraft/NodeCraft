@@ -241,7 +241,10 @@ fn tint_svg(source: &[u8], colour: &str) -> String {
         .unwrap_or_default()
         .replace("#212121", colour)
         .replace("#b4b4b4", colour)
-        .replace("#d8d8dc", colour);
+        .replace("#d8d8dc", colour)
+        .replace("rgb(33,33,33)", colour)
+        .replace("rgb(33, 33, 33)", colour)
+        .replace("currentColor", colour);
     if let Some(svg_start) = svg.find("<svg")
         && let Some(rel_end) = svg[svg_start..].find('>')
     {
@@ -297,5 +300,14 @@ mod tests {
         let tinted = tint_svg(source, "#abcdef");
         assert!(tinted.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"), "{tinted}");
         assert!(tinted.contains("<svg viewBox=\"0 0 24 24\" fill=\"#abcdef\">"), "{tinted}");
+    }
+
+    #[test]
+    fn tint_svg_rewrites_current_color_to_theme_tint() {
+        let source = br#"<svg viewBox="0 0 24 24"><path stroke="currentColor" fill="currentColor" d="M0 0"/></svg>"#;
+        let tinted = tint_svg(source, "#d8d8dc");
+        assert!(!tinted.contains("currentColor"), "{tinted}");
+        assert!(tinted.contains(r##"stroke="#d8d8dc""##), "{tinted}");
+        assert!(tinted.contains(r##"fill="#d8d8dc""##), "{tinted}");
     }
 }

@@ -13,7 +13,7 @@
 //! that would remove every face are all errors before geometry.
 
 use super::{BuiltinNode, NodeView, PartEval};
-use crate::face_ref::{parse_face_references, resolve_face_references};
+use crate::face_ref::resolve_face_references;
 use crate::node_task::ExactNodeTask;
 use crate::{Part, RequestIndex};
 
@@ -55,7 +55,7 @@ impl BuiltinNode for Shell {
         // Parse and resolve every opening before touching geometry. A malformed
         // or unresolvable reference is an error; silently dropping one would
         // turn the requested shell into a closed shell of the wrong shape.
-        let references = parse_face_references(node.values)?;
+        let references = super::merge_face_references(node.values, ctx, solids[0].brep())?;
         let body_faces: Vec<usize> =
             solids.iter().map(|solid| solid.brep().faces().count()).collect();
         let openings = resolve_face_references(&references, &body_faces)?;

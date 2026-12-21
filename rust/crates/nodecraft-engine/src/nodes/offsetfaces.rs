@@ -23,13 +23,16 @@ impl BuiltinNode for OffsetFaces {
         let Some(source) = ctx.input_part(&["shape"])? else {
             return Err("Offset Faces has no shape input".into());
         };
-        let references = parse_face_references(node.values)?;
+        let solids = source.realized_bodies()?;
+        let references = match solids.first() {
+            Some(first) => super::merge_face_references(node.values, ctx, first.brep())?,
+            None => parse_face_references(node.values)?,
+        };
         // No selected faces is a pass-through, not a zero-distance offset.
         if references.is_empty() {
             return Ok((*source).clone());
         }
         let distance = crate::contract_number("offsetfaces", node.values, "distance");
-        let solids = source.realized_bodies()?;
         let body_faces: Vec<usize> =
             solids.iter().map(|solid| solid.brep().faces().count()).collect();
         let openings = resolve_face_references(&references, &body_faces)?;

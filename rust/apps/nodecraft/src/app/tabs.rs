@@ -36,6 +36,7 @@ pub(super) struct DocumentTab {
     pub(super) view_mode: TabViewMode,
     pub(super) node_width: f32,
     pub(super) inspector_width: f32,
+    pub(super) inspector_height: f32,
     pub(super) mesh: Option<Mesh>,
     pub(super) display:
         Option<(std::sync::Arc<nodecraft_display::service::DisplayFrame>, String, bool)>,
@@ -422,6 +423,7 @@ impl NodeCraftApp {
         tab.view = self.viewport.view_snapshot();
         tab.node_width = self.node_editor.panel_width();
         tab.inspector_width = self.inspector_width;
+        tab.inspector_height = self.inspector_height;
     }
 
     /// Open another tab over the same document session, with its own layout,
@@ -450,6 +452,7 @@ impl NodeCraftApp {
             view_mode: source.view_mode,
             node_width: source.node_width,
             inspector_width: source.inspector_width,
+            inspector_height: source.inspector_height,
             mesh: None,
             display: None,
             status: "Duplicated view".to_owned(),
@@ -615,6 +618,16 @@ impl NodeCraftApp {
             (DialogAction::SaveImportCopy { node }, FileDialogResult::Chosen(path)) => {
                 self.request_save_import_copy(&node, &path);
             }
+            (DialogAction::SaveDrawingSvg { svg }, FileDialogResult::Chosen(path)) => {
+                match std::fs::write(&path, svg) {
+                    Ok(()) => {
+                        self.status = format!("Saved 2D Drawing SVG to {}", path.display());
+                    }
+                    Err(err) => {
+                        self.status = format!("Failed to save SVG: {err}");
+                    }
+                }
+            }
             (_, FileDialogResult::Cancelled) => {}
         }
         ctx.request_repaint();
@@ -640,6 +653,7 @@ impl NodeCraftApp {
         let view = tab.view;
         let node_width = tab.node_width;
         let inspector_width = tab.inspector_width;
+        let inspector_height = tab.inspector_height;
         let session_generation = tab.session_generation;
         let definition_view = self
             .tabs
@@ -699,6 +713,7 @@ impl NodeCraftApp {
         if inspector_width > 0.0 {
             self.inspector_width = inspector_width;
         }
+        self.inspector_height = inspector_height;
         self.path = path;
         self.selected_nodes = selected_nodes;
         self.selected_connections = selected_connections;
@@ -1318,6 +1333,7 @@ impl NodeCraftApp {
             view_mode: TabViewMode::Split,
             node_width: 0.0,
             inspector_width: 0.0,
+            inspector_height: 0.0,
             mesh: None,
             display: None,
             status: status.clone(),

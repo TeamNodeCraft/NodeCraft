@@ -37,7 +37,11 @@ impl BuiltinNode for Draft {
         let Some(source) = ctx.input_part(&["shape"])? else {
             return Err("Draft has no shape input".into());
         };
-        let references = parse_face_references(node.values)?;
+        let solids = source.realized_bodies()?;
+        let references = match solids.first() {
+            Some(first) => super::merge_face_references(node.values, ctx, first.brep())?,
+            None => parse_face_references(node.values)?,
+        };
         if references.is_empty() {
             return Ok((*source).clone());
         }
@@ -76,7 +80,6 @@ impl BuiltinNode for Draft {
             pull_and_neutral_plane(&pull_axis, neutral_offset)?
         };
 
-        let solids = source.realized_bodies()?;
         let body_faces: Vec<usize> =
             solids.iter().map(|solid| solid.brep().faces().count()).collect();
         let selections = resolve_face_references(&references, &body_faces)?;

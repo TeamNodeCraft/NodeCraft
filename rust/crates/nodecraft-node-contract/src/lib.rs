@@ -94,8 +94,20 @@ macro_rules! descriptor_with_preview {
 }
 
 static DESCRIPTORS: &[NodeDescriptor] = &[
-    descriptor!("primitive", NO_PORTS, ValueKind::Shape, true, true),
-    descriptor!("solid", NO_PORTS, ValueKind::Shape, true, true),
+    descriptor!(
+        "primitive",
+        &[PortSpec { name: "frame", kind: ValueKind::Plane, required: false }],
+        ValueKind::Shape,
+        true,
+        true
+    ),
+    descriptor!(
+        "solid",
+        &[PortSpec { name: "frame", kind: ValueKind::Plane, required: false }],
+        ValueKind::Shape,
+        true,
+        true
+    ),
     descriptor!("stepimporter", NO_PORTS, ValueKind::Shape, true, true),
     descriptor!(
         "translate",
@@ -121,20 +133,20 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!(
         "boolean",
         &[
-            PortSpec { name: "a", kind: ValueKind::Geometry, required: true },
-            PortSpec { name: "b", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "a", kind: ValueKind::Any, required: true },
+            PortSpec { name: "b", kind: ValueKind::Any, required: false },
         ],
-        ValueKind::Shape,
+        ValueKind::Any,
         true,
         true
     ),
     descriptor!(
         "fuse",
         &[
-            PortSpec { name: "a", kind: ValueKind::Geometry, required: true },
-            PortSpec { name: "b", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "a", kind: ValueKind::Any, required: true },
+            PortSpec { name: "b", kind: ValueKind::Any, required: false },
         ],
-        ValueKind::Shape,
+        ValueKind::Any,
         true,
         true
     ),
@@ -194,6 +206,7 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
             PortSpec { name: "profile", kind: ValueKind::Any, required: true },
             // Older documents connected Extrude through a generic shape port.
             PortSpec { name: "shape", kind: ValueKind::Any, required: false },
+            PortSpec { name: "frame", kind: ValueKind::Plane, required: false },
         ],
         ValueKind::Shape,
         true,
@@ -281,6 +294,270 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true,
         true
     ),
+    descriptor!(
+        "profile2d",
+        &[PortSpec { name: "plane", kind: ValueKind::Plane, required: false }],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "pattern2d",
+        &[
+            PortSpec { name: "boundary", kind: ValueKind::Sketch, required: false },
+            PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
+        ],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "voronoi",
+        &[
+            PortSpec { name: "boundary", kind: ValueKind::Sketch, required: false },
+            PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
+        ],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "offsetcurve",
+        &[PortSpec { name: "profile", kind: ValueKind::Sketch, required: true }],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "measure",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: true }],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "selectbody",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: true }],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "selectfaces",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "selectedges",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "point",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: false }],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "frame",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: false }],
+        ValueKind::Plane,
+        true,
+        true
+    ),
+    descriptor!(
+        "align",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Any, required: true },
+            PortSpec { name: "from", kind: ValueKind::Plane, required: false },
+            PortSpec { name: "to", kind: ValueKind::Plane, required: true },
+        ],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "part",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: true }],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "clearance",
+        &[
+            PortSpec { name: "a", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "b", kind: ValueKind::Geometry, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "joint",
+        &[
+            PortSpec { name: "parent", kind: ValueKind::Any, required: false },
+            PortSpec { name: "child", kind: ValueKind::Any, required: true },
+            PortSpec { name: "parentFrame", kind: ValueKind::Plane, required: false },
+            PortSpec { name: "childFrame", kind: ValueKind::Plane, required: false },
+        ],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "curvepattern",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Any, required: true },
+            PortSpec { name: "path", kind: ValueKind::Sketch, required: true },
+        ],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "pointpattern",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: true }],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "offsetsolid",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "hardware",
+        &[PortSpec { name: "frame", kind: ValueKind::Plane, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "pocket",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "profile", kind: ValueKind::Sketch, required: true },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "rib",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "profile", kind: ValueKind::Sketch, required: true },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "boss",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "frame", kind: ValueKind::Plane, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "gear",
+        &[PortSpec { name: "frame", kind: ValueKind::Plane, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "deform",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "fabrication",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "mate", kind: ValueKind::Geometry, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor_with_preview!("weld", GEOMETRY, ValueKind::Geometry, true, true, "shape", "edges"),
+    descriptor!(
+        "dfmcnc",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "sheetmetal",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "profile", kind: ValueKind::Sketch, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "tubebend",
+        &[PortSpec { name: "path", kind: ValueKind::Sketch, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "cableroute",
+        &[PortSpec { name: "path", kind: ValueKind::Sketch, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "projectcurve",
+        &[
+            PortSpec { name: "curve", kind: ValueKind::Sketch, required: true },
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+        ],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "patch",
+        &[PortSpec { name: "profile", kind: ValueKind::Sketch, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "bom",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "drawing",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
     descriptor!("spline", NO_PORTS, ValueKind::Sketch, true, true),
     descriptor!(
         "helix",
@@ -329,6 +606,7 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true,
         true
     ),
+    descriptor!("vector", NO_PORTS, ValueKind::Empty, true, true),
 ];
 
 // ---------------------------------------------------------------------------
@@ -349,6 +627,9 @@ pub enum FieldKind {
     Text,
     Switch,
     Number { min: Option<f64>, max: Option<f64>, step: f64, kind: NumberKind },
+    Vec2 { step: f64, kind: NumberKind },
+    Vec3 { step: f64, kind: NumberKind },
+    Quat { step: f64 },
     Choice(&'static [(&'static str, &'static str)]),
 }
 
@@ -357,6 +638,9 @@ pub enum FieldDefault {
     Text(&'static str),
     Bool(bool),
     Number(f64),
+    Vec2([f64; 2]),
+    Vec3([f64; 3]),
+    Quat([f64; 4]),
     Choice(&'static str),
 }
 
@@ -420,6 +704,50 @@ const fn field_unitless(
     }
 }
 
+const fn field_vec2(
+    key: &'static str,
+    label: &'static str,
+    default: [f64; 2],
+    step: f64,
+    kind: NumberKind,
+) -> NodeFieldSpec {
+    NodeFieldSpec {
+        key,
+        label,
+        default: FieldDefault::Vec2(default),
+        kind: FieldKind::Vec2 { step, kind },
+    }
+}
+
+const fn field_vec3(
+    key: &'static str,
+    label: &'static str,
+    default: [f64; 3],
+    step: f64,
+    kind: NumberKind,
+) -> NodeFieldSpec {
+    NodeFieldSpec {
+        key,
+        label,
+        default: FieldDefault::Vec3(default),
+        kind: FieldKind::Vec3 { step, kind },
+    }
+}
+
+const fn field_quat(
+    key: &'static str,
+    label: &'static str,
+    default: [f64; 4],
+    step: f64,
+) -> NodeFieldSpec {
+    NodeFieldSpec {
+        key,
+        label,
+        default: FieldDefault::Quat(default),
+        kind: FieldKind::Quat { step },
+    }
+}
+
 const fn field_choice(
     key: &'static str,
     label: &'static str,
@@ -442,12 +770,8 @@ const TRANSLATE_FIELDS: &[NodeFieldSpec] = &[
         "origin",
         &[("origin", "Origin"), ("center", "Body Center"), ("axis", "Axis")],
     ),
-    field_number("x", "Position X", 0.0, None, None, 0.01),
-    field_number("y", "Position Y", 0.0, None, None, 0.01),
-    field_number("z", "Position Z", 0.0, None, None, 0.01),
-    field_angle("rx", "Rotation X°", 0.0, Some(-180.0), Some(180.0), 0.1),
-    field_angle("ry", "Rotation Y°", 0.0, Some(-180.0), Some(180.0), 0.1),
-    field_angle("rz", "Rotation Z°", 0.0, Some(-180.0), Some(180.0), 0.1),
+    field_vec3("pos", "Position", [0.0, 0.0, 0.0], 0.1, NumberKind::Length),
+    field_quat("rot", "Rotation", [0.0, 0.0, 0.0, 1.0], 0.5),
 ];
 
 const BOOLEAN_FIELDS: &[NodeFieldSpec] = &[field_choice(
@@ -464,6 +788,7 @@ const BOOLEAN_FIELDS: &[NodeFieldSpec] = &[field_choice(
 
 const EXTRUDE_FIELDS: &[NodeFieldSpec] = &[
     field_number("amount", "Amount", 10.0, Some(0.0), None, 0.1),
+    field_number("startOffset", "Start offset", 0.0, None, None, 0.1),
     field_choice(
         "operation",
         "Operation",
@@ -545,9 +870,7 @@ const CIRCULAR_PATTERN_FIELDS: &[NodeFieldSpec] = &[
     field_unitless("count", "Count", 6.0, None, None, 1.0),
     field_angle("angle", "Angle°", 360.0, None, None, 1.0),
     field_choice("axis", "Axis", "z", &[("x", "X"), ("y", "Y"), ("z", "Z")]),
-    field_number("centerX", "Center X", 0.0, None, None, 0.01),
-    field_number("centerY", "Center Y", 0.0, None, None, 0.01),
-    field_number("centerZ", "Center Z", 0.0, None, None, 0.01),
+    field_vec3("center", "Center", [0.0, 0.0, 0.0], 0.1, NumberKind::Length),
 ];
 
 const SPLINE_FIELDS: &[NodeFieldSpec] = &[
@@ -596,18 +919,22 @@ pub const PRIMITIVE_TYPES: &[(&str, &str)] = &[
 
 const ANCHOR_FIELD: NodeFieldSpec =
     field_choice("anchor", "Anchor", "center", &[("center", "Center"), ("base", "Base (Z = 0)")]);
+const PRIM_POS_FIELD: NodeFieldSpec =
+    field_vec3("pos", "Position", [0.0, 0.0, 0.0], 0.1, NumberKind::Length);
 
 const BOX_FIELDS: &[NodeFieldSpec] = &[
     field_number("length", "Length", 40.0, Some(0.0), None, 0.1),
     field_number("width", "Width", 40.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 const CYLINDER_FIELDS: &[NodeFieldSpec] = &[
     field_number("radius", "Radius", 20.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 const CONE_FIELDS: &[NodeFieldSpec] = &[
@@ -615,15 +942,17 @@ const CONE_FIELDS: &[NodeFieldSpec] = &[
     field_number("topRadius", "Top radius", 0.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 const SPHERE_FIELDS: &[NodeFieldSpec] =
-    &[field_number("radius", "Radius", 20.0, Some(0.0), None, 0.1), ANCHOR_FIELD];
+    &[field_number("radius", "Radius", 20.0, Some(0.0), None, 0.1), ANCHOR_FIELD, PRIM_POS_FIELD];
 
 const TORUS_FIELDS: &[NodeFieldSpec] = &[
     field_number("majorRadius", "Major radius", 15.0, Some(0.0), None, 0.1),
     field_number("minorRadius", "Minor radius", 5.0, Some(0.0), None, 0.1),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 const WEDGE_FIELDS: &[NodeFieldSpec] = &[
@@ -632,12 +961,14 @@ const WEDGE_FIELDS: &[NodeFieldSpec] = &[
     field_number("height", "Height", 25.0, Some(0.0), None, 0.1),
     field_number("topLength", "Top length", 0.0, Some(0.0), None, 0.1),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 const PYRAMID_FIELDS: &[NodeFieldSpec] = &[
     field_number("length", "Base length", 40.0, Some(0.0), None, 0.1),
     field_number("height", "Height", 40.0, Some(0.0), None, 0.1),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 const PARTIAL_SPHERE_FIELDS: &[NodeFieldSpec] = &[
@@ -645,6 +976,7 @@ const PARTIAL_SPHERE_FIELDS: &[NodeFieldSpec] = &[
     field_angle("startAngle", "Start angle°", 0.0, Some(-180.0), Some(180.0), 1.0),
     field_angle("endAngle", "End angle°", 90.0, Some(-180.0), Some(180.0), 1.0),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 const PARTIAL_TORUS_FIELDS: &[NodeFieldSpec] = &[
@@ -653,6 +985,7 @@ const PARTIAL_TORUS_FIELDS: &[NodeFieldSpec] = &[
     field_angle("startAngle", "Start angle°", 0.0, Some(-180.0), Some(180.0), 1.0),
     field_angle("endAngle", "End angle°", 90.0, Some(-180.0), Some(180.0), 1.0),
     ANCHOR_FIELD,
+    PRIM_POS_FIELD,
 ];
 
 /// Fields for a primitive kind. Unknown kinds fall back to the box so editing a
@@ -675,6 +1008,29 @@ pub fn primitive_fields(kind: &str) -> &'static [NodeFieldSpec] {
 /// Node types with a static contract field table. The table is the one list
 /// [`fields`], the inspector, and the contract-defaults lint read; adding a
 /// field table here makes it visible to all three.
+const PROFILE2D_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "shape",
+        "Shape",
+        "rectangle",
+        &[
+            ("rectangle", "Rectangle"),
+            ("circle", "Circle / Ring"),
+            ("slot", "Slot / Stadium"),
+            ("tapered_slot", "Tapered Link"),
+            ("polygon", "Polygon"),
+        ],
+    ),
+    field_number("width", "Width / Length", 40.0, Some(0.1), None, 0.5),
+    field_number("height", "Height", 20.0, Some(0.1), None, 0.5),
+    field_number("radius", "Radius", 15.0, Some(0.1), None, 0.5),
+    field_number("radiusB", "End radius", 8.0, Some(0.1), None, 0.5),
+    field_number("innerRadius", "Hole radius", 0.0, Some(0.0), None, 0.5),
+    field_number("cornerRadius", "Corner radius", 0.0, Some(0.0), None, 0.5),
+    field_unitless("sides", "Sides", 6.0, Some(3.0), Some(64.0), 1.0),
+    field_vec2("offset", "Center", [0.0, 0.0], 0.5, NumberKind::Length),
+];
+
 const REVOLVE_FIELDS: &[NodeFieldSpec] = &[
     field_angle("angle", "Angle°", 360.0, Some(-360.0), Some(360.0), 1.0),
     field_choice("axis", "Axis", "y", &[("x", "X"), ("y", "Y"), ("z", "Z")]),
@@ -702,12 +1058,8 @@ const PIPE_FIELDS: &[NodeFieldSpec] = &[
 ];
 
 const LINEAR_PATTERN_FIELDS: &[NodeFieldSpec] = &[
-    field_unitless("countX", "Count X", 3.0, Some(1.0), Some(5000.0), 1.0),
-    field_number("spacingX", "Spacing X", 20.0, None, None, 0.5),
-    field_unitless("countY", "Count Y", 1.0, Some(1.0), Some(5000.0), 1.0),
-    field_number("spacingY", "Spacing Y", 20.0, None, None, 0.5),
-    field_unitless("countZ", "Count Z", 1.0, Some(1.0), Some(5000.0), 1.0),
-    field_number("spacingZ", "Spacing Z", 20.0, None, None, 0.5),
+    field_vec3("count", "Count", [3.0, 1.0, 1.0], 1.0, NumberKind::Unitless),
+    field_vec3("spacing", "Spacing", [20.0, 20.0, 20.0], 0.5, NumberKind::Length),
 ];
 
 const SCALE_FIELDS: &[NodeFieldSpec] = &[
@@ -817,6 +1169,21 @@ fn plane_fields(mode: &str) -> &'static [NodeFieldSpec] {
     if mode.eq_ignore_ascii_case("along-path") { PLANE_ALONG_PATH_FIELDS } else { PLANE_FIELDS }
 }
 
+const HOLE_PATTERN_FIELD: NodeFieldSpec = field_choice(
+    "pattern",
+    "Pattern",
+    "single",
+    &[("single", "Single"), ("bolt_circle", "Bolt circle")],
+);
+const HOLE_BOLT_COUNT_FIELD: NodeFieldSpec =
+    field_unitless("boltCount", "Bolt count", 6.0, Some(1.0), Some(128.0), 1.0);
+const HOLE_BOLT_RADIUS_FIELD: NodeFieldSpec =
+    field_number("boltRadius", "Bolt circle radius", 15.0, Some(0.0), None, 0.5);
+const HOLE_START_ANGLE_FIELD: NodeFieldSpec =
+    field_angle("startAngle", "Start angle°", 0.0, Some(-360.0), Some(360.0), 1.0);
+const HOLE_OFFSET_FIELD: NodeFieldSpec =
+    field_vec2("offset", "Offset", [0.0, 0.0], 0.5, NumberKind::Length);
+
 const HOLE_SIMPLE_FIELDS: &[NodeFieldSpec] = &[
     field_choice(
         "holeType",
@@ -828,6 +1195,11 @@ const HOLE_SIMPLE_FIELDS: &[NodeFieldSpec] = &[
     field_switch("throughAll", "Through all", true),
     field_number("depth", "Depth", 10.0, Some(0.2), None, 0.5),
     field_switch("flip", "Flip", false),
+    HOLE_PATTERN_FIELD,
+    HOLE_BOLT_COUNT_FIELD,
+    HOLE_BOLT_RADIUS_FIELD,
+    HOLE_START_ANGLE_FIELD,
+    HOLE_OFFSET_FIELD,
 ];
 
 const HOLE_COUNTERBORE_FIELDS: &[NodeFieldSpec] = &[
@@ -843,6 +1215,11 @@ const HOLE_COUNTERBORE_FIELDS: &[NodeFieldSpec] = &[
     field_switch("throughAll", "Through all", true),
     field_number("depth", "Depth", 10.0, Some(0.2), None, 0.5),
     field_switch("flip", "Flip", false),
+    HOLE_PATTERN_FIELD,
+    HOLE_BOLT_COUNT_FIELD,
+    HOLE_BOLT_RADIUS_FIELD,
+    HOLE_START_ANGLE_FIELD,
+    HOLE_OFFSET_FIELD,
 ];
 
 const HOLE_COUNTERSINK_FIELDS: &[NodeFieldSpec] = &[
@@ -858,6 +1235,11 @@ const HOLE_COUNTERSINK_FIELDS: &[NodeFieldSpec] = &[
     field_switch("throughAll", "Through all", true),
     field_number("depth", "Depth", 10.0, Some(0.2), None, 0.5),
     field_switch("flip", "Flip", false),
+    HOLE_PATTERN_FIELD,
+    HOLE_BOLT_COUNT_FIELD,
+    HOLE_BOLT_RADIUS_FIELD,
+    HOLE_START_ANGLE_FIELD,
+    HOLE_OFFSET_FIELD,
 ];
 
 fn hole_fields(hole_type: &str) -> &'static [NodeFieldSpec] {
@@ -904,6 +1286,622 @@ pub fn look_material_preset(name: &str) -> Option<[f64; 2]> {
     }
 }
 
+const VALUE_LIST_FIELDS: &[NodeFieldSpec] = &[NodeFieldSpec {
+    key: "items",
+    label: "Items (JSON or CSV)",
+    kind: FieldKind::Text,
+    default: FieldDefault::Text("[1, 2, 3]"),
+}];
+
+const RANGE_MODE_CHOICES: &[(&str, &str)] =
+    &[("linspace", "Count (Linspace)"), ("step", "Step"), ("random", "Random")];
+
+const RANGE_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "mode",
+        label: "Mode",
+        kind: FieldKind::Choice(RANGE_MODE_CHOICES),
+        default: FieldDefault::Text("linspace"),
+    },
+    NodeFieldSpec {
+        key: "start",
+        label: "Start",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(0.0),
+    },
+    NodeFieldSpec {
+        key: "end",
+        label: "End",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(100.0),
+    },
+    NodeFieldSpec {
+        key: "n",
+        label: "Count / Step",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(5.0),
+    },
+    NodeFieldSpec {
+        key: "seed",
+        label: "Seed",
+        kind: FieldKind::Number {
+            min: Some(0.0),
+            max: Some(1_000_000.0),
+            step: 1.0,
+            kind: NumberKind::Unitless,
+        },
+        default: FieldDefault::Number(1.0),
+    },
+];
+
+const MATH_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "expression",
+        label: "Formula",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text("a + b"),
+    },
+    NodeFieldSpec {
+        key: "a",
+        label: "a",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(0.0),
+    },
+    NodeFieldSpec {
+        key: "b",
+        label: "b",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(0.0),
+    },
+];
+
+const LIST_OP_MODE_CHOICES: &[(&str, &str)] = &[
+    ("reverse", "Reverse"),
+    ("flatten", "Flatten"),
+    ("graft", "Graft (Wrap)"),
+    ("transpose", "Transpose"),
+    ("sort", "Sort Ascending"),
+    ("sort_desc", "Sort Descending"),
+    ("unique", "Unique"),
+    ("length", "Length"),
+    ("sum", "Sum"),
+    ("min", "Min"),
+    ("max", "Max"),
+    ("average", "Average"),
+];
+
+const LIST_OP_FIELDS: &[NodeFieldSpec] = &[NodeFieldSpec {
+    key: "mode",
+    label: "Operation",
+    kind: FieldKind::Choice(LIST_OP_MODE_CHOICES),
+    default: FieldDefault::Text("reverse"),
+}];
+
+const LIST_STEP_MODE_CHOICES: &[(&str, &str)] = &[
+    ("get", "Get Item"),
+    ("shift", "Shift"),
+    ("chunk", "Chunk"),
+    ("repeat", "Repeat"),
+    ("cull_nth", "Cull Nth"),
+    ("take", "Take"),
+    ("drop", "Drop"),
+];
+
+const LIST_STEP_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "mode",
+        label: "Operation",
+        kind: FieldKind::Choice(LIST_STEP_MODE_CHOICES),
+        default: FieldDefault::Text("get"),
+    },
+    NodeFieldSpec {
+        key: "n",
+        label: "N / Index",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(1.0),
+    },
+];
+
+const LIST_SLICE_MODE_CHOICES: &[(&str, &str)] =
+    &[("count", "Start + Count"), ("end", "Start + End")];
+
+const LIST_SLICE_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "mode",
+        label: "Mode",
+        kind: FieldKind::Choice(LIST_SLICE_MODE_CHOICES),
+        default: FieldDefault::Text("count"),
+    },
+    NodeFieldSpec {
+        key: "start",
+        label: "Start",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(0.0),
+    },
+    NodeFieldSpec {
+        key: "end",
+        label: "Count / End",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(2.0),
+    },
+];
+
+const LIST_COMBINE_MODE_CHOICES: &[(&str, &str)] =
+    &[("join", "Join"), ("zip", "Zip"), ("weave", "Weave"), ("filter", "Filter (Mask)")];
+
+const LIST_COMBINE_FIELDS: &[NodeFieldSpec] = &[NodeFieldSpec {
+    key: "mode",
+    label: "Operation",
+    kind: FieldKind::Choice(LIST_COMBINE_MODE_CHOICES),
+    default: FieldDefault::Text("join"),
+}];
+
+const LIST_DISPATCH_MODE_CHOICES: &[(&str, &str)] =
+    &[("mask", "By Mask"), ("split_at", "Split At Index")];
+
+const LIST_DISPATCH_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "mode",
+        label: "Mode",
+        kind: FieldKind::Choice(LIST_DISPATCH_MODE_CHOICES),
+        default: FieldDefault::Text("mask"),
+    },
+    NodeFieldSpec {
+        key: "index",
+        label: "Split Index",
+        kind: FieldKind::Number { min: None, max: None, step: 1.0, kind: NumberKind::Unitless },
+        default: FieldDefault::Number(1.0),
+    },
+];
+
+const POPULATE_MODE_CHOICES: &[(&str, &str)] = &[
+    ("poisson", "Organic (Poisson)"),
+    ("fibonacci", "Fibonacci Spiral"),
+    ("polar", "Polar Grid"),
+    ("grid", "Rect Grid"),
+];
+
+const POPULATE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "poisson", POPULATE_MODE_CHOICES),
+    field_unitless("count", "Count", 24.0, Some(1.0), Some(500.0), 1.0),
+    field_number("radius", "Fallback radius", 80.0, Some(1.0), Some(5000.0), 1.0),
+    field_unitless("seed", "Seed", 1.0, Some(0.0), Some(1_000_000.0), 1.0),
+];
+
+const PATTERN_2D_MODE_CHOICES: &[(&str, &str)] = &[
+    ("voronoi", "Voronoi"),
+    ("hex", "Hex Grid"),
+    ("tri", "Tri Grid"),
+    ("square", "Square Grid"),
+    ("radial", "Radial Grid"),
+];
+
+const PATTERN_2D_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "voronoi", PATTERN_2D_MODE_CHOICES),
+    field_unitless("count", "Count", 24.0, Some(3.0), Some(300.0), 1.0),
+    field_number("radius", "Fallback radius", 85.0, Some(5.0), Some(5000.0), 1.0),
+    field_number("inset", "Inset", 2.5, Some(0.0), Some(50.0), 0.25),
+    field_number("cornerRadius", "Corner radius", 1.5, Some(0.0), Some(25.0), 0.25),
+    field_unitless("seed", "Seed", 1.0, Some(0.0), Some(1_000_000.0), 1.0),
+];
+
+const OFFSET_CURVE_FIELDS: &[NodeFieldSpec] = &[
+    field_number("distance", "Distance", -2.0, Some(-200.0), Some(200.0), 0.25),
+    field_number("cornerRadius", "Corner radius", 0.0, Some(0.0), Some(50.0), 0.25),
+];
+
+const SKETCH_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("scaleX", "Scale X", 1.0, Some(0.001), None, 0.05),
+    field_unitless("scaleY", "Scale Y", 1.0, Some(0.001), None, 0.05),
+    field_number("offsetX", "Offset X", 0.0, None, None, 0.5),
+    field_number("offsetY", "Offset Y", 0.0, None, None, 0.5),
+];
+
+const MEASURE_FIELDS: &[NodeFieldSpec] =
+    &[field_unitless("density", "Density (g/cm³)", 7.93, Some(0.01), Some(30.0), 0.05)];
+
+const SELECT_BODY_MODE_CHOICES: &[(&str, &str)] = &[
+    ("index", "By Index"),
+    ("largest", "Largest"),
+    ("smallest", "Smallest"),
+    ("topmost", "Topmost (+Z)"),
+    ("bottommost", "Bottommost (-Z)"),
+    ("name", "By Part Name"),
+];
+
+const SELECT_BODY_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "index", SELECT_BODY_MODE_CHOICES),
+    field_unitless("index", "Index", 0.0, Some(0.0), Some(10000.0), 1.0),
+    NodeFieldSpec {
+        key: "matchName",
+        label: "Name",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text(""),
+    },
+];
+
+const SELECT_FACES_MODE_CHOICES: &[(&str, &str)] = &[
+    ("normal", "By Normal"),
+    ("surface", "By Surface Kind"),
+    ("topmost", "Topmost (+Z)"),
+    ("bottommost", "Bottommost (-Z)"),
+    ("largest", "Largest Area"),
+    ("smallest", "Smallest Area"),
+];
+
+const SELECT_AXIS_CHOICES: &[(&str, &str)] = &[
+    ("+z", "+Z (Top)"),
+    ("-z", "-Z (Bottom)"),
+    ("+x", "+X (Right)"),
+    ("-x", "-X (Left)"),
+    ("+y", "+Y (Back)"),
+    ("-y", "-Y (Front)"),
+];
+
+const SELECT_SURFACE_CHOICES: &[(&str, &str)] = &[
+    ("planar", "Planar"),
+    ("cylindrical", "Cylindrical"),
+    ("conical", "Conical"),
+    ("toroidal", "Toroidal"),
+    ("spherical", "Spherical"),
+];
+
+const SELECT_FACES_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "normal", SELECT_FACES_MODE_CHOICES),
+    field_choice("axis", "Axis", "+z", SELECT_AXIS_CHOICES),
+    field_choice("surface", "Surface", "planar", SELECT_SURFACE_CHOICES),
+    field_angle("tolerance", "Tolerance", 15.0, Some(0.1), Some(90.0), 1.0),
+];
+
+const SELECT_EDGES_MODE_CHOICES: &[(&str, &str)] = &[
+    ("all", "All Edges"),
+    ("concave", "Concave (Internal)"),
+    ("convex", "Convex (External)"),
+    ("vertical", "Vertical (Z)"),
+    ("horizontal", "Horizontal (XY)"),
+    ("circular", "Circular"),
+    ("topmost", "Topmost (+Z)"),
+    ("bottommost", "Bottommost (-Z)"),
+];
+
+const SELECT_EDGES_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "concave", SELECT_EDGES_MODE_CHOICES),
+    field_number("minRadius", "Min radius", 0.0, Some(0.0), Some(10000.0), 0.5),
+    field_number("maxRadius", "Max radius", 1000.0, Some(0.0), Some(10000.0), 1.0),
+];
+
+const POINT_MODE_CHOICES: &[(&str, &str)] = &[
+    ("world", "World XYZ"),
+    ("center", "Body Center"),
+    ("top", "Top Center (+Z)"),
+    ("bottom", "Bottom Center (-Z)"),
+    ("minCorner", "Min Corner"),
+    ("maxCorner", "Max Corner"),
+];
+
+const POINT_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "world", POINT_MODE_CHOICES),
+    field_vec3("pos", "Position", [0.0, 0.0, 0.0], 1.0, NumberKind::Length),
+];
+
+const FRAME_MODE_CHOICES: &[(&str, &str)] = &[
+    ("world", "World Frame"),
+    ("center", "Body Center"),
+    ("top", "Top Face (+Z)"),
+    ("bottom", "Bottom Face (-Z)"),
+];
+
+const FRAME_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "world", FRAME_MODE_CHOICES),
+    field_vec3("pos", "Position", [0.0, 0.0, 0.0], 1.0, NumberKind::Length),
+    field_quat("rot", "Rotation", [0.0, 0.0, 0.0, 1.0], 1.0),
+];
+
+const ALIGN_FIELDS: &[NodeFieldSpec] = &[
+    field_vec3("offset", "Offset", [0.0, 0.0, 0.0], 0.5, NumberKind::Length),
+    field_switch("flip", "Flip Z", false),
+];
+
+const PART_MATERIAL_CHOICES: &[(&str, &str)] = &[
+    ("ss304", "304 Stainless (7.93)"),
+    ("ss316", "316L Stainless (8.00)"),
+    ("al6061", "6061-T6 Aluminum (2.70)"),
+    ("al7075", "7075-T6 Aluminum (2.81)"),
+    ("ti6al4v", "Ti-6Al-4V Titanium (4.43)"),
+    ("delrin", "Delrin POM (1.41)"),
+    ("cfrp", "Carbon Fiber (1.60)"),
+    ("custom", "Custom"),
+];
+
+const PART_PROCESS_CHOICES: &[(&str, &str)] = &[
+    ("cnc", "CNC Machined"),
+    ("sheet_metal", "Sheet Metal"),
+    ("tube_bend", "Tube Bent"),
+    ("3d_print", "3D Printed"),
+    ("cots", "COTS Hardware"),
+];
+
+const PART_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "partNumber",
+        label: "Part #",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text("PRT-001"),
+    },
+    NodeFieldSpec {
+        key: "partName",
+        label: "Part Name",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text("Part"),
+    },
+    field_choice("material", "Material", "ss304", PART_MATERIAL_CHOICES),
+    field_choice("process", "Process", "cnc", PART_PROCESS_CHOICES),
+    field_unitless("quantity", "Quantity", 1.0, Some(1.0), Some(10000.0), 1.0),
+];
+
+const CLEARANCE_FIELDS: &[NodeFieldSpec] =
+    &[field_number("minClearance", "Min clearance", 0.2, Some(0.0), Some(100.0), 0.05)];
+
+const JOINT_KIND_CHOICES: &[(&str, &str)] = &[
+    ("revolute", "Revolute"),
+    ("prismatic", "Prismatic"),
+    ("rigid", "Rigid"),
+    ("cylindrical", "Cylindrical"),
+    ("ball", "Ball"),
+];
+
+const JOINT_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("kind", "Kind", "revolute", JOINT_KIND_CHOICES),
+    field_angle("angle", "Angle", 0.0, Some(-360.0), Some(360.0), 1.0),
+    field_number("travel", "Travel", 0.0, Some(-1000.0), Some(1000.0), 1.0),
+    field_unitless("minLimit", "Min limit", -180.0, None, None, 1.0),
+    field_unitless("maxLimit", "Max limit", 180.0, None, None, 1.0),
+];
+
+const CURVE_PATTERN_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("count", "Count", 6.0, Some(2.0), Some(200.0), 1.0),
+    field_switch("alignTangent", "Align tangent", true),
+    field_unitless("start", "Start (0–1)", 0.0, Some(0.0), Some(1.0), 0.05),
+    field_unitless("end", "End (0–1)", 1.0, Some(0.0), Some(1.0), 0.05),
+];
+
+const POINT_PATTERN_FIELDS: &[NodeFieldSpec] =
+    &[field_number("z", "Z offset", 0.0, None, None, 1.0)];
+
+const OFFSET_SOLID_FIELDS: &[NodeFieldSpec] =
+    &[field_number("distance", "Distance", 0.5, Some(-50.0), Some(50.0), 0.1)];
+
+const HARDWARE_KIND_CHOICES: &[(&str, &str)] = &[
+    ("bolt", "SHCS Bolt (ISO 4762)"),
+    ("nut", "Hex Nut (ISO 4032)"),
+    ("washer", "Flat Washer (ISO 7089)"),
+    ("pin", "Dowel Pin (DIN 6325)"),
+    ("bearing", "Ball Bearing"),
+];
+
+const HARDWARE_SIZE_CHOICES: &[(&str, &str)] = &[
+    ("M2", "M2"),
+    ("M2.5", "M2.5"),
+    ("M3", "M3"),
+    ("M4", "M4"),
+    ("M5", "M5"),
+    ("M6", "M6"),
+    ("M8", "M8"),
+    ("M10", "M10"),
+    ("M12", "M12"),
+    ("608", "Bearing 608 (8×22×7)"),
+    ("6804", "Bearing 6804 (20×32×7)"),
+    ("6002", "Bearing 6002 (15×32×9)"),
+];
+
+const HARDWARE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("kind", "Kind", "bolt", HARDWARE_KIND_CHOICES),
+    field_choice("size", "Size", "M4", HARDWARE_SIZE_CHOICES),
+    field_number("length", "Length", 12.0, Some(1.0), Some(200.0), 1.0),
+    field_switch("asCutter", "As clearance cutter", false),
+];
+
+const POCKET_FIELDS: &[NodeFieldSpec] = &[
+    field_number("depth", "Depth", 6.0, Some(0.1), Some(500.0), 0.5),
+    field_number("wall", "Wall inset", 2.0, Some(0.0), Some(100.0), 0.25),
+    field_number("cornerRadius", "Tool radius", 2.0, Some(0.0), Some(50.0), 0.25),
+    field_switch("fromTop", "Cut from top (+Z)", true),
+];
+
+const RIB_FIELDS: &[NodeFieldSpec] = &[
+    field_number("thickness", "Thickness", 2.5, Some(0.2), Some(100.0), 0.25),
+    field_number("height", "Height", 12.0, Some(0.5), Some(500.0), 0.5),
+];
+
+const BOSS_FIELDS: &[NodeFieldSpec] = &[
+    field_number("diameter", "Outer diameter", 10.0, Some(1.0), Some(500.0), 0.5),
+    field_number("innerDiameter", "Bore diameter", 4.2, Some(0.0), Some(490.0), 0.2),
+    field_number("height", "Height", 10.0, Some(0.5), Some(500.0), 0.5),
+    field_number("x", "X", 0.0, None, None, 1.0),
+    field_number("y", "Y", 0.0, None, None, 1.0),
+    field_number("z", "Z", 0.0, None, None, 1.0),
+    field_unitless("gussets", "Gusset ribs", 0.0, Some(0.0), Some(8.0), 1.0),
+];
+
+const DFM_CNC_FIELDS: &[NodeFieldSpec] = &[
+    field_number("minToolRadius", "Min tool radius", 1.5, Some(0.1), Some(25.0), 0.25),
+    field_number("minWall", "Min wall", 1.2, Some(0.1), Some(25.0), 0.1),
+    field_unitless("maxDepthRatio", "Max depth:width", 4.0, Some(1.0), Some(20.0), 0.5),
+];
+
+const SHEET_METAL_MODE_CHOICES: &[(&str, &str)] =
+    &[("base", "Base Plate"), ("flange", "Edge Flange"), ("flat", "Flat Pattern (Unfold)")];
+
+const SHEET_METAL_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "base", SHEET_METAL_MODE_CHOICES),
+    field_number("thickness", "Thickness", 2.0, Some(0.2), Some(20.0), 0.25),
+    field_number("bendRadius", "Bend radius", 2.0, Some(0.2), Some(50.0), 0.25),
+    field_unitless("kFactor", "K-factor", 0.40, Some(0.05), Some(0.95), 0.05),
+    field_number("flangeLength", "Flange length", 25.0, Some(1.0), Some(500.0), 1.0),
+    field_angle("bendAngle", "Bend angle", 90.0, Some(-175.0), Some(175.0), 5.0),
+    field_unitless("edgeIndex", "Edge index", 0.0, Some(0.0), Some(64.0), 1.0),
+];
+
+const TUBE_BEND_FIELDS: &[NodeFieldSpec] = &[
+    field_number("outerDiameter", "Outer diameter", 20.0, Some(2.0), Some(500.0), 1.0),
+    field_number("wallThickness", "Wall thickness", 2.0, Some(0.2), Some(50.0), 0.25),
+    field_number("minBendRadius", "Min bend radius", 30.0, Some(2.0), Some(1000.0), 1.0),
+];
+
+const CABLE_ROUTE_FIELDS: &[NodeFieldSpec] = &[
+    field_number("diameter", "Outer diameter", 6.0, Some(0.5), Some(100.0), 0.5),
+    field_number("minBendRadius", "Min bend radius", 24.0, Some(1.0), Some(500.0), 1.0),
+    field_unitless("slackPercent", "Slack %", 5.0, Some(0.0), Some(50.0), 1.0),
+];
+
+const PROJECT_CURVE_DIR_CHOICES: &[(&str, &str)] =
+    &[("z", "Along Z"), ("x", "Along X"), ("y", "Along Y")];
+
+const PROJECT_CURVE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("direction", "Direction", "z", PROJECT_CURVE_DIR_CHOICES),
+    field_unitless("samples", "Samples", 32.0, Some(4.0), Some(256.0), 4.0),
+];
+
+const PATCH_FIELDS: &[NodeFieldSpec] = &[
+    field_number("bulge", "Bulge height", 0.0, Some(-200.0), Some(200.0), 1.0),
+    field_number("thickness", "Thickness", 0.0, Some(0.0), Some(100.0), 0.5),
+];
+
+const BOM_FORMAT_CHOICES: &[(&str, &str)] = &[("csv", "CSV"), ("json", "JSON")];
+
+const BOM_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("format", "Format", "csv", BOM_FORMAT_CHOICES),
+    NodeFieldSpec {
+        key: "outputFile",
+        label: "File name",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text("bom.csv"),
+    },
+    NodeFieldSpec {
+        key: "outputFolder",
+        label: "Output folder",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text(""),
+    },
+    field_unitless("density", "Default density (kg/m³)", 7850.0, Some(100.0), Some(25000.0), 50.0),
+];
+
+const DRAWING_VIEWS_CHOICES: &[(&str, &str)] = &[
+    ("ortho4", "4-View (Front/Top/Right/Iso)"),
+    ("ortho3", "3-View (Front/Top/Right)"),
+    ("top", "Top View"),
+    ("front", "Front View"),
+];
+
+const DRAWING_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("views", "Views", "ortho4", DRAWING_VIEWS_CHOICES),
+    field_unitless("scale", "Scale", 1.0, Some(0.01), Some(100.0), 0.1),
+    NodeFieldSpec {
+        key: "title",
+        label: "Title",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text("Drawing"),
+    },
+    NodeFieldSpec {
+        key: "outputFile",
+        label: "File name",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text("drawing.svg"),
+    },
+    NodeFieldSpec {
+        key: "outputFolder",
+        label: "Output folder",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text(""),
+    },
+];
+
+const GEAR_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("teeth", "Teeth", 20.0, Some(6.0), Some(200.0), 1.0),
+    field_number("module", "Module", 2.0, Some(0.2), Some(50.0), 0.25),
+    field_angle("pressureAngle", "Pressure angle°", 20.0, Some(10.0), Some(35.0), 0.5),
+    field_number("thickness", "Face width", 10.0, Some(0.5), Some(500.0), 0.5),
+    field_number("boreDiameter", "Bore diameter", 8.0, Some(0.0), Some(500.0), 0.5),
+    field_unitless("profileShift", "Profile shift", 0.0, Some(-1.0), Some(1.0), 0.05),
+];
+
+const DEFORM_MODE_CHOICES: &[(&str, &str)] = &[("bend", "Bend"), ("twist", "Twist")];
+
+const DEFORM_AXIS_CHOICES: &[(&str, &str)] = &[("x", "X"), ("y", "Y"), ("z", "Z")];
+
+const DEFORM_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "bend", DEFORM_MODE_CHOICES),
+    field_angle("angle", "Angle°", 90.0, Some(-720.0), Some(720.0), 5.0),
+    field_number("radius", "Bend radius", 50.0, Some(1.0), Some(10000.0), 1.0),
+    field_choice("axis", "Axis", "z", DEFORM_AXIS_CHOICES),
+];
+
+const FABRICATION_MODE_CHOICES: &[(&str, &str)] =
+    &[("dogbone", "Dogbone"), ("fingerJoint", "Finger Joint")];
+
+const FABRICATION_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "dogbone", FABRICATION_MODE_CHOICES),
+    field_number("toolRadius", "Tool radius", 3.0, Some(0.1), Some(100.0), 0.25),
+    field_number("depth", "Clearance / Gap", 0.0, Some(0.0), Some(500.0), 0.1),
+    field_unitless("fingerCount", "Finger count", 3.0, Some(1.0), Some(64.0), 1.0),
+    field_number("tabWidth", "Edge offset", 0.0, Some(0.0), Some(500.0), 0.5),
+];
+
+const WELD_FIELDS: &[NodeFieldSpec] = &[
+    field_number("leg1", "Leg 1", 5.0, Some(0.1), Some(100.0), 0.5),
+    field_number("leg2", "Leg 2", 5.0, Some(0.1), Some(100.0), 0.5),
+    field_number("crown", "Crown", 0.0, Some(-20.0), Some(20.0), 0.25),
+];
+
+const IK_SOLVER_CHOICES: &[(&str, &str)] = &[
+    ("arm6", "6-DOF Articulated Arm"),
+    ("arm3", "3-DOF Waist + Arm"),
+    ("planar2", "2-Link Planar"),
+];
+
+const IK_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("solver", "Solver", "arm6", IK_SOLVER_CHOICES),
+    field_number("targetX", "Target X", 220.0, None, None, 1.0),
+    field_number("targetY", "Target Y", 40.0, None, None, 1.0),
+    field_number("targetZ", "Target Z", 260.0, None, None, 1.0),
+    field_angle("targetRx", "Target RX", 0.0, Some(-180.0), Some(180.0), 1.0),
+    field_angle("targetRy", "Target RY", 0.0, Some(-180.0), Some(180.0), 1.0),
+    field_angle("targetRz", "Target RZ", 0.0, Some(-180.0), Some(180.0), 1.0),
+    field_number("baseZ", "Base Z", 128.0, Some(0.0), Some(5000.0), 1.0),
+    field_number("link1", "Upper link (L1)", 180.0, Some(1.0), Some(5000.0), 1.0),
+    field_number("link2", "Forearm link (L2)", 150.0, Some(1.0), Some(5000.0), 1.0),
+    field_number("wristLen", "Wrist offset", 72.0, Some(0.0), Some(2000.0), 1.0),
+    field_switch("elbowUp", "Elbow up", true),
+];
+
+const VECTOR_MODE_CHOICES: &[(&str, &str)] = &[
+    ("xyz", "XYZ (Vec3)"),
+    ("xy", "XY (Vec2)"),
+    ("xyzw", "XYZW (Quat)"),
+    ("euler", "Euler° → Quat"),
+    ("axis_angle", "Axis + Angle° → Quat"),
+    ("decompose", "Decompose → X, Y, Z, W"),
+    ("normalize", "Normalize"),
+    ("add", "Add (A + B)"),
+    ("sub", "Subtract (A − B)"),
+    ("scale", "Scale (A × s)"),
+    ("dot", "Dot (A · B)"),
+    ("cross", "Cross (A × B)"),
+    ("length", "Length (|A|)"),
+    ("mul_quat", "Multiply Quat (A ⊗ B)"),
+    ("slerp", "Slerp Quat (A → B, t)"),
+];
+
+const VECTOR_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "xyz", VECTOR_MODE_CHOICES),
+    field_unitless("x", "X", 0.0, None, None, 0.5),
+    field_unitless("y", "Y", 0.0, None, None, 0.5),
+    field_unitless("z", "Z", 0.0, None, None, 0.5),
+    field_unitless("w", "W", 1.0, None, None, 0.1),
+    field_angle("angle", "Angle°", 0.0, Some(-360.0), Some(360.0), 1.0),
+    field_unitless("t", "Factor / t", 0.5, None, None, 0.05),
+];
+
 const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("translate", TRANSLATE_FIELDS),
     ("scale", SCALE_FIELDS),
@@ -930,10 +1928,55 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("linearpattern", LINEAR_PATTERN_FIELDS),
     ("spline", SPLINE_FIELDS),
     ("helix", HELIX_FIELDS),
+    ("sketch", SKETCH_FIELDS),
+    ("pattern2d", PATTERN_2D_FIELDS),
+    ("voronoi", PATTERN_2D_FIELDS),
+    ("offsetcurve", OFFSET_CURVE_FIELDS),
+    ("profile2d", PROFILE2D_FIELDS),
+    ("measure", MEASURE_FIELDS),
+    ("selectbody", SELECT_BODY_FIELDS),
+    ("selectfaces", SELECT_FACES_FIELDS),
+    ("selectedges", SELECT_EDGES_FIELDS),
+    ("point", POINT_FIELDS),
+    ("frame", FRAME_FIELDS),
+    ("align", ALIGN_FIELDS),
+    ("part", PART_FIELDS),
+    ("clearance", CLEARANCE_FIELDS),
+    ("joint", JOINT_FIELDS),
+    ("curvepattern", CURVE_PATTERN_FIELDS),
+    ("pointpattern", POINT_PATTERN_FIELDS),
+    ("offsetsolid", OFFSET_SOLID_FIELDS),
+    ("hardware", HARDWARE_FIELDS),
+    ("pocket", POCKET_FIELDS),
+    ("rib", RIB_FIELDS),
+    ("boss", BOSS_FIELDS),
+    ("gear", GEAR_FIELDS),
+    ("deform", DEFORM_FIELDS),
+    ("fabrication", FABRICATION_FIELDS),
+    ("weld", WELD_FIELDS),
+    ("dfmcnc", DFM_CNC_FIELDS),
+    ("sheetmetal", SHEET_METAL_FIELDS),
+    ("tubebend", TUBE_BEND_FIELDS),
+    ("cableroute", CABLE_ROUTE_FIELDS),
+    ("projectcurve", PROJECT_CURVE_FIELDS),
+    ("patch", PATCH_FIELDS),
+    ("bom", BOM_FIELDS),
+    ("drawing", DRAWING_FIELDS),
+    ("ik", IK_FIELDS),
     ("stepimporter", STEP_IMPORTER_FIELDS),
     ("axis", AXIS_FIELDS),
     ("plane", PLANE_FIELDS),
     ("look", LOOK_FIELDS),
+    ("valuelist", VALUE_LIST_FIELDS),
+    ("range", RANGE_FIELDS),
+    ("populate", POPULATE_FIELDS),
+    ("math", MATH_FIELDS),
+    ("listop", LIST_OP_FIELDS),
+    ("liststep", LIST_STEP_FIELDS),
+    ("listslice", LIST_SLICE_FIELDS),
+    ("listcombine", LIST_COMBINE_FIELDS),
+    ("listdispatch", LIST_DISPATCH_FIELDS),
+    ("vector", VECTOR_FIELDS),
 ];
 
 /// Neutral field metadata for node types with static inspector fields.
@@ -974,7 +2017,56 @@ pub fn field_keys() -> Vec<&'static str> {
 pub enum FieldValue<'a> {
     Bool(bool),
     Number(f64),
+    Vec2([f64; 2]),
+    Vec3([f64; 3]),
+    Quat([f64; 4]),
     Text(Cow<'a, str>),
+}
+
+/// Convert intrinsic XYZ Euler angles (degrees) to a unit quaternion `[x, y, z, w]`.
+///
+/// Matches `Affine3::from_rotation([rx, ry, rz])` (`Rz * Ry * Rx`).
+#[must_use]
+pub fn euler_deg_to_quat(euler_deg: [f64; 3]) -> [f64; 4] {
+    let (sx, cx) = (euler_deg[0].to_radians() * 0.5).sin_cos();
+    let (sy, cy) = (euler_deg[1].to_radians() * 0.5).sin_cos();
+    let (sz, cz) = (euler_deg[2].to_radians() * 0.5).sin_cos();
+    // q = qz * qy * qx
+    let x = sx * cy * cz - cx * sy * sz;
+    let y = cx * sy * cz + sx * cy * sz;
+    let z = cx * cy * sz - sx * sy * cz;
+    let w = cx * cy * cz + sx * sy * sz;
+    normalize_quat([x, y, z, w])
+}
+
+/// Convert a unit quaternion `[x, y, z, w]` to XYZ Euler angles in degrees
+/// matching `Affine3::from_rotation([rx, ry, rz])` (`Rz * Ry * Rx`).
+#[must_use]
+pub fn quat_to_euler_deg(q: [f64; 4]) -> [f64; 3] {
+    let [x, y, z, w] = normalize_quat(q);
+    let sinr_cosp = 2.0 * (w * x + y * z);
+    let cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+    let rx = sinr_cosp.atan2(cosr_cosp).to_degrees();
+
+    let sinp = (2.0 * (w * y - z * x)).clamp(-1.0, 1.0);
+    let ry = sinp.asin().to_degrees();
+
+    let siny_cosp = 2.0 * (w * z + x * y);
+    let cosy_cosp = 1.0 - 2.0 * (y * y + z * z);
+    let rz = siny_cosp.atan2(cosy_cosp).to_degrees();
+    [rx, ry, rz]
+}
+
+/// Normalize a quaternion `[x, y, z, w]`, falling back to identity `[0, 0, 0, 1]`
+/// if near-zero or non-finite.
+#[must_use]
+pub fn normalize_quat(q: [f64; 4]) -> [f64; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if !len.is_finite() || len < 1.0e-12 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    }
 }
 
 impl NodeFieldSpec {
@@ -987,6 +2079,9 @@ impl NodeFieldSpec {
             }
             FieldDefault::Bool(value) => FieldValue::Bool(value),
             FieldDefault::Number(value) => FieldValue::Number(value),
+            FieldDefault::Vec2(value) => FieldValue::Vec2(value),
+            FieldDefault::Vec3(value) => FieldValue::Vec3(value),
+            FieldDefault::Quat(value) => FieldValue::Quat(value),
         }
     }
 
@@ -1000,6 +2095,9 @@ impl NodeFieldSpec {
             }
             FieldDefault::Bool(value) => serde_json::Value::Bool(value),
             FieldDefault::Number(value) => serde_json::Value::from(value),
+            FieldDefault::Vec2(value) => serde_json::json!(value),
+            FieldDefault::Vec3(value) => serde_json::json!(value),
+            FieldDefault::Quat(value) => serde_json::json!(value),
         }
     }
 }
@@ -1071,7 +2169,7 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
         "sweep" => &["endScale", "twist"],
         "loft" | "surfaceloft" => &["ruled", "closed"],
         "helix" => &["radius", "height", "turns"],
-        "translate" => &["x", "y", "z", "rz"],
+        "translate" => &["pos", "rot"],
         "scale" => &["scale"],
         "mirror" => &["plane", "combine"],
         "boolean" | "fuse" => &["mode"],
@@ -1084,6 +2182,35 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
         "thicken" => &["thickness"],
         "plane" => &["distance", "angle"],
         "axis" => &["offsetX", "offsetY", "offsetZ"],
+        "math" => &["expression"],
+        "range" => &["mode", "start", "end", "n"],
+        "populate" => &["mode", "count", "radius", "seed"],
+        "pattern2d" | "voronoi" => &["mode", "count", "inset", "cornerRadius"],
+        "offsetcurve" => &["distance", "cornerRadius"],
+        "profile2d" => &["shape", "width", "height", "radius", "innerRadius", "cornerRadius"],
+        "sketch" => &["scaleX", "scaleY", "offsetX", "offsetY"],
+        "measure" => &["density"],
+        "selectbody" => &["mode", "index"],
+        "selectfaces" => &["mode", "axis", "surface"],
+        "selectedges" => &["mode", "minRadius", "maxRadius"],
+        "point" => &["mode", "pos"],
+        "frame" => &["mode", "pos", "rot"],
+        "align" => &["offset", "flip"],
+        "part" => &["partNumber", "partName", "material", "process"],
+        "clearance" => &["minClearance"],
+        "joint" => &["kind", "angle", "travel"],
+        "curvepattern" => &["count", "alignTangent"],
+        "pointpattern" => &["z"],
+        "offsetsolid" => &["distance"],
+        "hardware" => &["kind", "size", "length", "asCutter"],
+        "pocket" => &["depth", "wall", "cornerRadius"],
+        "rib" => &["thickness", "height"],
+        "boss" => &["diameter", "innerDiameter", "height", "gussets"],
+        "gear" => &["teeth", "module", "thickness", "boreDiameter"],
+        "deform" => &["mode", "angle", "radius", "axis"],
+        "fabrication" => &["mode", "toolRadius", "fingerCount"],
+        "weld" => &["leg1", "leg2", "crown"],
+        "dfmcnc" => &["minToolRadius", "minWall"],
         _ => &[],
     }
 }
@@ -1116,6 +2243,43 @@ fn legacy_field_keys(node_type: &str, key: &str) -> &'static [&'static str] {
     }
 }
 
+/// Legacy scalar component keys that older documents stored in place of a
+/// composite `Vec2`/`Vec3`/`Quat` contract field. Shared by `resolve_field`
+/// and `contract_warnings` so every reader migrates identically.
+fn legacy_composite_keys(node_type: &str, key: &str) -> &'static [&'static str] {
+    match (node_type, key) {
+        ("translate" | "frame" | "primitive" | "solid" | "point", "pos") => &["x", "y", "z"],
+        ("translate" | "frame", "rot") => &["rx", "ry", "rz"],
+        ("linearpattern", "count") => &["countX", "countY", "countZ"],
+        ("linearpattern", "spacing") => &["spacingX", "spacingY", "spacingZ"],
+        ("hole" | "profile2d", "offset") => &["x", "y"],
+        ("align", "offset") => &["offsetX", "offsetY", "offsetZ"],
+        ("circularpattern", "center") => &["centerX", "centerY", "centerZ"],
+        _ => &[],
+    }
+}
+
+fn parse_num_array(raw: &serde_json::Value, n: usize) -> Option<Vec<f64>> {
+    if let Some(arr) = raw.as_array() {
+        let nums: Vec<f64> = arr.iter().filter_map(serde_json::Value::as_f64).collect();
+        if nums.len() == n {
+            return Some(nums);
+        }
+    }
+    if let Some(obj) = raw.as_object() {
+        let keys = ["x", "y", "z", "w"];
+        let nums: Vec<f64> = keys
+            .iter()
+            .take(n)
+            .filter_map(|k| obj.get(*k).and_then(serde_json::Value::as_f64))
+            .collect();
+        if nums.len() == n {
+            return Some(nums);
+        }
+    }
+    None
+}
+
 fn parse_field_value<'a>(
     spec: &NodeFieldSpec,
     raw: &'a serde_json::Value,
@@ -1131,6 +2295,34 @@ fn parse_field_value<'a>(
             _ => None,
         },
         FieldDefault::Number(_) => raw.as_f64().map(FieldValue::Number),
+        FieldDefault::Vec2(_) => {
+            if let Some(v) = parse_num_array(raw, 2) {
+                Some(FieldValue::Vec2([v[0], v[1]]))
+            } else if let Some(v) = parse_num_array(raw, 3) {
+                Some(FieldValue::Vec2([v[0], v[1]]))
+            } else {
+                raw.as_f64().map(|s| FieldValue::Vec2([s, s]))
+            }
+        }
+        FieldDefault::Vec3(_) => {
+            if let Some(v) = parse_num_array(raw, 3) {
+                Some(FieldValue::Vec3([v[0], v[1], v[2]]))
+            } else if let Some(v) = parse_num_array(raw, 2) {
+                Some(FieldValue::Vec3([v[0], v[1], 0.0]))
+            } else {
+                raw.as_f64().map(|s| FieldValue::Vec3([s, s, s]))
+            }
+        }
+        FieldDefault::Quat(_) => {
+            if let Some(v) = parse_num_array(raw, 4) {
+                Some(FieldValue::Quat(normalize_quat([v[0], v[1], v[2], v[3]])))
+            } else if let Some(v) = parse_num_array(raw, 3) {
+                // Accept 3-element Euler XYZ degrees seamlessly on quaternion ports.
+                Some(FieldValue::Quat(euler_deg_to_quat([v[0], v[1], v[2]])))
+            } else {
+                None
+            }
+        }
         FieldDefault::Text(_) | FieldDefault::Choice(_) => {
             raw.as_str().map(|value| FieldValue::Text(Cow::Borrowed(value)))
         }
@@ -1142,12 +2334,9 @@ fn parse_field_value<'a>(
 /// This is the single read-time default path for node fields. A missing key
 /// (or a value in an encoding this contract cannot interpret) resolves to the
 /// contract default; a stored value always wins over it. Legacy boolean `mode:
-/// "join"` and the Boolean `operation`/`op` aliases are accepted here too.
-///
-/// Defaults are resolved here and are not injected into a node's stored
-/// `values`. That keeps old documents (and their content hashes) unchanged,
-/// while evaluating exactly what the inspector displays. A saved mirror without
-/// `combine` therefore now combines, matching the inspector's Combine switch.
+/// "join"`, Boolean `operation`/`op` aliases, and legacy scalar triplets/pairs
+/// (`x`/`y`/`z`, `rx`/`ry`/`rz`, `countX`/`Y`/`Z`, `spacingX`/`Y`/`Z`,
+/// `offsetX`/`Y`/`Z`, `centerX`/`Y`/`Z`) are accepted here too.
 #[must_use]
 pub fn resolve_field<'a>(
     node_type: &str,
@@ -1163,6 +2352,48 @@ pub fn resolve_field<'a>(
     {
         return Some(value);
     }
+    // Legacy scalar component fallback for composite Vec2/Vec3/Quat fields.
+    let legacy_parts = legacy_composite_keys(node_type, key);
+    if !legacy_parts.is_empty() && legacy_parts.iter().any(|k| values.get(*k).is_some()) {
+        match spec.default {
+            FieldDefault::Vec2(def) if legacy_parts.len() == 2 => {
+                let x = values
+                    .get(legacy_parts[0])
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(def[0]);
+                let y = values
+                    .get(legacy_parts[1])
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(def[1]);
+                return Some(FieldValue::Vec2([x, y]));
+            }
+            FieldDefault::Vec3(def) if legacy_parts.len() == 3 => {
+                let x = values
+                    .get(legacy_parts[0])
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(def[0]);
+                let y = values
+                    .get(legacy_parts[1])
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(def[1]);
+                let z = values
+                    .get(legacy_parts[2])
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(def[2]);
+                return Some(FieldValue::Vec3([x, y, z]));
+            }
+            FieldDefault::Quat(_) if legacy_parts.len() == 3 => {
+                let rx =
+                    values.get(legacy_parts[0]).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let ry =
+                    values.get(legacy_parts[1]).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                let rz =
+                    values.get(legacy_parts[2]).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                return Some(FieldValue::Quat(euler_deg_to_quat([rx, ry, rz])));
+            }
+            _ => {}
+        }
+    }
     // A missing Combine field on an old document may still say "join" through
     // the former shared mode key.
     if matches!(spec.default, FieldDefault::Bool(_))
@@ -1172,6 +2403,33 @@ pub fn resolve_field<'a>(
         return Some(FieldValue::Bool(true));
     }
     Some(spec.default_value())
+}
+
+/// Resolve a contract `Vec2` (`[x, y]`).
+#[must_use]
+pub fn resolve_vec2(node_type: &str, values: &serde_json::Value, key: &str) -> Option<[f64; 2]> {
+    match resolve_field(node_type, values, key)? {
+        FieldValue::Vec2(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// Resolve a contract `Vec3` (`[x, y, z]`).
+#[must_use]
+pub fn resolve_vec3(node_type: &str, values: &serde_json::Value, key: &str) -> Option<[f64; 3]> {
+    match resolve_field(node_type, values, key)? {
+        FieldValue::Vec3(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// Resolve a contract `Quat` (`[x, y, z, w]`).
+#[must_use]
+pub fn resolve_quat(node_type: &str, values: &serde_json::Value, key: &str) -> Option<[f64; 4]> {
+    match resolve_field(node_type, values, key)? {
+        FieldValue::Quat(value) => Some(value),
+        _ => None,
+    }
 }
 
 /// Resolve a contract switch.
@@ -1331,6 +2589,39 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "stepimporter",
     "extrude",
     "sketch",
+    "pattern2d",
+    "voronoi",
+    "offsetcurve",
+    "profile2d",
+    "measure",
+    "selectbody",
+    "selectfaces",
+    "selectedges",
+    "point",
+    "frame",
+    "align",
+    "part",
+    "clearance",
+    "joint",
+    "curvepattern",
+    "pointpattern",
+    "offsetsolid",
+    "hardware",
+    "pocket",
+    "rib",
+    "boss",
+    "gear",
+    "deform",
+    "fabrication",
+    "weld",
+    "dfmcnc",
+    "sheetmetal",
+    "tubebend",
+    "cableroute",
+    "projectcurve",
+    "patch",
+    "bom",
+    "drawing",
     "spline",
     "helix",
     "axis",
@@ -1425,6 +2716,48 @@ pub fn is_reserved_script_field(key: &str) -> bool {
 #[must_use]
 pub fn is_script_node(node_type: &str) -> bool {
     node_type == "script"
+}
+
+/// Whether `node_type` is the named `parameters` table node.
+#[must_use]
+pub fn is_parameters_node(node_type: &str) -> bool {
+    node_type == "parameters"
+}
+
+/// Whether `node_type` is a lightweight `Maths & List` (`f(x)`) dataflow node.
+#[must_use]
+pub fn is_data_node(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "parameters"
+            | "valuelist"
+            | "range"
+            | "populate"
+            | "math"
+            | "listop"
+            | "liststep"
+            | "listslice"
+            | "listcombine"
+            | "listdispatch"
+            | "vector"
+            | "ik"
+    )
+}
+
+/// Whether `node_type` opts into the 3D viewport breakpoint (eye) control.
+#[must_use]
+pub fn supports_viewer_breakpoint(node_type: &str) -> bool {
+    !is_data_node(node_type)
+}
+
+/// Whether `node_type` opts into the suppress / bypass (power) control.
+///
+/// Dataflow transforms and `math` support bypass (passing their primary input
+/// through unchanged); pure data generators (`parameters`, `valuelist`, `range`,
+/// `populate`) do not.
+#[must_use]
+pub fn supports_suppress(node_type: &str) -> bool {
+    !matches!(node_type, "parameters" | "valuelist" | "range" | "populate")
 }
 
 /// Parse `values[field]` (`"inputs"` or `"outputs"`) into deduplicated,
@@ -1555,6 +2888,12 @@ const SELECTION_SPECS: &[SelectionSpec] = &[
     },
     SelectionSpec {
         node_type: "fillet",
+        field: "edges",
+        kind: SelectionKind::Edge,
+        ui: Some(EDGE_SELECTION_UI),
+    },
+    SelectionSpec {
+        node_type: "weld",
         field: "edges",
         kind: SelectionKind::Edge,
         ui: Some(EDGE_SELECTION_UI),
@@ -1704,6 +3043,144 @@ impl fmt::Display for ContractError {
 
 impl std::error::Error for ContractError {}
 
+/// Validate a node's stored field keys and incoming connection port names
+/// against the node contract, returning human-readable warnings for any
+/// unrecognized field key or undeclared input port.
+#[must_use]
+pub fn contract_warnings(
+    node_type: &str,
+    values: &serde_json::Value,
+    incoming_ports: &[&str],
+) -> Vec<String> {
+    if matches!(
+        node_type,
+        "script"
+            | "group"
+            | "graph"
+            | "groupinput"
+            | "groupoutput"
+            | "parameters"
+            | "math"
+            | "valuelist"
+            | "exporter"
+            | "linkedpart"
+            | "time"
+            | "sceneTransform"
+            | "solid"
+            | "combine"
+    ) {
+        return Vec::new();
+    }
+
+    let mut warnings = Vec::new();
+    let specs = fields_for(node_type, values);
+
+    // 1. Validate incoming connection port names against declared descriptor
+    //    inputs, contract fields, metadata ports, and topology selection slots.
+    if !incoming_ports.is_empty() {
+        let mut allowed: Vec<&str> = Vec::new();
+        if let Some(desc) = descriptor(node_type) {
+            for port in desc.inputs {
+                if !allowed.contains(&port.name) {
+                    allowed.push(port.name);
+                }
+            }
+        }
+        for spec in specs {
+            if !allowed.contains(&spec.key) {
+                allowed.push(spec.key);
+            }
+            for &legacy in legacy_composite_keys(node_type, spec.key) {
+                if !allowed.contains(&legacy) {
+                    allowed.push(legacy);
+                }
+            }
+        }
+        if let Some(meta) = metadata::metadata(node_type)
+            && let Some(ports) = meta.input_ports
+        {
+            for &port in ports {
+                if !allowed.contains(&port) {
+                    allowed.push(port);
+                }
+            }
+        }
+        if let Some(sel) = selection_spec_for(node_type, values)
+            && !allowed.contains(&sel.field)
+        {
+            allowed.push(sel.field);
+        }
+        if !allowed.is_empty() {
+            for &port in incoming_ports {
+                if !allowed.contains(&port) {
+                    warnings.push(format!(
+                        "connection targets unknown input port {port:?} on {node_type} (expected one of: {})",
+                        allowed.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+
+    // 2. Validate stored field keys against the node's contract field table
+    //    (ignoring standard non-field metadata/geometry keys).
+    if let Some(obj) = values.as_object()
+        && (!specs.is_empty() || node_type == "primitive")
+    {
+        for key in obj.keys() {
+            let known_spec = specs.iter().any(|spec| {
+                spec.key == key
+                    || legacy_composite_keys(node_type, spec.key).contains(&key.as_str())
+            });
+            let known_meta = matches!(
+                key.as_str(),
+                "name"
+                    | "primitiveType"
+                    | "sketch"
+                    | "edges"
+                    | "faces"
+                    | "points"
+                    | "mode"
+                    | "color"
+                    | "layer"
+                    | "path"
+                    | "fileName"
+                    | "directory"
+                    | "unit"
+                    | "productName"
+                    | "schema"
+                    | "author"
+                    | "organization"
+                    | "heal"
+                    | "overwrite"
+                    | "entries"
+                    | "meta"
+                    | "outputs"
+                    | "inputs"
+                    | "controls"
+                    | "code"
+                    | "language"
+                    | "flip"
+                    | "operation"
+                    | "direction"
+                    | "axis"
+                    | "plane"
+                    | "holeType"
+                    | "angles"
+                    | "smooth"
+                    | "preview"
+            );
+            if !known_spec && !known_meta {
+                warnings.push(format!(
+                    "unknown field {key:?} on {node_type} (ignored; using contract default)"
+                ));
+            }
+        }
+    }
+
+    warnings
+}
+
 /// Validate port names and value kinds. Connectivity requirements are checked by
 /// the evaluator, not here, because partial documents are valid while editing.
 pub fn validate_connections(
@@ -1809,6 +3286,9 @@ mod tests {
             "scatter",
             "circularpattern",
             "sketch",
+            "voronoi",
+            "offsetcurve",
+            "profile2d",
             "spline",
             "helix",
             "exporter",
@@ -2038,6 +3518,11 @@ mod capability_tests {
             "circularpattern",
             "spline",
             "helix",
+            "sketch",
+            "voronoi",
+            "offsetcurve",
+            "profile2d",
+            "populate",
             "stepimporter",
         ] {
             let fields =
@@ -2092,6 +3577,15 @@ mod capability_tests {
                     FieldDefault::Number(value) => {
                         assert_eq!(resolve_number(node_type, base, spec.key), Some(value));
                     }
+                    FieldDefault::Vec2(value) => {
+                        assert_eq!(resolve_vec2(node_type, base, spec.key), Some(value));
+                    }
+                    FieldDefault::Vec3(value) => {
+                        assert_eq!(resolve_vec3(node_type, base, spec.key), Some(value));
+                    }
+                    FieldDefault::Quat(value) => {
+                        assert_eq!(resolve_quat(node_type, base, spec.key), Some(value));
+                    }
                     FieldDefault::Text(value) | FieldDefault::Choice(value) => {
                         assert_eq!(resolve_text(node_type, base, spec.key).as_deref(), Some(value));
                         assert_eq!(
@@ -2119,6 +3613,11 @@ mod capability_tests {
             "circularpattern",
             "spline",
             "helix",
+            "sketch",
+            "voronoi",
+            "offsetcurve",
+            "profile2d",
+            "populate",
             "stepimporter",
         ] {
             let base = serde_json::json!({});
@@ -2168,32 +3667,49 @@ mod capability_tests {
     }
 
     /// A Circular Pattern's fields resolve to the inspector defaults even when
-    /// an older document stored none of them.
+    /// an older document stored none of them (or stored legacy `centerX/Y/Z`).
     #[test]
     fn circular_pattern_defaults_match_the_inspector() {
         let values = serde_json::json!({});
         assert_eq!(resolve_number("circularpattern", &values, "count"), Some(6.0));
         assert_eq!(resolve_number("circularpattern", &values, "angle"), Some(360.0));
         assert_eq!(resolve_choice("circularpattern", &values, "axis").as_deref(), Some("z"));
-        for key in ["centerX", "centerY", "centerZ"] {
-            assert_eq!(
-                resolve_number("circularpattern", &values, key),
-                Some(0.0),
-                "circularpattern.{key}",
-            );
-        }
-        let explicit = serde_json::json!({
+        assert_eq!(resolve_vec3("circularpattern", &values, "center"), Some([0.0, 0.0, 0.0]));
+
+        let legacy = serde_json::json!({
             "count": 6.0, "angle": 360.0, "axis": "z",
-            "centerX": 0.0, "centerY": 0.0, "centerZ": 0.0,
+            "centerX": 5.0, "centerY": -3.0, "centerZ": 2.0,
         });
-        for key in ["count", "angle", "centerX", "centerY", "centerZ"] {
-            assert_eq!(
-                resolve_number("circularpattern", &explicit, key),
-                resolve_number("circularpattern", &values, key),
-                "circularpattern.{key} explicit default",
-            );
-        }
-        assert_eq!(resolve_choice("circularpattern", &explicit, "axis").as_deref(), Some("z"));
+        assert_eq!(resolve_vec3("circularpattern", &legacy, "center"), Some([5.0, -3.0, 2.0]));
+        assert!(contract_warnings("circularpattern", &legacy, &[]).is_empty());
+
+        let composite = serde_json::json!({
+            "count": 6.0, "angle": 360.0, "axis": "z",
+            "center": [5.0, -3.0, 2.0],
+        });
+        assert_eq!(resolve_vec3("circularpattern", &composite, "center"), Some([5.0, -3.0, 2.0]));
+        assert_eq!(resolve_choice("circularpattern", &composite, "axis").as_deref(), Some("z"));
+    }
+
+    #[test]
+    fn composite_vec2_vec3_quat_and_legacy_fallback_resolve_identically() {
+        let legacy_t = serde_json::json!({"x": 10.0, "y": -5.0, "z": 22.0, "rz": 90.0});
+        assert_eq!(resolve_vec3("translate", &legacy_t, "pos"), Some([10.0, -5.0, 22.0]));
+        let q = resolve_quat("translate", &legacy_t, "rot").expect("rot");
+        let euler = quat_to_euler_deg(q);
+        assert!((euler[2] - 90.0).abs() < 1e-6, "euler={euler:?}");
+        assert!(contract_warnings("translate", &legacy_t, &["x", "rz"]).is_empty());
+
+        let quat_t = serde_json::json!({"pos": [10.0, -5.0, 22.0], "rot": q});
+        assert_eq!(resolve_vec3("translate", &quat_t, "pos"), Some([10.0, -5.0, 22.0]));
+        assert_eq!(resolve_quat("translate", &quat_t, "rot"), Some(q));
+
+        let legacy_lp = serde_json::json!({"countX": 4.0, "countY": 2.0, "spacingX": 15.0});
+        assert_eq!(resolve_vec3("linearpattern", &legacy_lp, "count"), Some([4.0, 2.0, 1.0]));
+        assert_eq!(resolve_vec3("linearpattern", &legacy_lp, "spacing"), Some([15.0, 20.0, 20.0]));
+
+        let legacy_hole = serde_json::json!({"x": 3.5, "y": -1.5});
+        assert_eq!(resolve_vec2("hole", &legacy_hole, "offset"), Some([3.5, -1.5]));
     }
 
     #[test]
@@ -2389,5 +3905,166 @@ mod capability_tests {
             parse_script_ports(&serde_json::json!({"outputs": ["out_a", "out_b"]}), "outputs"),
             vec!["out_a", "out_b"]
         );
+    }
+
+    #[test]
+    fn populate_voronoi_offsetcurve_and_sketch_contracts_are_registered() {
+        // populate is a pure data generator node (like range)
+        assert!(is_data_node("populate"));
+        assert!(!supports_viewer_breakpoint("populate"));
+        assert!(!supports_suppress("populate"));
+        assert!(descriptor("populate").is_none());
+        assert!(!part_display_supported("populate"));
+        assert_eq!(
+            quick_field_keys("populate", &serde_json::json!({})),
+            &["mode", "count", "radius", "seed"]
+        );
+        assert_eq!(resolve_choice_value("populate", &serde_json::json!({}), "mode"), Ok("poisson"));
+        assert_eq!(resolve_number("populate", &serde_json::json!({}), "count"), Some(24.0));
+        assert_eq!(resolve_number("populate", &serde_json::json!({}), "radius"), Some(80.0));
+        assert_eq!(resolve_number("populate", &serde_json::json!({}), "seed"), Some(1.0));
+
+        // pattern2d (and legacy voronoi alias) outputs a Sketch profile and accepts
+        // optional boundary Sketch + plane
+        for ty in ["pattern2d", "voronoi"] {
+            assert!(!is_data_node(ty));
+            assert!(supports_viewer_breakpoint(ty));
+            assert!(supports_suppress(ty));
+            assert!(part_display_supported(ty));
+            assert!(!overlay_only(ty));
+            let desc = descriptor(ty).expect("pattern2d descriptor");
+            assert_eq!(desc.output, ValueKind::Sketch);
+            assert_eq!(
+                desc.inputs,
+                &[
+                    PortSpec { name: "boundary", kind: ValueKind::Sketch, required: false },
+                    PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
+                ]
+            );
+            assert_eq!(
+                quick_field_keys(ty, &serde_json::json!({})),
+                &["mode", "count", "inset", "cornerRadius"]
+            );
+            assert_eq!(resolve_choice_value(ty, &serde_json::json!({}), "mode"), Ok("voronoi"));
+            assert_eq!(resolve_number(ty, &serde_json::json!({}), "inset"), Some(2.5));
+            assert_eq!(resolve_number(ty, &serde_json::json!({}), "cornerRadius"), Some(1.5));
+        }
+
+        // offsetcurve takes a required Sketch profile and outputs a Sketch profile
+        assert!(!is_data_node("offsetcurve"));
+        assert!(supports_viewer_breakpoint("offsetcurve"));
+        assert!(supports_suppress("offsetcurve"));
+        assert!(part_display_supported("offsetcurve"));
+        assert!(!overlay_only("offsetcurve"));
+        let offset_desc = descriptor("offsetcurve").expect("offsetcurve descriptor");
+        assert_eq!(offset_desc.output, ValueKind::Sketch);
+        assert_eq!(
+            offset_desc.inputs,
+            &[PortSpec { name: "profile", kind: ValueKind::Sketch, required: true }]
+        );
+        assert_eq!(
+            quick_field_keys("offsetcurve", &serde_json::json!({})),
+            &["distance", "cornerRadius"]
+        );
+        assert_eq!(resolve_number("offsetcurve", &serde_json::json!({}), "distance"), Some(-2.0));
+        assert_eq!(
+            resolve_number("offsetcurve", &serde_json::json!({}), "cornerRadius"),
+            Some(0.0)
+        );
+
+        // sketch keeps plane descriptor while exposing optional scale/offset defaults
+        let sketch_desc = descriptor("sketch").expect("sketch descriptor");
+        assert_eq!(
+            sketch_desc.inputs,
+            &[PortSpec { name: "plane", kind: ValueKind::Plane, required: false }]
+        );
+        assert_eq!(resolve_number("sketch", &serde_json::json!({}), "scaleX"), Some(1.0));
+        assert_eq!(resolve_number("sketch", &serde_json::json!({}), "scaleY"), Some(1.0));
+        assert_eq!(resolve_number("sketch", &serde_json::json!({}), "offsetX"), Some(0.0));
+        assert_eq!(resolve_number("sketch", &serde_json::json!({}), "offsetY"), Some(0.0));
+
+        // plane -> voronoi -> offsetcurve -> extrude validates end-to-end
+        let nodes = vec![
+            Node {
+                id: "p".into(),
+                node_type: "plane".into(),
+                values: serde_json::json!({}),
+                expressions: Default::default(),
+                suppressed: false,
+                cache: None,
+            },
+            Node {
+                id: "v".into(),
+                node_type: "voronoi".into(),
+                values: serde_json::json!({}),
+                expressions: Default::default(),
+                suppressed: false,
+                cache: None,
+            },
+            Node {
+                id: "o".into(),
+                node_type: "offsetcurve".into(),
+                values: serde_json::json!({}),
+                expressions: Default::default(),
+                suppressed: false,
+                cache: None,
+            },
+            Node {
+                id: "e".into(),
+                node_type: "extrude".into(),
+                values: serde_json::json!({}),
+                expressions: Default::default(),
+                suppressed: false,
+                cache: None,
+            },
+        ];
+        let connections = vec![
+            Connection {
+                from: "p".into(),
+                to: "v".into(),
+                input: "plane".into(),
+                out: "shape".into(),
+            },
+            Connection {
+                from: "v".into(),
+                to: "o".into(),
+                input: "profile".into(),
+                out: "sketch".into(),
+            },
+            Connection {
+                from: "o".into(),
+                to: "e".into(),
+                input: "profile".into(),
+                out: "sketch".into(),
+            },
+        ];
+        assert_eq!(validate_connections(&nodes, &connections), Ok(()));
+    }
+
+    #[test]
+    fn contract_warnings_flag_unknown_ports_and_fields() {
+        let frame_warns =
+            contract_warnings("frame", &serde_json::json!({ "originX": 10.0, "x": 5.0 }), &[]);
+        assert_eq!(frame_warns.len(), 1);
+        assert!(frame_warns[0].contains("originX"), "{frame_warns:?}");
+
+        let box_warns = contract_warnings(
+            "primitive",
+            &serde_json::json!({ "primitiveType": "box", "length": 10.0, "depth": 20.0 }),
+            &[],
+        );
+        assert_eq!(box_warns.len(), 1);
+        assert!(box_warns[0].contains("depth"), "{box_warns:?}");
+
+        let joint_warns = contract_warnings("joint", &serde_json::json!({}), &["frame", "child"]);
+        assert_eq!(joint_warns.len(), 1);
+        assert!(joint_warns[0].contains("frame"), "{joint_warns:?}");
+
+        let clean = contract_warnings(
+            "joint",
+            &serde_json::json!({ "kind": "revolute", "angle": 30.0 }),
+            &["child", "parentFrame", "childFrame", "angle"],
+        );
+        assert!(clean.is_empty(), "expected no warnings, got {clean:?}");
     }
 }

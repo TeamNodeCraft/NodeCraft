@@ -30,6 +30,8 @@ impl ExportBody {
 #[derive(Clone, Debug)]
 pub struct StepExportOptions {
     pub product_name: String,
+    pub part_number: String,
+    pub revision: String,
     pub schema: String,
     pub author: String,
     pub organization: String,
@@ -41,6 +43,8 @@ impl Default for StepExportOptions {
     fn default() -> Self {
         Self {
             product_name: "model".to_owned(),
+            part_number: String::new(),
+            revision: String::new(),
             schema: "ap242".to_owned(),
             author: String::new(),
             organization: String::new(),
@@ -120,13 +124,20 @@ pub fn write_step_with_options(
         }
     };
     let write_opts = WriteOptions::default();
-    let written = if bodies.iter().all(|b| b.placement.is_none()) {
+    let has_part_meta =
+        !options.part_number.trim().is_empty() || !options.revision.trim().is_empty();
+    let written = if bodies.iter().all(|b| b.placement.is_none()) && !has_part_meta {
         let step_bodies: Vec<Body<'_>> = (0..bodies.len()).map(step_body).collect();
         with_cx(|cx| write_bodies(&options.product_name, &step_bodies, &write_opts, cx))
     } else {
         // A placed body is its own part, placed under the root by a child occurrence, so the
         // placement reaches the file as an assembly transform rather than being dropped.
-        let mut root = Part { name: options.product_name.as_str(), ..Part::default() };
+        let mut root = Part {
+            name: options.product_name.as_str(),
+            part_number: options.part_number.trim(),
+            revision: options.revision.trim(),
+            ..Part::default()
+        };
         let mut parts = vec![Part::default()];
         for (index, b) in bodies.iter().enumerate() {
             match b.placement {
@@ -175,6 +186,38 @@ fn frame_of(m: &[[f64; 4]; 4]) -> Result<Frame, String> {
 /// Write `bodies` to a STEP file with default options.
 pub fn write_step(path: impl AsRef<Path>, bodies: &[ExportBody]) -> Result<(), String> {
     write_step_with_options(path, bodies, &StepExportOptions::default())
+}
+
+/// Write `bodies` to an IGES 5.3 file at `path` using `scx_iges::write_bodies`.
+pub fn write_iges(path: impl AsRef<Path>, bodies: &[ExportBody]) -> Result<(), String> {
+    if bodies.is_empty() {
+        return Err("no bodies to export".to_owned());
+    }
+    let colours: Vec<Option<Colour>> = bodies
+        .iter()
+        .map(|b| {
+            b.color
+                .map(Colour::opaque)
+                .transpose()
+                .map_err(|error| format!("colour of {}: {error:?}", b.name))
+        })
+        .collect::<Result<_, _>>()?;
+    let iges_bodies: Vec<scx_iges::Body<'_>> = bodies
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| scx_iges::Body {
+            name: b.name.as_str(),
+            body: b.brep.inner(),
+            colour: colours[idx].as_ref(),
+            faces: &[],
+        })
+        .collect();
+    let opts = scx_iges::WriteOptions::default();
+    let written = with_cx(|cx| scx_iges::write_bodies(&iges_bodies, &opts, cx))
+        .map_err(|error| format!("IGES write: {error}"))?;
+    let (text, _provenance) = written.into_parts();
+    std::fs::write(path.as_ref(), text.as_bytes())
+        .map_err(|error| format!("write IGES file: {error}"))
 }
 
 /// Write one B-rep to a STEP file with default options.

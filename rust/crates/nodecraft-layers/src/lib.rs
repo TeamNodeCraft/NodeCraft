@@ -10,7 +10,6 @@ use scx_brep::EdgeId;
 use scx_brep::op::Scratch;
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
-use scx_num::cert::Proofs;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_tess::{MeshTolerance as ScxMeshTolerance, SizeField, TessSpec};
@@ -456,11 +455,57 @@ fn is_seam_edge(brep: &scx_brep::Brep, edge_id: EdgeId) -> bool {
     faces.windows(2).any(|w| w[0] == w[1])
 }
 
-/// Convert an `scx_tess::Mesh` + body topology into a `solidcore_tess::TessPlan`,
+/// Borrowed view over either a proved `scx_tess::Mesh` or a cached
+/// `scx_tess::DisplayMesh` so both share one conversion path.
+struct ScxMeshView<'a> {
+    positions: &'a [Point3],
+    triangles: &'a [[u32; 3]],
+    normals: &'a [[Vec3; 3]],
+    face_of: &'a [scx_tess::FaceIndex],
+    edges: &'a [scx_tess::EdgePolyline],
+}
+
+impl<'a> ScxMeshView<'a> {
+    fn from_mesh(mesh: &'a scx_tess::Mesh) -> Self {
+        Self {
+            positions: &mesh.positions,
+            triangles: &mesh.triangles,
+            normals: &mesh.normals,
+            face_of: &mesh.face_of,
+            edges: &mesh.edges,
+        }
+    }
+
+    fn from_display(mesh: &'a scx_tess::DisplayMesh) -> Self {
+        Self {
+            positions: mesh.positions(),
+            triangles: mesh.triangles(),
+            normals: mesh.normals(),
+            face_of: mesh.face_of(),
+            edges: mesh.edges(),
+        }
+    }
+}
+
+thread_local! {
+    /// Per-worker incremental display tessellation cache (`scx-tess` PR #202/#207):
+    /// unchanged planar, cylindrical, and curved faces reuse triangulations across edits.
+    static SCX_DISPLAY_CACHE: std::cell::RefCell<scx_tess::DisplayCache> =
+        std::cell::RefCell::new(scx_tess::DisplayCache::default());
+}
+
+/// Clear the current thread's incremental `scx-tess` display cache.
+pub fn clear_display_cache() {
+    SCX_DISPLAY_CACHE.with(|cache| {
+        *cache.borrow_mut() = scx_tess::DisplayCache::default();
+    });
+}
+
+/// Convert an `scx_tess` mesh view + body topology into a `solidcore_tess::TessPlan`,
 /// edge polylines, edge IDs, and edge classes.
 fn build_plan_from_scx(
     brep: &Brep,
-    mesh: &scx_tess::Mesh,
+    mesh: ScxMeshView<'_>,
     planned: &scx_tess::PlanStats,
 ) -> (TessPlanData, Mesh) {
     let inner = brep.inner();
@@ -470,11 +515,13 @@ fn build_plan_from_scx(
     let edge_ordinals: HashMap<EdgeId, usize> =
         inner.edges().enumerate().map(|(ordinal, edge)| (edge.id(), ordinal)).collect();
 
-    // Group triangles by face ordinal for FacePlan construction.
+    // Group triangles by face ordinal for FacePlan construction, preserving
+    // shared vertices within each face when position index and corner normal match.
     struct FaceAccum {
         positions: Vec<Point3>,
         normals: Vec<Vec3>,
         triangles: Vec<[u32; 3]>,
+        vertex_map: HashMap<(u32, [u64; 3]), u32>,
     }
     let mut per_face: BTreeMap<u32, FaceAccum> = BTreeMap::new();
     for (tri_idx, &tri) in mesh.triangles.iter().enumerate() {
@@ -485,16 +532,24 @@ fn build_plan_from_scx(
             positions: Vec::new(),
             normals: Vec::new(),
             triangles: Vec::new(),
+            vertex_map: HashMap::new(),
         });
-        let base = acc.positions.len() as u32;
         let corner_normals = mesh.normals.get(tri_idx).copied().unwrap_or([Vec3::Z; 3]);
+        let mut out_tri = [0u32; 3];
         for k in 0..3 {
-            let p = mesh.positions.get(tri[k] as usize).copied().unwrap_or(Point3::ORIGIN);
+            let pos_idx = tri[k];
             let n = corner_normals[k];
-            acc.positions.push(p);
-            acc.normals.push(n);
+            let key = (pos_idx, [n.x.to_bits(), n.y.to_bits(), n.z.to_bits()]);
+            let local_idx = *acc.vertex_map.entry(key).or_insert_with(|| {
+                let idx = acc.positions.len() as u32;
+                let p = mesh.positions.get(pos_idx as usize).copied().unwrap_or(Point3::ORIGIN);
+                acc.positions.push(p);
+                acc.normals.push(n);
+                idx
+            });
+            out_tri[k] = local_idx;
         }
-        acc.triangles.push([base, base + 1, base + 2]);
+        acc.triangles.push(out_tri);
     }
 
     let mut gpu_faces = Vec::with_capacity(per_face.len());
@@ -528,7 +583,7 @@ fn build_plan_from_scx(
     let mut plan_edge_ids = Vec::with_capacity(mesh.edges.len());
     let mut edge_classes = Vec::with_capacity(mesh.edges.len());
 
-    for edge_poly in &mesh.edges {
+    for edge_poly in mesh.edges {
         let edge_id = scx_tess::edge_id(edge_poly.edge);
         let ordinal = edge_ordinals.get(&edge_id).copied().unwrap_or(edge_poly.edge.index());
         let seam = is_seam_edge(inner, edge_id);
@@ -645,10 +700,18 @@ fn plan_kernel_with(
     let spec = tess_spec_for(brep, tolerance, preview_detail, size_field, true)?;
     let mut budget = Budget::unlimited();
     let stop = Stop::new();
-    let (scx_plan, planned) =
-        scx_tess::display_plan(brep.inner(), &spec, Proofs::Sample, &mut budget, &stop)
-            .map_err(|error| format!("tessellation plan: {error}"))?;
-    let (data, _) = build_plan_from_scx(brep, &scx_plan.mesh, &planned);
+    let (display_mesh, planned) = SCX_DISPLAY_CACHE
+        .with(|cache| {
+            scx_tess::display_mesh_cached(
+                brep.inner(),
+                &spec,
+                &mut cache.borrow_mut(),
+                &mut budget,
+                &stop,
+            )
+        })
+        .map_err(|error| format!("tessellation plan: {error}"))?;
+    let (data, _) = build_plan_from_scx(brep, ScxMeshView::from_display(&display_mesh), &planned);
     Ok(data)
 }
 
@@ -695,15 +758,31 @@ fn tessellate_kernel_with(
     let spec = tess_spec_for(brep, tolerance, preview_detail, size_field, true)?;
     let mut budget = Budget::unlimited();
     let stop = Stop::new();
-    let (scx_plan, planned) =
-        scx_tess::display_plan(brep.inner(), &spec, Proofs::Sample, &mut budget, &stop)
-            .map_err(|error| format!("tessellation: {error}"))?;
-    Ok(tess_display_from_scx(brep, &scx_plan.mesh, &planned))
+    let (display_mesh, planned) = SCX_DISPLAY_CACHE
+        .with(|cache| {
+            scx_tess::display_mesh_cached(
+                brep.inner(),
+                &spec,
+                &mut cache.borrow_mut(),
+                &mut budget,
+                &stop,
+            )
+        })
+        .map_err(|error| format!("tessellation: {error}"))?;
+    Ok(tess_display_from_scx_view(brep, ScxMeshView::from_display(&display_mesh), &planned))
 }
 
 fn tess_display_from_scx(
     brep: &Brep,
     mesh: &scx_tess::Mesh,
+    planned: &scx_tess::PlanStats,
+) -> TessDisplay {
+    tess_display_from_scx_view(brep, ScxMeshView::from_mesh(mesh), planned)
+}
+
+fn tess_display_from_scx_view(
+    brep: &Brep,
+    mesh: ScxMeshView<'_>,
     planned: &scx_tess::PlanStats,
 ) -> TessDisplay {
     let (data, proto) = build_plan_from_scx(brep, mesh, planned);

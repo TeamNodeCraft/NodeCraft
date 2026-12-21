@@ -22,17 +22,19 @@ impl BuiltinNode for Fillet {
         let Some(source_part) = ctx.input_part(&["shape"])? else {
             return Err("Fillet has no shape input".into());
         };
-        // A fresh edge node has no selected edges yet: pass the input through
-        // until the user picks edges.
-        if !super::has_edges(node.values) {
-            return Ok((*source_part).clone());
-        }
         let mut solids = source_part.realized_bodies()?;
         if solids.len() != 1 {
+            if !super::has_edges(node.values) {
+                return Ok((*source_part).clone());
+            }
             return Err(format!("Fillet requires exactly one solid body, got {}", solids.len()));
         }
         let source = solids.pop().expect("one solid body");
-        let mut values = node.values.clone();
+        // A fresh edge node has no selected edges yet (and no wired SelectEdges):
+        // pass the input through until the user picks edges or wires a query.
+        let Some(mut values) = super::merge_edge_values(node.values, ctx, source.brep()) else {
+            return Ok((*source_part).clone());
+        };
         values["mode"] = serde_json::json!("fillet");
         let result = ctx.execute_warned(ExactNodeTask::Fillet { body: source, values })?;
         let crate::node_task::TaskResult { output, warnings } = result;
@@ -149,6 +151,43 @@ mod tests {
         assert_eq!(
             eval.warnings.get("fillet").map(Vec::as_slice),
             Some(["rounded past the adjacent face".to_owned()].as_slice()),
+        );
+    }
+
+    /// Wiring `SelectEdges -> Fillet` applies the parametric edge query with
+    /// zero manually picked edges.
+    #[test]
+    fn fillet_consumes_wired_select_edges_query() {
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["box", "fillet"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {"id": "box", "type": "primitive", "cache": {"key": "box"},
+                 "values": {"primitiveType": "box", "length": 40, "width": 30, "height": 20}},
+                {"id": "sel", "type": "selectedges", "cache": {"key": "sel"},
+                 "values": {"mode": "topmost"}},
+                {"id": "fillet", "type": "fillet", "cache": {"key": "fillet"},
+                 "values": {"continuity": "", "length": 2}}
+            ],
+            "connections": [
+                {"from": "box", "to": "sel", "in": "shape", "out": "shape"},
+                {"from": "sel", "to": "fillet", "in": "shape", "out": "shape"}
+            ]
+        }))
+        .expect("select edges fillet request");
+        let output = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let before = volume(&output.exact_parts.get("box").expect("box").bodies[0].brep);
+        let after = volume(&output.exact_parts.get("fillet").expect("fillet").bodies[0].brep);
+        assert!(
+            after < before - 1.0,
+            "wired SelectEdges fillet must remove material: {after} vs {before}"
+        );
+        assert!(
+            output.response.node_reports.contains_key("sel"),
+            "SelectEdges publishes node_report"
         );
     }
 }

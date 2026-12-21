@@ -12,6 +12,8 @@ scx-mass = { workspace = true }
 scx-num = { workspace = true }
 scx-p21 = { workspace = true }
 scx-step = { workspace = true }
+scx-iges = { workspace = true }
+scx-dxf = { workspace = true }
 scx-surface = { workspace = true }
 cadmpeg-core = { workspace = true }
 cadmpeg-ir = { workspace = true }

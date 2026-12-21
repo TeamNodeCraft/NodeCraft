@@ -1326,12 +1326,13 @@ fn apply_one_command(
             }
             let input = if input.is_empty() { "shape".to_string() } else { input.clone() };
             let out = if out.is_empty() { "shape".to_string() } else { out.clone() };
-            // A Combine is a collection: its single Shape port accepts every connected
-            // Part. Every other input keeps the usual one-cable-per-port behaviour.
+            // Combine, Surface Loft sections, and Boolean (a/b) collect every connected input.
             let collects_many =
                 document.nodes.iter().find(|node| &node.id == to).is_some_and(|node| {
                     node.node_type == "combine"
                         || (node.node_type == "surfaceloft" && input == "sections")
+                        || (matches!(node.node_type.as_str(), "boolean" | "fuse")
+                            && matches!(input.as_str(), "a" | "b"))
                 });
             if collects_many {
                 if document.connections.iter().any(|link| {

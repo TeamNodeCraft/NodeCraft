@@ -11,6 +11,7 @@ mod adapter;
 mod app;
 mod control_server;
 mod crash_report;
+mod drawing_editor;
 #[cfg(feature = "gpu-viewport")]
 mod edge_ribbon;
 mod engine_bridge;
@@ -18,6 +19,8 @@ mod expression_input;
 mod file_dialog;
 #[cfg(feature = "gpu-viewport")]
 mod gpu_backdrop;
+#[cfg(feature = "gpu-viewport")]
+mod gpu_gi;
 #[cfg(feature = "gpu-viewport")]
 mod gpu_ibl;
 #[cfg(feature = "gpu-viewport")]
@@ -82,6 +85,12 @@ fn run() -> eframe::Result {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--check") {
         return check(args.get(1).map(PathBuf::from));
+    }
+    if args.first().map(String::as_str) == Some("--layout") {
+        return layout_document(
+            args.get(1).map(PathBuf::from),
+            args.get(2).map(String::as_str).unwrap_or("timeline"),
+        );
     }
     let crash_test = args.iter().any(|arg| arg == "--crash-test");
     if crash_test && std::env::var_os("NODECRAFT_DEV").is_none() {
@@ -163,6 +172,120 @@ fn wgpu_options_with_timestamps() -> egui_wgpu::WgpuConfiguration {
     options
 }
 
+/// Headless auto-layout using the exact same `node_width`, `nodecraft_worker::layout`,
+/// and `separate_overlapping_frames` pass as the canvas Tidy button (single source of truth).
+fn layout_document(path: Option<PathBuf>, mode: &str) -> eframe::Result {
+    let Some(path) = path else {
+        eprintln!("usage: nodecraft --layout <document.nodecraft> [timeline|centered]");
+        std::process::exit(2);
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("could not read {}: {error}", path.display());
+            std::process::exit(2);
+        }
+    };
+    let mut raw: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("could not parse JSON {}: {error}", path.display());
+            std::process::exit(2);
+        }
+    };
+    let mut document: nodecraft_session::GraphDocument = match serde_json::from_str(&text) {
+        Ok(doc) => doc,
+        Err(error) => {
+            eprintln!("could not parse document {}: {error}", path.display());
+            std::process::exit(2);
+        }
+    };
+    let nodes: Vec<serde_json::Value> = document
+        .nodes
+        .iter()
+        .map(|node| {
+            serde_json::json!({
+                "id": node.id,
+                "x": node.x,
+                "y": node.y,
+                "width": nodecraft_node_canvas::canvas::node_width(node)
+                    + nodecraft_node_canvas::canvas::NODE_LEFT_PADDING
+                    + nodecraft_node_canvas::canvas::NODE_RIGHT_PADDING
+                    + 28.0,
+                "height": nodecraft_node_canvas::canvas::NODE_HEIGHT + 28.0,
+            })
+        })
+        .collect();
+    let connections: Vec<serde_json::Value> = document
+        .connections
+        .iter()
+        .map(|link| serde_json::json!({ "from": link.from, "to": link.to }))
+        .collect();
+    let group_members: Vec<Vec<String>> = document.groups.iter().map(|g| g.nodes.clone()).collect();
+    let result =
+        match nodecraft_worker::layout::compute_grouped(mode, &nodes, &connections, &group_members)
+        {
+            Ok(res) => res,
+            Err(error) => {
+                eprintln!("layout failed for {}: {error}", path.display());
+                std::process::exit(1);
+            }
+        };
+    let mut positions: std::collections::HashMap<String, (f64, f64)> = result
+        .get("positions")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    Some((
+                        p.get("id")?.as_str()?.to_owned(),
+                        (p.get("x")?.as_f64()?, p.get("y")?.as_f64()?),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    nodecraft_node_canvas::canvas::separate_overlapping_frames(&document, &mut positions);
+
+    let target_nodes = if let Some(root_nodes) = raw
+        .get_mut("root")
+        .and_then(|r| r.get_mut("nodes"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        Some(root_nodes)
+    } else {
+        raw.get_mut("nodes").and_then(serde_json::Value::as_array_mut)
+    };
+    if let Some(arr) = target_nodes {
+        for item in arr.iter_mut() {
+            if let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+                && let Some(&(x, y)) = positions.get(id)
+            {
+                item["x"] = serde_json::json!((x * 10.0).round() / 10.0);
+                item["y"] = serde_json::json!((y * 10.0).round() / 10.0);
+            }
+        }
+    }
+    for node in &mut document.nodes {
+        if let Some(&(x, y)) = positions.get(&node.id) {
+            node.x = x;
+            node.y = y;
+        }
+    }
+    let formatted = serde_json::to_string_pretty(&raw).unwrap_or(text) + "\n";
+    if let Err(error) = std::fs::write(&path, formatted) {
+        eprintln!("could not write {}: {error}", path.display());
+        std::process::exit(1);
+    }
+    println!(
+        "{} laid out {} nodes ({} groups, mode={mode})",
+        path.display(),
+        document.nodes.len(),
+        document.groups.len()
+    );
+    Ok(())
+}
+
 /// Headless smoke check used by CI and by the first-port acceptance test.
 fn check(path: Option<PathBuf>) -> eframe::Result {
     let Some(path) = path else {
@@ -212,18 +335,41 @@ fn check(path: Option<PathBuf>) -> eframe::Result {
             .ok()
         })
         .map(|display| display.mesh);
+    let ok = evaluation.error.is_none() && evaluation.node_errors.is_empty();
+    let warn_count: usize = evaluation.node_warnings.values().map(Vec::len).sum();
     println!(
-        "{} target={} ok={} verts={} tris={} edges={} elapsed_ms={:.1}",
+        "{} target={} ok={} node_errors={} node_warnings={} verts={} tris={} edges={} elapsed_ms={:.1}",
         path.display(),
         evaluation.target,
-        evaluation.error.is_none(),
+        ok,
+        evaluation.node_errors.len(),
+        warn_count,
         mesh.as_ref().map_or(0, |mesh| mesh.vertices.len()),
         mesh.as_ref().map_or(0, |mesh| mesh.faces.len()),
         mesh.as_ref().map_or(0, |mesh| mesh.brep_edges.len()),
         evaluation.elapsed_ms
     );
+    for (node_id, err) in &evaluation.node_errors {
+        eprintln!("  error {node_id}: {err}");
+    }
+    for (node_id, warnings) in &evaluation.node_warnings {
+        for warning in warnings {
+            eprintln!("  warn {node_id}: {warning}");
+        }
+    }
+    for (node_id, report) in &evaluation.node_reports {
+        let summary: Vec<String> = report
+            .iter()
+            .filter(|(k, _)| k.as_str() != "table")
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        println!("  report {node_id}: {}", summary.join(" "));
+    }
     if let Some(error) = evaluation.error {
         eprintln!("{error}");
+        std::process::exit(1);
+    }
+    if !evaluation.node_errors.is_empty() {
         std::process::exit(1);
     }
     Ok(())

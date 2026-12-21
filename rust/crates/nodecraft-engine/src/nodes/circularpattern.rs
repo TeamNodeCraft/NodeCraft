@@ -23,14 +23,11 @@ impl BuiltinNode for CircularPattern {
         if source.bodies.is_empty() && source.sketches.is_empty() {
             return Err("Circular Pattern source Part is empty".into());
         }
-        let count = count(node);
+        let custom_angles = custom_angles_values(node.values);
+        let count = if !custom_angles.is_empty() { custom_angles.len() } else { count(node) };
         let angle = crate::contract_number("circularpattern", &node.values, "angle");
         let axis = crate::contract_text("circularpattern", &node.values, "axis");
-        let center = [
-            crate::contract_number("circularpattern", &node.values, "centerX"),
-            crate::contract_number("circularpattern", &node.values, "centerY"),
-            crate::contract_number("circularpattern", &node.values, "centerZ"),
-        ];
+        let center = crate::contract_vec3("circularpattern", &node.values, "center");
         let negative_center = [-center[0], -center[1], -center[2]];
         let datum_axis = ctx.input_part(&["axis"])?.as_deref().and_then(Part::datum_axis);
         let step = circular_pattern_step(count, angle);
@@ -39,9 +36,11 @@ impl BuiltinNode for CircularPattern {
         for index in 0..count {
             let mut instance_bodies = source.bodies.clone();
             let mut instance_sketches = source.sketches.clone();
-            if index > 0 {
+            let deg =
+                if !custom_angles.is_empty() { custom_angles[index] } else { step * index as f64 };
+            if deg.abs() > 1.0e-12 {
                 if let Some(ax) = datum_axis {
-                    let theta = (step * index as f64).to_radians();
+                    let theta = deg.to_radians();
                     let (s, c) = theta.sin_cos();
                     let omc = 1.0 - c;
                     let [kx, ky, kz] = ax.dir;
@@ -72,7 +71,7 @@ impl BuiltinNode for CircularPattern {
                         );
                     }
                 } else {
-                    let rotation = circular_pattern_rotation(&axis, step * index as f64);
+                    let rotation = circular_pattern_rotation(&axis, deg);
                     // Rotate about the line through `center`, using the one
                     // placement vocabulary: translate the centre to the origin,
                     // rotate, then translate it back. Copy 0 above stays untouched,
@@ -139,11 +138,32 @@ impl BuiltinNode for CircularPattern {
     }
 }
 
+fn custom_angles_values(values: &serde_json::Value) -> Vec<f64> {
+    values
+        .get("angles")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| {
+                    v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                })
+                .filter(|v| v.is_finite())
+                .take(5000)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn count(node: NodeView<'_>) -> usize {
     count_values(node.values)
 }
 
 fn count_values(values: &serde_json::Value) -> usize {
+    let custom = custom_angles_values(values);
+    if !custom.is_empty() {
+        return custom.len();
+    }
     crate::contract_number("circularpattern", values, "count").round().clamp(1.0, 5000.0) as usize
 }
 

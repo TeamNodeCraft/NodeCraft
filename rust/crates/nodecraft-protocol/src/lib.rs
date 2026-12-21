@@ -187,6 +187,10 @@ pub struct Response {
     /// Non-fatal warnings per node, kept alongside errors.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub node_warnings: BTreeMap<String, Vec<String>>,
+    /// Structured analysis/report outputs per node (`Measure`, `Clearance`,
+    /// `DfmCnc`, `SheetMetal`, `Bom`, `Drawing`, `SelectFaces`, `SelectEdges`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_reports: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     #[serde(default)]
     pub evaluation_order: Vec<String>,
     #[serde(default)]

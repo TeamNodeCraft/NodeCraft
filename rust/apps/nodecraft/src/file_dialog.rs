@@ -24,6 +24,7 @@ pub enum FileDialogKind {
     OpenStepFile,
     SaveImportCopy { suggested_name: String },
     SaveProfilerTrace { suggested_name: String },
+    SaveSvg { suggested_name: String },
     ChooseDirectory,
 }
 
@@ -78,14 +79,18 @@ fn show(kind: FileDialogKind) -> FileDialogResult {
             .set_file_name(suggested_name)
             .save_file(),
         FileDialogKind::OpenStepFile => rfd::FileDialog::new()
-            .add_filter("CAD model", &["step", "stp", "fcstd", "3dm"])
+            .add_filter("CAD model", &["step", "stp", "igs", "iges", "fcstd", "3dm"])
             .pick_file(),
         FileDialogKind::SaveImportCopy { suggested_name } => rfd::FileDialog::new()
-            .add_filter("CAD model", &["step", "stp", "fcstd", "3dm"])
+            .add_filter("CAD model", &["step", "stp", "igs", "iges", "fcstd", "3dm"])
             .set_file_name(suggested_name)
             .save_file(),
         FileDialogKind::SaveProfilerTrace { suggested_name } => rfd::FileDialog::new()
             .add_filter("Chrome trace", &["json"])
+            .set_file_name(suggested_name)
+            .save_file(),
+        FileDialogKind::SaveSvg { suggested_name } => rfd::FileDialog::new()
+            .add_filter("SVG engineering drawing", &["svg"])
             .set_file_name(suggested_name)
             .save_file(),
         FileDialogKind::ChooseDirectory => rfd::FileDialog::new().pick_folder(),

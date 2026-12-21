@@ -2891,6 +2891,7 @@ version = "0.0.1"
 dependencies = [
  "nodecraft-engine",
  "nodecraft-exact",
+ "nodecraft-layers",
  "nodecraft-protocol",
  "nodecraft-session",
  "serde_json",
@@ -2943,6 +2944,7 @@ dependencies = [
  "flate2",
  "nodecraft-display",
  "nodecraft-exact",
+ "nodecraft-expr",
  "nodecraft-extrude",
  "nodecraft-kernel",
  "nodecraft-kernel-profile",
@@ -2959,14 +2961,30 @@ dependencies = [
  "scx-blend",
  "scx-boolean",
  "scx-brep",
+ "scx-check",
  "scx-curve",
+ "scx-deform",
+ "scx-drawing",
+ "scx-dxf",
+ "scx-fabrication",
+ "scx-gears",
+ "scx-gears-scx",
+ "scx-hlr",
+ "scx-local",
  "scx-make",
  "scx-num",
  "scx-offset",
  "scx-planar",
+ "scx-prismatic",
  "scx-profile",
+ "scx-sheetmetal",
  "scx-stitch",
  "scx-surface",
+ "scx-surfacing",
+ "scx-teeth",
+ "scx-threads",
+ "scx-weld",
+ "serde",
  "serde_json",
  "sha2",
 ]
@@ -3178,6 +3196,8 @@ dependencies = [
  "nodecraft-kernel-profile",
  "nodecraft-solidcore",
  "scx-brep",
+ "scx-dxf",
+ "scx-iges",
  "scx-make",
  "scx-mass",
  "scx-num",
@@ -4684,7 +4704,7 @@ dependencies = [
 [[package]]
 name = "scx-algo"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-num",
 ]
@@ -4692,7 +4712,7 @@ dependencies = [
 [[package]]
 name = "scx-blend"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -4716,7 +4736,7 @@ dependencies = [
 [[package]]
 name = "scx-bodyq"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -4734,7 +4754,7 @@ dependencies = [
 [[package]]
 name = "scx-boolean"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -4753,7 +4773,7 @@ dependencies = [
 [[package]]
 name = "scx-brep"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-curve",
  "scx-num",
@@ -4765,7 +4785,7 @@ dependencies = [
 [[package]]
 name = "scx-cadir"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-brep",
  "scx-cadir-model",
@@ -4783,12 +4803,12 @@ dependencies = [
 [[package]]
 name = "scx-cadir-model"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 
 [[package]]
 name = "scx-check"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-bodyq",
  "scx-brep",
@@ -4805,7 +4825,7 @@ dependencies = [
 [[package]]
 name = "scx-curve"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -4813,9 +4833,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-deform"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-algo",
+ "scx-brep",
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-drawing"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-num",
+ "scx-planar",
+]
+
+[[package]]
+name = "scx-dxf"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-num",
+ "scx-nurbs",
+ "scx-planar",
+]
+
+[[package]]
+name = "scx-fabrication"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-make",
+ "scx-mass",
+ "scx-num",
+ "scx-record",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-forms"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-curve",
  "scx-forms-model",
@@ -4828,15 +4898,44 @@ dependencies = [
 [[package]]
 name = "scx-forms-model"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-num",
 ]
 
 [[package]]
+name = "scx-gears"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-bodyq",
+ "scx-num",
+ "scx-planar",
+ "scx-record",
+ "scx-teeth",
+]
+
+[[package]]
+name = "scx-gears-scx"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-gears",
+ "scx-make",
+ "scx-num",
+ "scx-offset",
+ "scx-planar",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-hlr"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -4851,9 +4950,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-iges"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-brep",
+ "scx-num",
+ "scx-p21",
+ "scx-step",
+]
+
+[[package]]
 name = "scx-import-sc"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -4867,7 +4977,7 @@ dependencies = [
 [[package]]
 name = "scx-interchange"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -4876,7 +4986,7 @@ dependencies = [
 [[package]]
 name = "scx-local"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -4896,7 +5006,7 @@ dependencies = [
 [[package]]
 name = "scx-make"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -4916,7 +5026,7 @@ dependencies = [
 [[package]]
 name = "scx-mass"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -4930,7 +5040,7 @@ dependencies = [
 [[package]]
 name = "scx-mesh"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-boolean",
@@ -4947,12 +5057,12 @@ dependencies = [
 [[package]]
 name = "scx-num"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 
 [[package]]
 name = "scx-nurbs"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-num",
 ]
@@ -4960,7 +5070,7 @@ dependencies = [
 [[package]]
 name = "scx-nurbs-surface"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -4970,7 +5080,7 @@ dependencies = [
 [[package]]
 name = "scx-offset"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-blend",
@@ -4994,7 +5104,7 @@ dependencies = [
 [[package]]
 name = "scx-p21"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-num",
 ]
@@ -5002,7 +5112,7 @@ dependencies = [
 [[package]]
 name = "scx-paths"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -5022,7 +5132,7 @@ dependencies = [
 [[package]]
 name = "scx-planar"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-curve",
@@ -5033,9 +5143,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-prismatic"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-planar",
+ "scx-record",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-profile"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-num",
 ]
@@ -5043,7 +5170,7 @@ dependencies = [
 [[package]]
 name = "scx-record"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -5056,7 +5183,7 @@ dependencies = [
 [[package]]
 name = "scx-repair"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -5072,9 +5199,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-sheetmetal"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-algo",
+ "scx-brep",
+ "scx-curve",
+ "scx-deform",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-sketch"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-num",
  "scx-planar",
@@ -5083,7 +5228,7 @@ dependencies = [
 [[package]]
 name = "scx-ssi"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-curve",
@@ -5096,7 +5241,7 @@ dependencies = [
 [[package]]
 name = "scx-step"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-brep",
  "scx-check",
@@ -5116,7 +5261,7 @@ dependencies = [
 [[package]]
 name = "scx-stitch"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -5131,7 +5276,7 @@ dependencies = [
 [[package]]
 name = "scx-surface"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-curve",
@@ -5141,9 +5286,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-surfacing"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-check",
+ "scx-curve",
+ "scx-local",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
+ "scx-repair",
+ "scx-stitch",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-taper"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-boolean",
  "scx-brep",
@@ -5160,7 +5326,7 @@ dependencies = [
 [[package]]
 name = "scx-teeth"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -5171,7 +5337,7 @@ dependencies = [
 [[package]]
 name = "scx-tess"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -5187,12 +5353,38 @@ dependencies = [
 [[package]]
 name = "scx-tess-model"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=eb3f01a840391a87d93247905661290e408da256#eb3f01a840391a87d93247905661290e408da256"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
 dependencies = [
  "scx-interchange",
  "scx-num",
  "scx-nurbs",
  "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
+name = "scx-threads"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-num",
+]
+
+[[package]]
+name = "scx-weld"
+version = "0.1.0"
+source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+dependencies = [
+ "scx-algo",
+ "scx-bodyq",
+ "scx-boolean",
+ "scx-brep",
+ "scx-curve",
+ "scx-make",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-planar",
  "scx-surface",
 ]
 

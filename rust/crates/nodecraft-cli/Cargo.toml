@@ -15,6 +15,7 @@ path = "src/bin/bench.rs"
 [dependencies]
 nodecraft-engine = { path = "../nodecraft-engine", default-features = false }
 nodecraft-exact = { path = "../nodecraft-exact" }
+nodecraft-layers = { path = "../nodecraft-layers" }
 nodecraft-protocol = { path = "../nodecraft-protocol" }
 nodecraft-session = { path = "../nodecraft-session" }
 serde_json.workspace = true

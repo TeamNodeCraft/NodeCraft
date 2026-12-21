@@ -186,6 +186,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                         .and_then(|source| self.parts.get(&source).cloned())
                         .unwrap_or_else(|| Arc::new(Part::empty()));
                     self.parts.insert(id.clone(), part);
+                    self.emit_progress(&id, ProgressPhase::Complete);
                     unlock_dependents(&id, &mut remaining_deps, &dependents, &mut ready);
                     continue;
                 }
@@ -204,6 +205,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                     if let Some(warnings) = self.cache.warnings(&cache_key) {
                         self.warnings.insert(id.clone(), warnings);
                     }
+                    self.emit_progress(&id, ProgressPhase::Complete);
                     unlock_dependents(&id, &mut remaining_deps, &dependents, &mut ready);
                     continue;
                 }
@@ -277,9 +279,16 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                     crate::nodes::UnionRun { operands }
                 });
 
+                let mut upstream_nodes = HashMap::new();
+                for (_, source) in &incoming {
+                    if let Some(up) = self.index.node(source) {
+                        upstream_nodes.insert(source.clone(), up.clone());
+                    }
+                }
                 let inputs = crate::nodes::ParallelNodeInputs {
                     node,
                     incoming,
+                    upstream_nodes,
                     upstream_parts,
                     input_states,
                     union_run,
@@ -349,14 +358,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
 
             match outcome.part {
                 Ok(mut part) => {
-                    let node_source = self.memoized_content_seed(&id);
-                    for (index, body) in part.bodies.iter_mut().enumerate() {
-                        if body.source.is_none() {
-                            body.source = Some(node_source);
-                            body.source_body = index as u32;
-                        }
-                        body.stamp_node(&id);
-                    }
+                    self.stamp_part_provenance(&id, &mut part);
                     let part = Arc::new(part);
                     self.parts.insert(id.clone(), part.clone());
                     if let Some(warnings) = self.warnings.get(&id) {
@@ -440,6 +442,68 @@ impl<'req, 'prog> Eval<'req, 'prog> {
 
     /// Exact Part for part-shaped chains. This is the first normal-evaluation
     /// path that consumes and returns Part values instead of meshes.
+    /// Collect upstream ancestor node IDs of `node_id` in earliest-to-latest
+    /// topological order. Used to seed provenance on newly generated bodies
+    /// (such as `Pipe`, `Sweep`, `Extrude`, `Revolve`, `Loft`) so upstream
+    /// `Spline`, `Sketch`, `Helix`, `Plane`, and any `Transform`/`Pattern`
+    /// applied to them appear in the body's provenance chain.
+    fn upstream_provenance(&self, node_id: &str) -> Vec<String> {
+        fn visit<'a>(
+            index: &RequestIndex<'a>,
+            data_ancestors: &HashMap<String, Vec<String>>,
+            curr: &'a str,
+            visited: &mut HashSet<&'a str>,
+            out: &mut Vec<String>,
+        ) {
+            if !visited.insert(curr) {
+                return;
+            }
+            for link in index.incoming(curr) {
+                let from = link.from.as_str();
+                visit(index, data_ancestors, from, visited, out);
+                if let Some(ancestors) = data_ancestors.get(from) {
+                    for ancestor in ancestors {
+                        crate::push_provenance(out, ancestor);
+                    }
+                }
+                crate::push_provenance(out, from);
+            }
+        }
+        let mut visited = HashSet::new();
+        let mut out = Vec::new();
+        visit(&self.index, &self.data_ancestors, node_id, &mut visited, &mut out);
+        out
+    }
+
+    /// Tag every body in `part` with `node_id`'s source seed (when newly
+    /// created) and provenance. Freshly generated bodies (`provenance.is_empty()`)
+    /// are seeded with `node_id`'s upstream graph ancestors first so non-body
+    /// inputs (Spline, Sketch, Helix, Plane, Transform, etc.) and upstream
+    /// Maths/List/Parameters nodes are included in earliest-to-latest order.
+    fn stamp_part_provenance(&mut self, node_id: &str, part: &mut Part) {
+        let node_source = self.memoized_content_seed(node_id);
+        let mut upstream: Option<Vec<String>> = None;
+        let data_ancestors = self.data_ancestors.get(node_id).cloned();
+        for (index, body) in part.bodies.iter_mut().enumerate() {
+            if body.source.is_none() {
+                body.source = Some(node_source);
+                body.source_body = index as u32;
+            }
+            if body.provenance.is_empty() {
+                let ancestors = upstream.get_or_insert_with(|| self.upstream_provenance(node_id));
+                for ancestor in ancestors {
+                    crate::push_provenance(&mut body.provenance, ancestor);
+                }
+            }
+            if let Some(ancestors) = &data_ancestors {
+                for ancestor in ancestors {
+                    crate::push_provenance(&mut body.provenance, ancestor);
+                }
+            }
+            body.stamp_node(node_id);
+        }
+    }
+
     pub(crate) fn evaluate_part(&mut self, start: &str) -> Result<Arc<Part>, String> {
         if let Some(part) = self.parts.get(start) {
             return Ok(part.clone());
@@ -480,7 +544,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
         {
             let node_source = self.memoized_content_seed(&node.id);
             let mut part = Part::from_arc(brep).tagged(node_source);
-            part.stamp_node(&node.id);
+            self.stamp_part_provenance(&node.id, &mut part);
             let part = Arc::new(part);
             self.parts.insert(start.to_owned(), part.clone());
             self.cache.insert_part(cache_key, part.clone());
@@ -510,17 +574,11 @@ impl<'req, 'prog> Eval<'req, 'prog> {
         self.part_visiting.pop();
         if let Ok(part) = &result {
             let mut part = part.clone();
-            // Newly generated bodies inherit this node's content key; bodies
-            // passed through from an upstream node keep their producing key so
-            // instances share plans across transforms/scatters.
-            let node_source = self.memoized_content_seed(&node.id);
-            for (index, body) in part.bodies.iter_mut().enumerate() {
-                if body.source.is_none() {
-                    body.source = Some(node_source);
-                    body.source_body = index as u32;
-                }
-                body.stamp_node(&node.id);
-            }
+            // Newly generated bodies inherit this node's content key and its
+            // upstream non-body provenance (e.g. Plane -> Sketch -> Transform ->
+            // Pipe); bodies passed through from an upstream Part keep their
+            // producing key and existing provenance chain.
+            self.stamp_part_provenance(&node.id, &mut part);
             let part = Arc::new(part);
             self.parts.insert(start.to_owned(), part.clone());
             if let Some(warnings) = self.warnings.get(start) {

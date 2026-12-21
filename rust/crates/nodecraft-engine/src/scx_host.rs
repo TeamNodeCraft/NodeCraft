@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nodecraft_exact::{Affine3, affine_to_scx};
+use nodecraft_solidcore::scx_num::budget::Budget;
+use nodecraft_solidcore::scx_paths;
 use nodecraft_solidcore::{
     BlendFaceKind, Brep, CheckLevel, OpKind, SessionError, SolidBody, cancel, map_scx_error,
     scx_nurbs::Approach,
@@ -42,6 +44,13 @@ pub struct SurfaceSample {
 enum BlendKind {
     Fillet(f64),
     Chamfer(f64),
+}
+
+#[derive(Clone, Copy)]
+enum RevolveMode {
+    Polyline,
+    Spline,
+    SingleBezier,
 }
 
 enum KernelSlot<'a> {
@@ -481,6 +490,331 @@ impl<'a> ScxHost<'a> {
         validate_positive("scale factor", &[factor])?;
         let affine = affine_to_scx(Affine3::from_scale(factor));
         self.transform_body(handle, affine, false)
+    }
+
+    /// Non-uniformly scale a body about the origin by `(sx, sy, sz)`, returning a new handle.
+    pub fn scale_xyz(
+        &mut self,
+        handle: BodyHandle,
+        sx: f64,
+        sy: f64,
+        sz: f64,
+    ) -> Result<BodyHandle, String> {
+        validate_positive("scale factors", &[sx, sy, sz])?;
+        let affine = Affine::from_axes(
+            Vec3::new(sx, 0.0, 0.0),
+            Vec3::new(0.0, sy, 0.0),
+            Vec3::new(0.0, 0.0, sz),
+            Point3::ORIGIN,
+        );
+        self.transform_body(handle, affine, false)
+    }
+
+    /// Revolve a single smooth Bézier 2D `[r, z]` curve (`r >= 0`) around the
+    /// Z-axis by `angle_deg` degrees, producing ONE seamless face with zero
+    /// internal horizontal ring edges.
+    pub fn revolve_bezier(
+        &mut self,
+        controls: &[[f64; 2]],
+        angle_deg: f64,
+    ) -> Result<BodyHandle, String> {
+        self.revolve_2d(controls, angle_deg, RevolveMode::SingleBezier)
+    }
+
+    /// Revolve a 2D `[r, z]` polyline (`r >= 0`) around the Z-axis by `angle_deg`
+    /// degrees (`360.0` for a full solid of revolution). Open profiles are
+    /// closed automatically along the Z-axis (`r = 0`).
+    pub fn revolve_profile(
+        &mut self,
+        points: &[[f64; 2]],
+        angle_deg: f64,
+    ) -> Result<BodyHandle, String> {
+        self.revolve_2d(points, angle_deg, RevolveMode::Polyline)
+    }
+
+    /// Revolve a smooth cubic-spline 2D `[r, z]` profile (`r >= 0`) around the
+    /// Z-axis by `angle_deg` degrees (`360.0` for a full solid of revolution),
+    /// producing a single seamless G1/G2 NURBS surface of revolution.
+    pub fn revolve_spline(
+        &mut self,
+        points: &[[f64; 2]],
+        angle_deg: f64,
+    ) -> Result<BodyHandle, String> {
+        self.revolve_2d(points, angle_deg, RevolveMode::Spline)
+    }
+
+    fn revolve_2d(
+        &mut self,
+        points: &[[f64; 2]],
+        angle_deg: f64,
+        mode: RevolveMode,
+    ) -> Result<BodyHandle, String> {
+        self.check_cancelled()?;
+        if points.len() < 2 {
+            return Err("revolve profile requires at least 2 [r, z] points".into());
+        }
+        for p in points {
+            validate_finite("revolve point", p)?;
+            if p[0] < -1.0e-9 {
+                return Err(format!("revolve radius must be >= 0 (got {})", p[0]));
+            }
+        }
+        if !angle_deg.is_finite() || angle_deg.abs() <= 1.0e-6 {
+            return Err("revolve angle must be non-zero".into());
+        }
+        let turn = if angle_deg.abs() >= 360.0 - 1.0e-6 {
+            scx_make::Turn::Full
+        } else {
+            let rad = angle_deg.to_radians();
+            if rad > 0.0 {
+                scx_make::Turn::Partial { from: 0.0, to: rad }
+            } else {
+                scx_make::Turn::Partial { from: rad, to: 0.0 }
+            }
+        };
+
+        let mut pts: Vec<[f64; 2]> = points.iter().map(|p| [p[0].max(0.0), p[1]]).collect();
+        // Ensure profile runs bottom-to-top (increasing Z) so closing along the
+        // axis produces a clean CCW loop in the (+X = r, +Y = z) revolution plane.
+        if pts.last().unwrap()[1] < pts[0][1] {
+            pts.reverse();
+        }
+        let doc = nodecraft_kernel_profile::document();
+        let mut segs: Vec<Segment> = Vec::new();
+        let p_first = pts[0];
+        let p_last = *pts.last().unwrap();
+
+        // Bottom cap from axis (0, z_first) -> (r_first, z_first) if needed.
+        if p_first[0] > 1.0e-6 {
+            segs.push(Segment::line(
+                Point2::new(0.0, p_first[1]),
+                Point2::new(p_first[0], p_first[1]),
+            ));
+        }
+
+        // Outer profile curve (single Bezier = 1 seamless face, spline spans, or polyline).
+        match mode {
+            RevolveMode::SingleBezier if pts.len() == 4 => {
+                let seg2 = scx_profile::Seg2::Cubic {
+                    p0: Point2::new(pts[0][0], pts[0][1]),
+                    p1: Point2::new(pts[1][0], pts[1][1]),
+                    p2: Point2::new(pts[2][0], pts[2][1]),
+                    p3: Point2::new(pts[3][0], pts[3][1]),
+                };
+                segs.push(
+                    Segment::from_loose(&seg2, doc.resolution())
+                        .map_err(|e| format!("revolve bezier segment: {e:?}"))?,
+                );
+            }
+            RevolveMode::SingleBezier if pts.len() >= 3 => {
+                let ctrl: Vec<Point2> = pts.iter().map(|p| Point2::new(p[0], p[1])).collect();
+                let bez = scx_profile::Bezier::new(&ctrl)
+                    .map_err(|e| format!("revolve_bezier: {e:?}"))?;
+                let seg2 = scx_profile::Seg2::Bezier(bez);
+                segs.push(
+                    Segment::from_loose(&seg2, doc.resolution())
+                        .map_err(|e| format!("revolve bezier segment: {e:?}"))?,
+                );
+            }
+            RevolveMode::Spline if pts.len() >= 3 => {
+                let n = pts.len();
+                for i in 0..(n - 1) {
+                    let p0 = pts[i];
+                    let p3 = pts[i + 1];
+                    let prev = if i == 0 { p0 } else { pts[i - 1] };
+                    let next = if i + 2 >= n { p3 } else { pts[i + 2] };
+                    let t0 = [(p3[0] - prev[0]) / 6.0, (p3[1] - prev[1]) / 6.0];
+                    let t1 = [(next[0] - p0[0]) / 6.0, (next[1] - p0[1]) / 6.0];
+                    let c1 = [(p0[0] + t0[0]).max(0.0), p0[1] + t0[1]];
+                    let c2 = [(p3[0] - t1[0]).max(0.0), p3[1] - t1[1]];
+                    let seg2 = scx_profile::Seg2::Cubic {
+                        p0: Point2::new(p0[0], p0[1]),
+                        p1: Point2::new(c1[0], c1[1]),
+                        p2: Point2::new(c2[0], c2[1]),
+                        p3: Point2::new(p3[0], p3[1]),
+                    };
+                    segs.push(
+                        Segment::from_loose(&seg2, doc.resolution())
+                            .map_err(|e| format!("revolve spline segment: {e:?}"))?,
+                    );
+                }
+            }
+            _ => {
+                for i in 0..(pts.len() - 1) {
+                    segs.push(Segment::line(
+                        Point2::new(pts[i][0], pts[i][1]),
+                        Point2::new(pts[i + 1][0], pts[i + 1][1]),
+                    ));
+                }
+            }
+        }
+
+        // Top cap from (r_last, z_last) -> axis (0, z_last) if needed.
+        if p_last[0] > 1.0e-6 {
+            segs.push(Segment::line(
+                Point2::new(p_last[0], p_last[1]),
+                Point2::new(0.0, p_last[1]),
+            ));
+        }
+
+        // Closing segment down the Z-axis from (0, z_last) -> (0, z_first).
+        if (p_last[1] - p_first[1]).abs() > 1.0e-6 {
+            segs.push(Segment::line(Point2::new(0.0, p_last[1]), Point2::new(0.0, p_first[1])));
+        }
+
+        let region = Region::new_collapsing(segs, Vec::new(), doc.resolution())
+            .map_err(|e| format!("revolve region: {e}"))?;
+        // Frame with +X = world +X (radius), +Y = world +Z (axis), +Z = world -Y.
+        let rev_frame = Frame::new(Point3::ORIGIN, Vec3::new(0.0, -1.0, 0.0), Vec3::X)
+            .ok_or_else(|| "revolve: degenerate frame".to_owned())?;
+        let made = self
+            .kernel
+            .as_mut()
+            .with_cx(|cx| scx_make::revolve(&region, &rev_frame, turn, cx))
+            .map_err(|e| format!("revolve: {e}"))?;
+        Ok(self.push_body(SolidBody::new(Brep::new(made.body))))
+    }
+
+    /// Loft a smooth B-rep solid through horizontal circular stations `[cx, cy, z, radius]`.
+    pub fn loft_circles(&mut self, stations: &[[f64; 4]]) -> Result<BodyHandle, String> {
+        self.check_cancelled()?;
+        if stations.len() < 2 {
+            return Err("loft_circles requires at least 2 stations".into());
+        }
+        let doc = nodecraft_kernel_profile::document();
+        let mut sections = Vec::with_capacity(stations.len());
+        for st in stations {
+            validate_finite("loft station", st)?;
+            validate_positive("loft radius", &[st[3]])?;
+            let frame = Frame::new(Point3::new(st[0], st[1], st[2]), Vec3::Z, Vec3::X)
+                .ok_or_else(|| "loft_circles: degenerate frame".to_owned())?;
+            let r = st[3];
+            let segs = vec![
+                Segment::from_loose(
+                    &scx_profile::Seg2::Arc {
+                        centre: Point2::new(0.0, 0.0),
+                        radius: r,
+                        start: 0.0,
+                        sweep: std::f64::consts::PI,
+                    },
+                    doc.resolution(),
+                )
+                .map_err(|e| format!("loft semicircle 1: {e:?}"))?,
+                Segment::from_loose(
+                    &scx_profile::Seg2::Arc {
+                        centre: Point2::new(0.0, 0.0),
+                        radius: r,
+                        start: std::f64::consts::PI,
+                        sweep: std::f64::consts::PI,
+                    },
+                    doc.resolution(),
+                )
+                .map_err(|e| format!("loft semicircle 2: {e:?}"))?,
+            ];
+            sections.push(scx_make::loft::Section::new(frame, segs));
+        }
+        let made = self
+            .kernel
+            .as_mut()
+            .with_cx(|cx| scx_make::loft::loft(&sections, &scx_make::loft::Loft::new(), cx))
+            .map_err(|e| format!("loft_circles: {e}"))?;
+        Ok(self.push_body(SolidBody::new(Brep::new(made.body))))
+    }
+
+    /// Sweep a smooth circular tube of `radius` along a 3D spline through `points`.
+    pub fn pipe(&mut self, points: &[[f64; 3]], radius: f64) -> Result<BodyHandle, String> {
+        self.check_cancelled()?;
+        if points.len() < 2 {
+            return Err("pipe requires at least 2 3D points".into());
+        }
+        validate_positive("pipe radius", &[radius])?;
+        for p in points {
+            validate_finite("pipe point", p)?;
+        }
+        let doc = nodecraft_kernel_profile::document();
+        let circle_segs = vec![
+            Segment::from_loose(
+                &scx_profile::Seg2::Arc {
+                    centre: Point2::new(0.0, 0.0),
+                    radius,
+                    start: 0.0,
+                    sweep: std::f64::consts::PI,
+                },
+                doc.resolution(),
+            )
+            .map_err(|e| format!("pipe profile 1: {e:?}"))?,
+            Segment::from_loose(
+                &scx_profile::Seg2::Arc {
+                    centre: Point2::new(0.0, 0.0),
+                    radius,
+                    start: std::f64::consts::PI,
+                    sweep: std::f64::consts::PI,
+                },
+                doc.resolution(),
+            )
+            .map_err(|e| format!("pipe profile 2: {e:?}"))?,
+        ];
+        let region = Region::new_collapsing(circle_segs, Vec::new(), doc.resolution())
+            .map_err(|e| format!("pipe profile region: {e}"))?;
+
+        let fit: Vec<Point3> = points.iter().map(|p| Point3::new(p[0], p[1], p[2])).collect();
+        let a = fit[0];
+        let b = *fit.last().unwrap();
+        let chord = b - a;
+        let len = chord.length();
+        if len <= 1.0e-7 {
+            return Err("pipe endpoints are coincident".into());
+        }
+        let is_collinear = fit.len() == 2 || {
+            let dir = chord * (1.0 / len);
+            let tol = (1.0e-6 * len).max(1.0e-7);
+            fit[1..fit.len() - 1].iter().all(|&p| {
+                let v = p - a;
+                (v - dir * v.dot(dir)).length() <= tol
+            })
+        };
+        let pieces = if is_collinear {
+            vec![scx_paths::PathPiece::Segs(vec![scx_paths::PathSeg::Line { a, b }])]
+        } else {
+            vec![scx_paths::PathPiece::Spline { fit, reversed: false }]
+        };
+        let point_path = scx_paths::PointPath { pieces };
+        let p0 = Point3::new(points[0][0], points[0][1], points[0][2]);
+        let p1 = Point3::new(points[1][0], points[1][1], points[1][2]);
+        let mut tangent = Vec3::new(p1.x - p0.x, p1.y - p0.y, p1.z - p0.z);
+        let tlen = tangent.length();
+        if tlen <= 1.0e-9 {
+            return Err("pipe first segment is degenerate".into());
+        }
+        tangent = tangent * (1.0 / tlen);
+        let ref_up = if tangent.dot(Vec3::Z).abs() < 0.9 { Vec3::Z } else { Vec3::X };
+        let x_axis = ref_up.cross(tangent);
+        let x_len = x_axis.length();
+        let frame = Frame::new(p0, tangent, x_axis * (1.0 / x_len))
+            .ok_or_else(|| "pipe: degenerate start frame".to_owned())?;
+        let path_frame = scx_make::PathFrame::Shaped(scx_make::Shape {
+            orientation: scx_make::Orientation::Perpendicular,
+            twist: 0.0,
+            end_scale: 1.0,
+        });
+        let mut budget = Budget::unlimited();
+        let made = self
+            .kernel
+            .as_mut()
+            .with_cx(|cx| {
+                scx_paths::sweep_point_path_with(
+                    &region,
+                    &[],
+                    &frame,
+                    &point_path,
+                    &path_frame,
+                    scx_paths::SweepFold::Allow,
+                    cx,
+                    &mut budget,
+                )
+            })
+            .map_err(|e| format!("pipe: {e:?}"))?;
+        Ok(self.push_body(SolidBody::new(Brep::new(made.body))))
     }
 
     /// Mirror a body across the plane through the origin with normal `(nx, ny, nz)`, returning a new handle.

@@ -19,7 +19,33 @@ impl BuiltinNode for Primitive {
     }
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        Ok(Part::from_arc(ctx.cached_brep(node)?))
+        let mut part = Part::from_arc(ctx.cached_brep(node)?);
+        let [x, y, z] = nodecraft_node_contract::resolve_vec3("primitive", node.values, "pos")
+            .unwrap_or([0.0; 3]);
+        if x != 0.0 || y != 0.0 || z != 0.0 {
+            for body in &mut part.bodies {
+                body.push_transform(crate::BodyTransform::Place {
+                    offset: [x, y, z],
+                    rotation: [0.0; 3],
+                });
+            }
+        }
+        if let Some(frame_part) = ctx.input_part(&["frame"])?
+            && let Some(target_plane) = frame_part.datum_plane()
+        {
+            let aff = super::frame::align_frames_affine(
+                super::frame::world_xy_plane(),
+                target_plane,
+                [0.0; 3],
+                false,
+            );
+            for body in &mut part.bodies {
+                body.placement =
+                    nodecraft_exact::Placement::from_matrix(aff.compose(*body.placement.matrix()));
+                body.realized = Default::default();
+            }
+        }
+        Ok(part)
     }
 
     fn export_terminal(&self) -> bool {

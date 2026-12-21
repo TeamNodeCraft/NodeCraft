@@ -160,9 +160,12 @@ pub struct ViewSettings {
     /// Cast soft directional shadows from the key light.
     #[serde(default = "default_shadows")]
     pub shadows: bool,
-    /// Screen-space ambient occlusion darkening crevices and contact edges.
+    /// Screen-space ambient occlusion, 1-bounce SSGI, and screen-space reflections.
     #[serde(default = "default_ssao")]
     pub ssao: bool,
+    /// Progressive path-traced Studio Global Illumination when camera & geometry settle.
+    #[serde(default = "default_studio_gi")]
+    pub studio_gi: bool,
     /// Opacity of the transform edit ghost layer, 0 = fully transparent,
     /// 1 = fully opaque.
     pub ghost_opacity: f32,
@@ -266,6 +269,12 @@ pub fn default_ssao() -> bool {
     true
 }
 
+/// Progressive Studio Global Illumination is enabled by default in the 3D viewer.
+#[must_use]
+pub fn default_studio_gi() -> bool {
+    true
+}
+
 /// Independent per-request overrides for offscreen scratch 3D captures.
 ///
 /// Every unset field resolves from [`ViewSettings::default()`] (clean shaded
@@ -357,6 +366,7 @@ impl Default for ViewSettings {
             translucent: false,
             shadows: default_shadows(),
             ssao: default_ssao(),
+            studio_gi: default_studio_gi(),
             ghost_opacity: 0.45,
             ignore_look_colors: false,
             edges: true,
@@ -398,6 +408,7 @@ impl ViewSettings {
         self.translucent
             || !self.shadows
             || !self.ssao
+            || !self.studio_gi
             || !self.edges
             || !self.grid
             || self.triangles
@@ -512,6 +523,146 @@ pub struct ProvenanceNodeInfo {
     pub node_type: String,
     pub suppressed: bool,
     pub values: serde_json::Value,
+    /// `(out_port, target_node_id)` pairs for outgoing wires from this node.
+    /// Used by `parameters` nodes in the provenance quick menu to show only
+    /// the parameter keys that feed the picked part's provenance trail.
+    pub outgoing_ports: Vec<(String, String)>,
+}
+
+struct ProvenanceGitEdge {
+    from_row: usize,
+    from_lane: usize,
+    to_row: usize,
+    to_lane: usize,
+}
+
+struct ProvenanceGitGraph {
+    row_lane: Vec<usize>,
+    edges: Vec<ProvenanceGitEdge>,
+    lane_count: usize,
+}
+
+/// Build a compact git-log style lane layout for the displayed provenance trail
+/// (`rows[0]` = latest/downstream at top -> `rows[n-1]` = earliest/upstream at bottom).
+fn build_provenance_git_graph(
+    rows: &[&String],
+    nodes: &std::collections::HashMap<String, ProvenanceNodeInfo>,
+) -> ProvenanceGitGraph {
+    let n = rows.len();
+    if n == 0 {
+        return ProvenanceGitGraph { row_lane: Vec::new(), edges: Vec::new(), lane_count: 1 };
+    }
+    let row_of: std::collections::HashMap<&str, usize> =
+        rows.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+
+    // For each row `i` (downstream), collect its direct upstream parents `p > i`
+    // that appear later in the displayed provenance list.
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u_idx, u_id) in rows.iter().enumerate() {
+        if let Some(info) = nodes.get(*u_id) {
+            for (_, target) in &info.outgoing_ports {
+                if let Some(&d_idx) = row_of.get(target.as_str())
+                    && u_idx > d_idx
+                    && !parents[d_idx].contains(&u_idx)
+                {
+                    parents[d_idx].push(u_idx);
+                }
+            }
+        }
+    }
+    for ps in &mut parents {
+        ps.sort_unstable();
+    }
+
+    // Classic git-log lane assignment: active lanes track which future row they lead to.
+    let mut active: Vec<Option<usize>> = Vec::new();
+    let mut row_lane = vec![0usize; n];
+    let mut edges = Vec::new();
+    let mut max_lane = 0usize;
+
+    for i in 0..n {
+        let lane = if let Some(pos) = active.iter().position(|slot| *slot == Some(i)) {
+            // Clear any duplicate lanes converging into row `i`.
+            for slot in &mut active {
+                if *slot == Some(i) {
+                    *slot = None;
+                }
+            }
+            pos
+        } else if let Some(free) = active.iter().position(Option::is_none) {
+            free
+        } else {
+            active.push(None);
+            active.len() - 1
+        };
+        row_lane[i] = lane;
+        max_lane = max_lane.max(lane);
+
+        if parents[i].is_empty() {
+            // Fallback linear connection if no explicit graph edge was present in `nodes`.
+            if nodes.is_empty() && i + 1 < n {
+                active[lane] = Some(i + 1);
+                edges.push(ProvenanceGitEdge {
+                    from_row: i,
+                    from_lane: lane,
+                    to_row: i + 1,
+                    to_lane: lane,
+                });
+            }
+            continue;
+        }
+
+        // First upstream parent continues straight down `lane`; additional parents
+        // fork cleanly into their own branch lanes.
+        let mut parent_lanes = Vec::with_capacity(parents[i].len());
+        for (k, &p) in parents[i].iter().enumerate() {
+            let p_lane = if k == 0 {
+                active[lane] = Some(p);
+                lane
+            } else if let Some(existing) = active.iter().position(|slot| *slot == Some(p)) {
+                existing
+            } else if let Some(free) = active.iter().position(Option::is_none) {
+                active[free] = Some(p);
+                free
+            } else {
+                active.push(Some(p));
+                active.len() - 1
+            };
+            max_lane = max_lane.max(p_lane);
+            parent_lanes.push((p, p_lane));
+        }
+        for (p, p_lane) in parent_lanes {
+            edges.push(ProvenanceGitEdge {
+                from_row: i,
+                from_lane: lane,
+                to_row: p,
+                to_lane: p_lane,
+            });
+        }
+    }
+
+    ProvenanceGitGraph { row_lane, edges, lane_count: (max_lane + 1).clamp(1, 5) }
+}
+
+/// Return the subset of parameter keys on a `parameters` node that feed
+/// (directly or via upstream Math/List nodes) into `trail`. Falls back to all
+/// keys if no outgoing wire matches `trail`.
+fn related_parameter_keys(info: &ProvenanceNodeInfo, trail: &[String]) -> Vec<String> {
+    let all = nodecraft_engine::data_eval::parameters_output_ports(&info.values);
+    if trail.is_empty() || info.outgoing_ports.is_empty() {
+        return all;
+    }
+    let trail_set: std::collections::HashSet<&str> = trail.iter().map(String::as_str).collect();
+    let related: Vec<String> = all
+        .iter()
+        .filter(|key| {
+            info.outgoing_ports
+                .iter()
+                .any(|(out_port, target)| out_port == *key && trail_set.contains(target.as_str()))
+        })
+        .cloned()
+        .collect();
+    if related.is_empty() { all } else { related }
 }
 
 /// Live edit emitted from a provenance row's quick-controls flyout.
@@ -772,6 +923,12 @@ pub struct Viewport {
     last_size: [usize; 2],
     /// Right-hand chrome inset used when a floating panel covers the viewport.
     pub chrome_right_inset: f32,
+    pub inspector_rect: Option<egui::Rect>,
+    /// Smoothly animated offsets (relative to `viewport.right_top()`) for the
+    /// triad and the three on-screen buttons so dodging the Inspector glides
+    /// instead of snapping, while hit-testing and painting share one position.
+    navigator_chrome_offsets: Option<[egui::Vec2; 4]>,
+    navigator_chrome_last_tick: Option<std::time::Instant>,
     last_full: Option<egui::Rect>,
     last_visible: Option<egui::Rect>,
     pending_view_restore: Option<ViewSnapshot>,
@@ -943,12 +1100,94 @@ struct NavigatorChrome {
 
 impl NavigatorChrome {
     fn at(viewport: egui::Rect, right_inset: f32) -> Self {
-        let layout = crate::view_navigator::layout(viewport, right_inset);
+        Self::at_avoiding(viewport, right_inset, None)
+    }
+
+    /// Lay out the top-right triad and on-screen controls (`Home`, `Projection`,
+    /// `Display`), progressively dodging a tall Inspector panel:
+    /// 1. Normal: triad in top-right, controls stacked vertically below it.
+    /// 2. Inspector hits the vertical controls: move the controls into a
+    ///    horizontal row at the top, left of the triad.
+    /// 3. Inspector goes higher still and hits the triad: shift the triad (and
+    ///    the top row of controls) to the left of the Inspector.
+    fn at_avoiding(viewport: egui::Rect, right_inset: f32, inspector: Option<egui::Rect>) -> Self {
+        const PAD: f32 = 12.0;
+        let base_layout = crate::view_navigator::layout(viewport, right_inset);
+        let base_home = navigator_home_rect(base_layout.outer);
+        let base_projection = navigator_projection_rect(base_layout.outer);
+        let base_display = navigator_view_rect(base_layout.outer);
+
+        let Some(insp) = inspector else {
+            return Self {
+                layout: base_layout,
+                home: base_home,
+                projection: base_projection,
+                display: base_display,
+            };
+        };
+
+        let hits_triad = insp.right() > base_layout.outer.left() - PAD
+            && insp.top() < base_layout.outer.bottom() + PAD;
+        let hits_controls =
+            insp.right() > base_display.left() - PAD && insp.top() < base_display.bottom() + PAD;
+
+        if !hits_triad && !hits_controls {
+            return Self {
+                layout: base_layout,
+                home: base_home,
+                projection: base_projection,
+                display: base_display,
+            };
+        }
+
+        let layout = if hits_triad {
+            let shifted_inset = (viewport.right() - insp.left() + PAD).max(right_inset);
+            let shifted = crate::view_navigator::layout(viewport, shifted_inset);
+            // Once the triad clears the Inspector to the left, there is open
+            // vertical space below it again — put the buttons back in their
+            // right-aligned vertical column under the triad.
+            return Self {
+                layout: shifted,
+                home: navigator_home_rect(shifted.outer),
+                projection: navigator_projection_rect(shifted.outer),
+                display: navigator_view_rect(shifted.outer),
+            };
+        } else {
+            base_layout
+        };
+
+        // Top horizontal row to the left of the triad: Home | Projection | Display.
+        let btn = egui::vec2(30.0, 30.0);
+        let step = 36.0;
+        let row_y = layout.outer.top() + 18.0;
+        let right_x = layout.outer.left() - 12.0 - 15.0;
+        let display = egui::Rect::from_center_size(egui::pos2(right_x, row_y), btn);
+        let projection = egui::Rect::from_center_size(egui::pos2(right_x - step, row_y), btn);
+        let home = egui::Rect::from_center_size(egui::pos2(right_x - step * 2.0, row_y), btn);
+
+        Self { layout, home, projection, display }
+    }
+
+    fn offsets_from(self, anchor: egui::Pos2) -> [egui::Vec2; 4] {
+        [
+            self.layout.centre - anchor,
+            self.home.center() - anchor,
+            self.projection.center() - anchor,
+            self.display.center() - anchor,
+        ]
+    }
+
+    fn with_offsets(self, anchor: egui::Pos2, offsets: [egui::Vec2; 4]) -> Self {
+        let triad_centre = anchor + offsets[0];
+        let triad_delta = triad_centre - self.layout.centre;
+        let mut layout = self.layout;
+        layout.centre = triad_centre;
+        layout.outer = layout.outer.translate(triad_delta);
         Self {
             layout,
-            home: navigator_home_rect(layout.outer),
-            projection: navigator_projection_rect(layout.outer),
-            display: navigator_view_rect(layout.outer),
+            home: egui::Rect::from_center_size(anchor + offsets[1], self.home.size()),
+            projection: egui::Rect::from_center_size(anchor + offsets[2], self.projection.size()),
+            display: egui::Rect::from_center_size(anchor + offsets[3], self.display.size()),
         }
     }
 
@@ -1036,6 +1275,9 @@ impl Default for Viewport {
             dirty: true,
             last_size: [0, 0],
             chrome_right_inset: 0.0,
+            inspector_rect: None,
+            navigator_chrome_offsets: None,
+            navigator_chrome_last_tick: None,
             last_full: None,
             last_visible: None,
             pending_view_restore: None,
@@ -2779,8 +3021,46 @@ impl Viewport {
     /// The top-right chrome's one hit test: the compass box, Home, the
     /// projection toggle and the display cog. `axis_gizmo` draws from the same
     /// [`NavigatorChrome`] value.
+    fn step_navigator_chrome(&mut self, ctx: &egui::Context, viewport: egui::Rect) {
+        let target =
+            NavigatorChrome::at_avoiding(viewport, self.chrome_right_inset, self.inspector_rect);
+        let anchor = viewport.right_top();
+        let goal = target.offsets_from(anchor);
+        let now = std::time::Instant::now();
+        let Some(mut current) = self.navigator_chrome_offsets else {
+            self.navigator_chrome_offsets = Some(goal);
+            self.navigator_chrome_last_tick = Some(now);
+            return;
+        };
+        let dt = self
+            .navigator_chrome_last_tick
+            .map_or(1.0 / 60.0, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .clamp(0.0, 0.1);
+        self.navigator_chrome_last_tick = Some(now);
+        let alpha = 1.0 - (-dt * 18.0).exp();
+        let mut animating = false;
+        for i in 0..4 {
+            let delta = goal[i] - current[i];
+            if delta.length() < 0.5 {
+                current[i] = goal[i];
+            } else {
+                current[i] += delta * alpha;
+                animating = true;
+            }
+        }
+        self.navigator_chrome_offsets = Some(current);
+        if animating {
+            ctx.request_repaint();
+        }
+    }
+
     fn navigator_chrome(&self, viewport: egui::Rect) -> NavigatorChrome {
-        NavigatorChrome::at(viewport, self.chrome_right_inset)
+        let target =
+            NavigatorChrome::at_avoiding(viewport, self.chrome_right_inset, self.inspector_rect);
+        match self.navigator_chrome_offsets {
+            Some(offsets) => target.with_offsets(viewport.right_top(), offsets),
+            None => target,
+        }
     }
 
     /// Whether `pointer` is in the view navigator's chrome, which takes the
@@ -3004,6 +3284,7 @@ impl Viewport {
         self.last_visible = Some(visible);
         self.apply_pending_view_restore(rect, visible);
         self.chrome_blockers.clear();
+        self.step_navigator_chrome(ui.ctx(), rect);
         // One decision for the whole gesture: did the press land on viewport
         // chrome or an overlay? Picking, selection and camera navigation read
         // this, not the current hover position.
@@ -3135,6 +3416,13 @@ impl Viewport {
                 },
             );
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, frame));
+            if let Some(delay) = gpu.gi_repaint_delay() {
+                if delay.is_zero() {
+                    ui.ctx().request_repaint();
+                } else {
+                    ui.ctx().request_repaint_after(delay);
+                }
+            }
             if self.chrome_visible {
                 self.axis_gizmo(ui, rect);
                 // Top selection dock intentionally disabled for the inspector-driven
@@ -3668,6 +3956,10 @@ impl Viewport {
         let theme = crate::theme::get();
         let chevron_width = 22.0_f32;
         let has_any_split = menu.pick.trail.iter().any(|id| self.provenance_nodes.contains_key(id));
+        let rows: Vec<&String> = menu.pick.trail.iter().rev().collect();
+        let git_graph = build_provenance_git_graph(&rows, &self.provenance_nodes);
+        const GIT_LANE_STEP: f32 = 9.0;
+        let pipe_extra_w = (git_graph.lane_count.saturating_sub(1) as f32) * GIT_LANE_STEP;
         let max_label_w = menu
             .pick
             .trail
@@ -3689,8 +3981,12 @@ impl Viewport {
                     .x
             })
             .fold(0.0_f32, f32::max);
-        let extra_w = if has_any_split { 34.0 + chevron_width + 6.0 } else { 34.0 };
-        let menu_width = (max_label_w + extra_w).clamp(150.0, 232.0);
+        let extra_w = if has_any_split {
+            34.0 + pipe_extra_w + chevron_width + 6.0
+        } else {
+            34.0 + pipe_extra_w
+        };
+        let menu_width = (max_label_w + extra_w).clamp(150.0, 260.0);
         let sub_width = 212.0_f32;
         let est_height = 44.0 + (menu.pick.trail.len().max(1) as f32) * 28.0;
         let pos = egui::pos2(
@@ -3767,16 +4063,29 @@ impl Viewport {
                     );
 
                     // Reverse evaluation order: latest at top -> earliest at bottom.
-                    for node_id in menu.pick.trail.iter().rev() {
-                        let info = self.provenance_nodes.get(node_id);
+                    // Collect row geometry so we can paint the git-pipe rails across
+                    // rows cleanly at the exact same position and spacing as the dots.
+                    struct RowPaintMeta {
+                        row_y: f32,
+                        base_x: f32,
+                        is_primary: bool,
+                        is_highlighted: bool,
+                        is_data: bool,
+                    }
+                    let mut row_metas: Vec<RowPaintMeta> = Vec::with_capacity(rows.len());
+
+                    for (row_idx, node_id) in rows.iter().enumerate() {
+                        let info = self.provenance_nodes.get(*node_id);
                         let label = info
                             .map(|n| n.label.as_str())
-                            .or_else(|| self.node_labels.get(node_id).map(String::as_str))
+                            .or_else(|| self.node_labels.get(*node_id).map(String::as_str))
                             .unwrap_or(node_id.as_str());
-                        let is_primary = node_id == &menu.pick.primary_node;
+                        let is_primary = *node_id == &menu.pick.primary_node;
+                        let is_data = info
+                            .is_some_and(|n| nodecraft_node_contract::is_data_node(&n.node_type));
                         let split = info.is_some();
                         let submenu_active =
-                            menu.open_submenu.as_ref().is_some_and(|(id, _)| id == node_id);
+                            menu.open_submenu.as_ref().is_some_and(|(id, _)| id == *node_id);
 
                         let (row_rect, _) = ui.allocate_exact_size(
                             egui::vec2(menu_width, 26.0),
@@ -3820,13 +4129,13 @@ impl Viewport {
                         };
                         let label_resp = ui.interact(
                             label_rect,
-                            egui::Id::new(("provenance-row-label", node_id)),
+                            egui::Id::new(("provenance-row-label", *node_id)),
                             egui::Sense::click(),
                         );
                         let chevron_resp = chevron_rect.map(|rect| {
                             ui.interact(
                                 rect,
-                                egui::Id::new(("provenance-row-chevron", node_id)),
+                                egui::Id::new(("provenance-row-chevron", *node_id)),
                                 egui::Sense::click(),
                             )
                         });
@@ -3835,7 +4144,7 @@ impl Viewport {
 
                         if row_hovered || submenu_active {
                             if row_hovered {
-                                hovered_node = Some(node_id.clone());
+                                hovered_node = Some((*node_id).clone());
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             let fill = if submenu_active {
@@ -3846,22 +4155,19 @@ impl Viewport {
                             ui.painter().rect_filled(row_rect, egui::CornerRadius::same(5), fill);
                         }
                         if chevron_hovered || chevron_resp.as_ref().is_some_and(|r| r.clicked()) {
-                            hovered_chevron = Some((node_id.clone(), row_rect.top()));
+                            hovered_chevron = Some(((*node_id).clone(), row_rect.top()));
                         } else if label_resp.hovered() {
-                            hovered_label_only = Some(node_id.clone());
+                            hovered_label_only = Some((*node_id).clone());
                         }
 
-                        let dot_center = egui::pos2(label_rect.min.x + 10.0, row_rect.center().y);
-                        let dot_color = if is_primary {
-                            theme.color(theme.accent)
-                        } else {
-                            theme.with_alpha(theme.muted, 140)
-                        };
-                        ui.painter().circle_filled(
-                            dot_center,
-                            if is_primary { 3.5 } else { 2.2 },
-                            dot_color,
-                        );
+                        row_metas.push(RowPaintMeta {
+                            row_y: row_rect.center().y,
+                            base_x: label_rect.min.x + 10.0,
+                            is_primary,
+                            is_highlighted: is_primary || row_hovered || submenu_active,
+                            is_data,
+                        });
+                        let _ = row_idx;
 
                         let text_color = if is_primary || row_hovered || submenu_active {
                             theme.color(theme.text)
@@ -3869,7 +4175,7 @@ impl Viewport {
                             theme.color(theme.muted)
                         };
                         ui.painter().text(
-                            egui::pos2(label_rect.min.x + 22.0, row_rect.center().y),
+                            egui::pos2(label_rect.min.x + 22.0 + pipe_extra_w, row_rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             label,
                             egui::FontId::proportional(12.0),
@@ -3901,8 +4207,74 @@ impl Viewport {
                         }
 
                         if label_resp.clicked() {
-                            clicked_node = Some(node_id.clone());
+                            clicked_node = Some((*node_id).clone());
                         }
+                    }
+
+                    // Paint git-pipe rails behind the dots, then crisp node dots on top.
+                    let rail_color = |lane: usize| -> egui::Color32 {
+                        match lane % 3 {
+                            0 => theme.with_alpha(theme.accent, 165),
+                            1 => theme.with_alpha(theme.muted, 170),
+                            _ => theme.with_alpha(theme.accent, 115),
+                        }
+                    };
+                    for edge in &git_graph.edges {
+                        let (Some(a), Some(b)) =
+                            (row_metas.get(edge.from_row), row_metas.get(edge.to_row))
+                        else {
+                            continue;
+                        };
+                        let x0 = a.base_x + (edge.from_lane as f32) * GIT_LANE_STEP;
+                        let x1 = b.base_x + (edge.to_lane as f32) * GIT_LANE_STEP;
+                        let y0 = a.row_y;
+                        let y1 = b.row_y;
+                        let stroke =
+                            egui::Stroke::new(1.4, rail_color(edge.from_lane.max(edge.to_lane)));
+                        if edge.from_lane == edge.to_lane {
+                            ui.painter()
+                                .line_segment([egui::pos2(x0, y0), egui::pos2(x1, y1)], stroke);
+                        } else {
+                            // Smooth git-branch fork / merge curve: curves into the
+                            // branch lane over one row, then runs straight vertically.
+                            let bend_y = (y0 + 26.0).min(y1);
+                            let mid_y = 0.5 * (y0 + bend_y);
+                            ui.painter().add(egui::epaint::CubicBezierShape::from_points_stroke(
+                                [
+                                    egui::pos2(x0, y0),
+                                    egui::pos2(x0, mid_y),
+                                    egui::pos2(x1, mid_y),
+                                    egui::pos2(x1, bend_y),
+                                ],
+                                false,
+                                egui::Color32::TRANSPARENT,
+                                stroke,
+                            ));
+                            if bend_y < y1 - 0.5 {
+                                ui.painter().line_segment(
+                                    [egui::pos2(x1, bend_y), egui::pos2(x1, y1)],
+                                    stroke,
+                                );
+                            }
+                        }
+                    }
+                    for (idx, meta) in row_metas.iter().enumerate() {
+                        let lane = git_graph.row_lane.get(idx).copied().unwrap_or(0);
+                        let center =
+                            egui::pos2(meta.base_x + (lane as f32) * GIT_LANE_STEP, meta.row_y);
+                        let dot_color = if meta.is_data {
+                            egui::Color32::from_rgb(245, 158, 11)
+                        } else if meta.is_primary {
+                            theme.color(theme.accent)
+                        } else if meta.is_highlighted {
+                            theme.color(theme.text)
+                        } else {
+                            theme.with_alpha(theme.muted, 195)
+                        };
+                        let r = if meta.is_primary { 3.5 } else { 2.4 };
+                        // Subtle dark knockout ring so the dot separates crisply from the rail.
+                        ui.painter().circle_filled(center, r + 1.2, theme.color(theme.popup));
+                        ui.painter().circle_filled(center, r, dot_color);
                     }
                 });
             });
@@ -3960,9 +4332,25 @@ impl Viewport {
             && submenu_opacity > 0.01
             && let Some(info) = self.provenance_nodes.get(&sub_node_id).cloned()
         {
-            let quick_fields =
-                nodecraft_node_contract::quick_fields_for(&info.node_type, &info.values);
-            let est_sub_h = 46.0 + (quick_fields.len().max(1) as f32) * 28.0;
+            let is_parameters = nodecraft_node_contract::is_parameters_node(&info.node_type);
+            let param_keys = if is_parameters {
+                related_parameter_keys(&info, &menu.pick.trail)
+            } else {
+                Vec::new()
+            };
+            let total_param_count = if is_parameters {
+                nodecraft_engine::data_eval::parameters_output_ports(&info.values).len()
+            } else {
+                0
+            };
+            let quick_fields = if is_parameters {
+                Vec::new()
+            } else {
+                nodecraft_node_contract::quick_fields_for(&info.node_type, &info.values)
+            };
+            let row_count =
+                if is_parameters { param_keys.len().max(1) } else { quick_fields.len().max(1) };
+            let est_sub_h = 46.0 + (row_count as f32) * 28.0;
             let sub_x = if submenu_on_left {
                 (menu_rect.left() - sub_width - 6.0).max(viewport.min.x + 8.0)
             } else {
@@ -3991,36 +4379,51 @@ impl Viewport {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let sup_label =
-                                        if info.suppressed { "Unsuppress" } else { "Suppress" };
-                                    let sup_btn = egui::Button::new(
-                                        egui::RichText::new(sup_label).size(10.5).color(
-                                            if info.suppressed {
-                                                theme.color(theme.accent)
-                                            } else {
-                                                theme.color(theme.muted)
-                                            },
-                                        ),
-                                    )
-                                    .fill(if info.suppressed {
-                                        theme.with_alpha(theme.accent, 36)
-                                    } else {
-                                        theme.with_alpha(theme.control, 180)
-                                    })
-                                    .corner_radius(egui::CornerRadius::same(4));
-                                    if ui.add(sup_btn).clicked() {
-                                        // Suppressing a node can shift body indices in `plans`;
-                                        // clear the old 3D face/edge index so the highlight
-                                        // never jumps onto a different body.
-                                        self.hovered_edge = None;
-                                        self.hovered_face = None;
-                                        self.selected_edges.clear();
-                                        self.selected_faces.clear();
-                                        self.pending_provenance_quick_actions.push(
-                                            ProvenanceQuickAction::ToggleSuppressed {
-                                                node_id: sub_node_id.clone(),
-                                            },
+                                    if is_parameters && total_param_count > 0 {
+                                        let badge = if param_keys.len() < total_param_count {
+                                            format!("{}/{}", param_keys.len(), total_param_count)
+                                        } else {
+                                            format!("{}", param_keys.len())
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(badge)
+                                                .size(10.5)
+                                                .color(theme.color(theme.muted)),
                                         );
+                                    } else if nodecraft_node_contract::supports_suppress(
+                                        &info.node_type,
+                                    ) {
+                                        let sup_label =
+                                            if info.suppressed { "Unsuppress" } else { "Suppress" };
+                                        let sup_btn = egui::Button::new(
+                                            egui::RichText::new(sup_label).size(10.5).color(
+                                                if info.suppressed {
+                                                    theme.color(theme.accent)
+                                                } else {
+                                                    theme.color(theme.muted)
+                                                },
+                                            ),
+                                        )
+                                        .fill(if info.suppressed {
+                                            theme.with_alpha(theme.accent, 36)
+                                        } else {
+                                            theme.with_alpha(theme.control, 180)
+                                        })
+                                        .corner_radius(egui::CornerRadius::same(4));
+                                        if ui.add(sup_btn).clicked() {
+                                            // Suppressing a node can shift body indices in `plans`;
+                                            // clear the old 3D face/edge index so the highlight
+                                            // never jumps onto a different body.
+                                            self.hovered_edge = None;
+                                            self.hovered_face = None;
+                                            self.selected_edges.clear();
+                                            self.selected_faces.clear();
+                                            self.pending_provenance_quick_actions.push(
+                                                ProvenanceQuickAction::ToggleSuppressed {
+                                                    node_id: sub_node_id.clone(),
+                                                },
+                                            );
+                                        }
                                     }
                                 },
                             );
@@ -4039,7 +4442,134 @@ impl Viewport {
                             egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
                         );
 
-                        if quick_fields.is_empty() {
+                        if is_parameters {
+                            let mut entries = info
+                                .values
+                                .get("entries")
+                                .and_then(serde_json::Value::as_object)
+                                .cloned()
+                                .unwrap_or_else(
+                                    nodecraft_engine::data_eval::default_parameters_entries,
+                                );
+                            let meta = info.values.get("meta").and_then(serde_json::Value::as_object);
+                            let mut entries_dirty = false;
+                            if param_keys.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("No related parameters")
+                                        .size(11.0)
+                                        .color(theme.color(theme.muted)),
+                                );
+                            } else {
+                                for key in &param_keys {
+                                    let Some(val) = entries.get_mut(key) else {
+                                        continue;
+                                    };
+                                    let key_meta = meta
+                                        .and_then(|m| m.get(key))
+                                        .and_then(serde_json::Value::as_object);
+                                    let is_int = key_meta
+                                        .and_then(|m| m.get("kind"))
+                                        .and_then(serde_json::Value::as_str)
+                                        == Some("int");
+                                    let min_bound = key_meta
+                                        .and_then(|m| m.get("min"))
+                                        .and_then(serde_json::Value::as_f64);
+                                    let max_bound = key_meta
+                                        .and_then(|m| m.get("max"))
+                                        .and_then(serde_json::Value::as_f64);
+                                    ui.horizontal(|ui| {
+                                        ui.set_min_height(24.0);
+                                        ui.label(
+                                            egui::RichText::new(key)
+                                                .size(11.5)
+                                                .color(theme.color(theme.muted)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| match val {
+                                                serde_json::Value::Number(num) => {
+                                                    let mut v = num.as_f64().unwrap_or(0.0);
+                                                    let lo = min_bound.unwrap_or(-1.0e6);
+                                                    let hi = max_bound.unwrap_or(1.0e6);
+                                                    let speed = if is_int { 1.0 } else { 0.5 };
+                                                    let decimals = if is_int { 0 } else { 2 };
+                                                    let mut drag = egui::DragValue::new(&mut v)
+                                                        .range(lo..=hi)
+                                                        .speed(speed);
+                                                    if is_int {
+                                                        drag = drag.max_decimals(0);
+                                                    }
+                                                    let mut resp =
+                                                        ui.add_sized([88.0, 20.0], drag);
+                                                    crate::widgets::locked_number_drag(
+                                                        ui,
+                                                        &mut resp,
+                                                        &mut v,
+                                                        speed,
+                                                        decimals,
+                                                        Some(lo),
+                                                        Some(hi),
+                                                    );
+                                                    if resp.changed() {
+                                                        let clamped = v.clamp(lo, hi);
+                                                        if is_int {
+                                                            *val = serde_json::json!(
+                                                                clamped.round() as i64
+                                                            );
+                                                        } else {
+                                                            *val = serde_json::json!(clamped);
+                                                        }
+                                                        entries_dirty = true;
+                                                    }
+                                                }
+                                                serde_json::Value::Bool(b) => {
+                                                    if crate::widgets::switch(ui, b).changed() {
+                                                        entries_dirty = true;
+                                                    }
+                                                }
+                                                serde_json::Value::String(s) => {
+                                                    if ui
+                                                        .add_sized(
+                                                            [96.0, 20.0],
+                                                            egui::TextEdit::singleline(s),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        entries_dirty = true;
+                                                    }
+                                                }
+                                                serde_json::Value::Array(items) => {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "[{} items]",
+                                                            items.len()
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(theme.color(theme.muted)),
+                                                    );
+                                                }
+                                                _ => {
+                                                    ui.label(
+                                                        egui::RichText::new(val.to_string())
+                                                            .size(11.0)
+                                                            .color(theme.color(theme.muted)),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            }
+                            if entries_dirty {
+                                self.pending_provenance_quick_actions.push(
+                                    ProvenanceQuickAction::SetValue {
+                                        node_id: sub_node_id.clone(),
+                                        field: "entries".to_owned(),
+                                        value: serde_json::Value::Object(entries),
+                                    },
+                                );
+                            }
+                        } else if quick_fields.is_empty() {
                             ui.label(
                                 egui::RichText::new("No quick parameters")
                                     .size(11.0)
@@ -4178,6 +4708,109 @@ impl Viewport {
                                                         }
                                                     },
                                                 );
+                                            }
+                                            nodecraft_node_contract::FieldKind::Vec2 {
+                                                step,
+                                                ..
+                                            } => {
+                                                let mut v = nodecraft_node_contract::resolve_vec2(
+                                                    &info.node_type,
+                                                    &info.values,
+                                                    spec.key,
+                                                )
+                                                .unwrap_or([0.0, 0.0]);
+                                                let mut dirty = false;
+                                                for i in (0..2).rev() {
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut v[i])
+                                                                .speed(step)
+                                                                .max_decimals(2),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                }
+                                                if dirty {
+                                                    self.pending_provenance_quick_actions.push(
+                                                        ProvenanceQuickAction::SetValue {
+                                                            node_id: sub_node_id.clone(),
+                                                            field: spec.key.to_owned(),
+                                                            value: serde_json::json!(v),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            nodecraft_node_contract::FieldKind::Vec3 {
+                                                step,
+                                                ..
+                                            } => {
+                                                let mut v = nodecraft_node_contract::resolve_vec3(
+                                                    &info.node_type,
+                                                    &info.values,
+                                                    spec.key,
+                                                )
+                                                .unwrap_or([0.0, 0.0, 0.0]);
+                                                let mut dirty = false;
+                                                for i in (0..3).rev() {
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut v[i])
+                                                                .speed(step)
+                                                                .max_decimals(2),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                }
+                                                if dirty {
+                                                    self.pending_provenance_quick_actions.push(
+                                                        ProvenanceQuickAction::SetValue {
+                                                            node_id: sub_node_id.clone(),
+                                                            field: spec.key.to_owned(),
+                                                            value: serde_json::json!(v),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                            nodecraft_node_contract::FieldKind::Quat { step } => {
+                                                let q = nodecraft_node_contract::resolve_quat(
+                                                    &info.node_type,
+                                                    &info.values,
+                                                    spec.key,
+                                                )
+                                                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                                                let mut euler =
+                                                    nodecraft_node_contract::quat_to_euler_deg(q);
+                                                let mut dirty = false;
+                                                for i in (0..3).rev() {
+                                                    if ui
+                                                        .add(
+                                                            egui::DragValue::new(&mut euler[i])
+                                                                .speed(step)
+                                                                .suffix("°")
+                                                                .max_decimals(1),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        dirty = true;
+                                                    }
+                                                }
+                                                if dirty {
+                                                    self.pending_provenance_quick_actions.push(
+                                                        ProvenanceQuickAction::SetValue {
+                                                            node_id: sub_node_id.clone(),
+                                                            field: spec.key.to_owned(),
+                                                            value: serde_json::json!(
+                                                                nodecraft_node_contract::euler_deg_to_quat(
+                                                                    euler
+                                                                )
+                                                            ),
+                                                        },
+                                                    );
+                                                }
                                             }
                                             nodecraft_node_contract::FieldKind::Text => {
                                                 let mut text =
@@ -4830,6 +5463,26 @@ impl Viewport {
                             egui::Stroke::NONE,
                         ));
                     }
+                    // Draw crisp RGB local coordinate triad (X red, Y green, Z blue)
+                    // at the plane/frame origin so datum orientation is immediately legible.
+                    let triad_len = extent * 0.42;
+                    if let Some(o) = self.project_world_datum(plane.origin, viewport) {
+                        for (axis_vec, color) in [
+                            (plane.x, egui::Color32::from_rgb(239, 68, 68)),
+                            (plane.y, egui::Color32::from_rgb(34, 197, 94)),
+                            (plane.normal, egui::Color32::from_rgb(59, 130, 246)),
+                        ] {
+                            let tip_world = [
+                                plane.origin[0] + axis_vec[0] * triad_len,
+                                plane.origin[1] + axis_vec[1] * triad_len,
+                                plane.origin[2] + axis_vec[2] * triad_len,
+                            ];
+                            if let Some(tip) = self.project_world_datum(tip_world, viewport) {
+                                painter.line_segment([o, tip], egui::Stroke::new(1.75, color));
+                            }
+                        }
+                        painter.circle_filled(o, 3.0, egui::Color32::WHITE);
+                    }
                 }
             }
         }
@@ -5230,8 +5883,9 @@ impl Viewport {
         // Home / isometric button directly under the compass, as before the
         // navigator port. Its right edge shares the compass box's right edge
         // and its 30-point hit area carries only a hover highlight.
-        let icon_rect = navigator_home_icon_rect(layout.outer);
         let home_rect = chrome.home;
+        let icon_rect =
+            egui::Rect::from_center_size(home_rect.center(), egui::Vec2::splat(icon_size));
         let home = ui
             .interact(home_rect, egui::Id::new("viewport-axis-home"), egui::Sense::click())
             .on_hover_text("Home / isometric view");
@@ -5263,8 +5917,9 @@ impl Viewport {
         ui.put(icon_rect, image);
 
         // Projection toggle directly below the Home button.
-        let perspective_icon = navigator_projection_icon_rect(layout.outer);
         let perspective_rect = chrome.projection;
+        let perspective_icon =
+            egui::Rect::from_center_size(perspective_rect.center(), egui::Vec2::splat(icon_size));
         let perspective = ui
             .interact(
                 perspective_rect,
@@ -5311,8 +5966,9 @@ impl Viewport {
         ui.put(perspective_icon, image);
 
         // Display-mode list below the projection toggle.
-        let view_icon = navigator_view_icon_rect(layout.outer);
         let view_rect = chrome.display;
+        let view_icon =
+            egui::Rect::from_center_size(view_rect.center(), egui::Vec2::splat(icon_size));
         let view = ui
             .interact(view_rect, egui::Id::new("viewport-view-modes"), egui::Sense::click())
             .on_hover_text("Display modes");
@@ -5490,6 +6146,7 @@ impl Viewport {
                 Self::settings_section(ui, "Display");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.shadows, "Shadows");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.ssao, "Ambient occlusion");
+                changed |= crate::theme::menu_toggle(ui, &mut edited.studio_gi, "Studio GI");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.translucent, "Translucent");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.edges, "Edges");
                 if edited.edges {
@@ -7486,5 +8143,76 @@ mod tests {
         viewport.clear_provenance_selection();
         assert!(viewport.selected_edges.is_empty());
         assert!(viewport.selected_faces.is_empty());
+    }
+
+    #[test]
+    fn navigator_chrome_dodges_tall_inspector_in_two_stages() {
+        let vp = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 700.0));
+        let normal = NavigatorChrome::at_avoiding(vp, 0.0, None);
+
+        // Short inspector well below controls: layout stays unchanged.
+        let short_insp =
+            egui::Rect::from_min_max(egui::pos2(700.0, 420.0), egui::pos2(988.0, 688.0));
+        assert_eq!(NavigatorChrome::at_avoiding(vp, 0.0, Some(short_insp)), normal);
+
+        // Stage 1: inspector reaches the vertical controls -> controls move to top row
+        // left of the triad, while the triad stays in the top-right corner.
+        let mid_insp = egui::Rect::from_min_max(
+            egui::pos2(700.0, normal.display.bottom() - 4.0),
+            egui::pos2(988.0, 688.0),
+        );
+        let stage1 = NavigatorChrome::at_avoiding(vp, 0.0, Some(mid_insp));
+        assert_eq!(stage1.layout.outer, normal.layout.outer);
+        assert_eq!(stage1.home.center().y, stage1.projection.center().y);
+        assert_eq!(stage1.projection.center().y, stage1.display.center().y);
+        assert!(stage1.display.right() < stage1.layout.outer.left());
+
+        // Stage 2: inspector reaches the triad -> triad shifts left of inspector and
+        // the buttons return to their vertical column on the right below the triad.
+        let tall_insp = egui::Rect::from_min_max(
+            egui::pos2(700.0, normal.layout.outer.bottom() - 4.0),
+            egui::pos2(988.0, 688.0),
+        );
+        let stage2 = NavigatorChrome::at_avoiding(vp, 0.0, Some(tall_insp));
+        assert!(stage2.layout.outer.right() <= tall_insp.left());
+        assert_eq!(stage2.home.center().x, stage2.projection.center().x);
+        assert_eq!(stage2.projection.center().x, stage2.display.center().x);
+        assert!(stage2.home.top() > stage2.layout.outer.bottom());
+        assert!(stage2.display.right() <= tall_insp.left());
+    }
+
+    #[test]
+    fn related_parameter_keys_filters_to_picked_part_trail() {
+        let info = ProvenanceNodeInfo {
+            label: "Parameters".into(),
+            node_type: "parameters".into(),
+            suppressed: false,
+            values: serde_json::json!({
+                "entries": {
+                    "core_r": 18.5,
+                    "booster_h": 220.0,
+                    "interstage_h": 36.0,
+                    "stage2_h": 64.0,
+                    "fin_count": 4
+                }
+            }),
+            outgoing_ports: vec![
+                ("core_r".into(), "interstage_r".into()),
+                ("interstage_h".into(), "interstage_cyl".into()),
+                ("booster_h".into(), "interstage_z".into()),
+                ("stage2_h".into(), "stage2_cyl".into()),
+                ("fin_count".into(), "fin_pattern".into()),
+            ],
+        };
+        let trail = vec![
+            "rocket_params".to_owned(),
+            "interstage_r".to_owned(),
+            "interstage_cyl".to_owned(),
+            "interstage_z".to_owned(),
+            "interstage_place".to_owned(),
+            "rocket_assembly".to_owned(),
+        ];
+        let related = related_parameter_keys(&info, &trail);
+        assert_eq!(related, vec!["booster_h", "core_r", "interstage_h"]);
     }
 }

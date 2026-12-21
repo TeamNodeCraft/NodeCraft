@@ -11,6 +11,25 @@ use crate::{Part, RequestIndex, contract_number, contract_text};
 
 use super::{BuiltinNode, NodeView, PartEval, ProfileInput};
 
+/// Resolve the extrusion depth from `node.values`.
+///
+/// Orange data wires may target either `distance` (the data-port name) or
+/// `amount` (the contract field name). When `distance` is explicitly provided
+/// as a finite number, it takes precedence over a stored default `amount`;
+/// otherwise we fall back to the `extrude.amount` contract field.
+fn extrude_amount(values: &serde_json::Value) -> f64 {
+    if let Some(distance) = values
+        .get("distance")
+        .and_then(|value| {
+            value.as_f64().or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })
+        .filter(|value| value.is_finite())
+    {
+        return distance;
+    }
+    contract_number("extrude", values, "amount")
+}
+
 /// Registered for the `extrude` contract id.
 pub(crate) struct Extrude;
 
@@ -21,19 +40,97 @@ impl BuiltinNode for Extrude {
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
         let profile = ctx.input_profile(&["profile", "shape"])?;
-        let amount = contract_number("extrude", &node.values, "amount");
+        let amount = extrude_amount(node.values);
+        let start_offset = contract_number("extrude", node.values, "startOffset");
+        let target_frame = ctx.input_part(&["frame"])?.as_deref().and_then(Part::datum_plane);
         match profile {
             ProfileInput::Sketches(sketches) => {
                 let mut bodies = Vec::with_capacity(sketches.len());
                 for output in sketches {
-                    let brep = ctx
-                        .execute_warned(ExactNodeTask::ExtrudeSketch { output, amount })?
-                        .output
-                        .into_brep()
-                        .ok_or_else(|| "sketch extrude task returned no shape".to_owned())?;
-                    bodies.push(nodecraft_solidcore::SolidBody::new(brep));
+                    if output.profiles.len() <= 1 {
+                        let brep = ctx
+                            .execute_warned(ExactNodeTask::ExtrudeSketch { output, amount })?
+                            .output
+                            .into_brep()
+                            .ok_or_else(|| "sketch extrude task returned no shape".to_owned())?;
+                        bodies.push(nodecraft_solidcore::SolidBody::new(brep));
+                    } else {
+                        // `find_profiles` already attaches nested inner loops as holes on
+                        // their enclosing `Profile`, while disjoint closed loops become
+                        // separate `Profile` entries. Extrude each profile into its own
+                        // solid body through the shared `ExtrudeSketch` path.
+                        bodies.reserve(output.profiles.len());
+                        for profile in &output.profiles {
+                            let mut single = (*output).clone();
+                            single.profiles = vec![profile.clone()];
+                            let brep = ctx
+                                .execute_warned(ExactNodeTask::ExtrudeSketch {
+                                    output: std::sync::Arc::new(single),
+                                    amount,
+                                })?
+                                .output
+                                .into_brep()
+                                .ok_or_else(|| {
+                                    "sketch extrude task returned no shape".to_owned()
+                                })?;
+                            bodies.push(nodecraft_solidcore::SolidBody::new(brep));
+                        }
+                    }
                 }
-                Ok(Part::from_bodies(bodies))
+                let mut tool_part = Part::from_bodies(bodies);
+                if start_offset.is_finite() && start_offset.abs() > 1.0e-12 {
+                    for body in &mut tool_part.bodies {
+                        body.push_transform(crate::BodyTransform::Place {
+                            offset: [0.0, 0.0, start_offset],
+                            rotation: [0.0; 3],
+                        });
+                    }
+                }
+                if let Some(plane) = target_frame {
+                    let aff = super::frame::align_frames_affine(
+                        super::frame::world_xy_plane(),
+                        plane,
+                        [0.0; 3],
+                        false,
+                    );
+                    for body in &mut tool_part.bodies {
+                        body.placement = nodecraft_exact::Placement::from_matrix(
+                            aff.compose(*body.placement.matrix()),
+                        );
+                        body.realized = Default::default();
+                    }
+                }
+                let operation = contract_text("extrude", node.values, "operation");
+                if operation != "new"
+                    && let Some(target) = ctx.input_part(&["shape"])?
+                    && !target.bodies.is_empty()
+                {
+                    let op = match operation.as_ref() {
+                        "join" => scx_boolean::BooleanOp::Union,
+                        "cut" => scx_boolean::BooleanOp::Subtract,
+                        "intersect" => scx_boolean::BooleanOp::Intersect,
+                        _ => return Ok(tool_part),
+                    };
+                    let merged_provenance = crate::merge_provenances(
+                        target
+                            .bodies
+                            .iter()
+                            .chain(tool_part.bodies.iter())
+                            .map(|body| body.provenance.as_slice()),
+                    );
+                    let result = ctx.execute_warned(ExactNodeTask::BooleanLists {
+                        op,
+                        a: target.realized_bodies()?,
+                        b: tool_part.realized_bodies()?,
+                    })?;
+                    ctx.warn(result.warnings);
+                    let shapes = result
+                        .output
+                        .into_shapes()
+                        .ok_or_else(|| "Extrude boolean task returned no shapes".to_owned())?;
+                    return Ok(Part::from_bodies(shapes).with_provenance(merged_provenance));
+                }
+                Ok(tool_part)
             }
             ProfileInput::Body(source) => {
                 // The same face-reference resolver Shell and Offset Faces use:
@@ -352,5 +449,91 @@ mod tests {
             copy.blend_marks().values().map(|kind| format!("{kind:?}")).collect();
         let blends = copy.blend_marks().len();
         assert_eq!(blends, 1, "the round stays an exact blend: {kinds:?}");
+    }
+
+    /// Multiple disjoint closed loops in a single `SketchOutput` each extrude
+    /// into their own solid body in the returned `Part`.
+    #[test]
+    fn extrude_disjoint_loops_produces_multiple_bodies() {
+        let mut sketch = crate::sketch::Sketch::new();
+        for offset_x in [-30.0, 0.0, 30.0] {
+            let a = sketch.add_point(crate::sketch::Vec2::new(offset_x - 5.0, -5.0), None).unwrap();
+            let b = sketch.add_point(crate::sketch::Vec2::new(offset_x + 5.0, -5.0), None).unwrap();
+            let c = sketch.add_point(crate::sketch::Vec2::new(offset_x + 5.0, 5.0), None).unwrap();
+            let d = sketch.add_point(crate::sketch::Vec2::new(offset_x - 5.0, 5.0), None).unwrap();
+            sketch.add_line_pts(a, b, None).unwrap();
+            sketch.add_line_pts(b, c, None).unwrap();
+            sketch.add_line_pts(c, d, None).unwrap();
+            sketch.add_line_pts(d, a, None).unwrap();
+        }
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["extrude"], "meshTargets": [],
+            "nodes": [
+                {"id": "sketch", "type": "sketch", "values": {"sketch": serde_json::to_value(&sketch).unwrap()}, "cache": {"key": "sketch"}},
+                {"id": "extrude", "type": "extrude", "values": {"amount": 8.0, "operation": "new"}, "cache": {"key": "extrude"}}
+            ],
+            "connections": [{"from": "sketch", "to": "extrude", "in": "profile", "out": "sketch"}]
+        }))
+        .expect("multi-loop extrude request");
+
+        let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("extrude").expect("extrude exact part");
+        assert_eq!(part.bodies.len(), 3, "three disjoint squares must produce three solid bodies");
+        for (idx, body) in part.bodies.iter().enumerate() {
+            let vol = volume(&body.brep);
+            assert!((vol - 800.0).abs() < 1.0, "body {idx}: 10 x 10 x 8 = 800, got {vol}");
+        }
+    }
+
+    /// An outer loop with a nested inner hole loop still produces a single
+    /// hollow solid body (preserving flange / bolt-hole behavior).
+    #[test]
+    fn extrude_outer_loop_with_inner_hole_produces_one_hollow_body() {
+        let mut sketch = square_sketch();
+        // Inner circular hole of radius 4 inside the 20 x 20 square.
+        sketch.add_circle(crate::sketch::Vec2::ZERO, 4.0, None, None).unwrap();
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["extrude"], "meshTargets": [],
+            "nodes": [
+                {"id": "sketch", "type": "sketch", "values": {"sketch": serde_json::to_value(&sketch).unwrap()}, "cache": {"key": "sketch"}},
+                {"id": "extrude", "type": "extrude", "values": {"amount": 10.0, "operation": "new"}, "cache": {"key": "extrude"}}
+            ],
+            "connections": [{"from": "sketch", "to": "extrude", "in": "profile", "out": "sketch"}]
+        }))
+        .expect("hollow extrude request");
+
+        let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("extrude").expect("extrude exact part");
+        assert_eq!(part.bodies.len(), 1, "outer + nested hole must produce one hollow body");
+        let expected_volume = (400.0 - std::f64::consts::PI * 16.0) * 10.0;
+        let actual_volume = volume(&part.bodies[0].brep);
+        assert!(
+            (actual_volume - expected_volume).abs() < 2.0,
+            "expected hollow volume {expected_volume}, got {actual_volume}"
+        );
+    }
+
+    /// Both `distance` (data-wire port) and `amount` (contract field) drive the
+    /// extrusion depth cleanly.
+    #[test]
+    fn extrude_accepts_distance_parameter_fallback() {
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["extrude"], "meshTargets": [],
+            "nodes": [
+                {"id": "sketch", "type": "sketch", "values": {"sketch": serde_json::to_value(square_sketch()).unwrap()}, "cache": {"key": "sketch"}},
+                {"id": "extrude", "type": "extrude", "values": {"amount": 10.0, "distance": 15.0, "operation": "new"}, "cache": {"key": "extrude"}}
+            ],
+            "connections": [{"from": "sketch", "to": "extrude", "in": "profile", "out": "sketch"}]
+        }))
+        .expect("distance extrude request");
+
+        let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("extrude").expect("extrude exact part");
+        assert_eq!(part.bodies.len(), 1);
+        assert!((volume(&part.bodies[0].brep) - 6_000.0).abs() < 1.0, "20 x 20 x 15");
+        exact_bounds(part, [-10.0, -10.0, 0.0], [10.0, 10.0, 15.0]);
     }
 }

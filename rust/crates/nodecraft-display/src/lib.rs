@@ -454,6 +454,16 @@ fn export_options(values: &serde_json::Value) -> Result<nodecraft_step::StepExpo
             .and_then(serde_json::Value::as_str)
             .unwrap_or("solid")
             .to_string(),
+        part_number: values
+            .get("partNumber")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        revision: values
+            .get("revision")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         schema: values
             .get("schema")
             .and_then(serde_json::Value::as_str)
