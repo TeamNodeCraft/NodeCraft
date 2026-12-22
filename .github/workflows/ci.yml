@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # CI builds are one-shot; disabling incremental artifacts and debuginfo for
+  # dev/test builds keeps target/ well within the ~14 GB Windows runner disk
+  # budget and avoids multi-hour PDB/DWARF link overhead.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
   check:
     permissions:
@@ -42,26 +49,6 @@ jobs:
           cargo test --manifest-path rust/Cargo.toml
           -p nodecraft -p nodecraft-node-canvas -p nodecraft-session
           -p nodecraft-layers
-      - name: Verify Windows portable static-CRT build
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: |
-          cargo build --manifest-path rust/Cargo.toml -p nodecraft
-          $exe = "rust/target/debug/nodecraft.exe"
-          if (-not (Test-Path $exe)) { throw "Missing $exe" }
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
-            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
-            Select-Object -First 1 -ExpandProperty FullName
-          if (-not $dumpbin) { throw "dumpbin.exe not found" }
-          $deps = & $dumpbin /dependents $exe | Out-String
-          Write-Host $deps
-          if ($deps -match '(?i)(VCRUNTIME140|MSVCP140|CONCRT140)') {
-            throw "nodecraft.exe dynamically depends on MSVC runtime DLLs; expected static CRT."
-          }
       # GitHub only shows job logs to signed-in users. When the tests fail on a
       # push, run them again (already built, so this is quick) with the output
       # captured, and attach it to the public `ci-logs` release so anyone can
@@ -84,3 +71,31 @@ jobs:
           url="https://github.com/${{ github.repository }}/releases/download/ci-logs/$log"
           echo "::error title=Test log::$url"
           { echo "### Failing test log"; echo; echo "$url"; } >> "$GITHUB_STEP_SUMMARY"
+
+  windows-portable:
+    name: Windows portable static-CRT check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Verify Windows portable static-CRT build
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --manifest-path rust/Cargo.toml -p nodecraft --target x86_64-pc-windows-msvc
+          $exe = "rust/target/x86_64-pc-windows-msvc/debug/nodecraft.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = & $dumpbin /dependents $exe | Out-String
+          Write-Host $deps
+          if ($deps -match '(?i)(VCRUNTIME140|MSVCP140|CONCRT140)') {
+            throw "nodecraft.exe dynamically depends on MSVC runtime DLLs; expected static CRT."
+          }

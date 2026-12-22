@@ -6,6 +6,9 @@ on:
     tags:
       - "v*"
 
+env:
+  CARGO_INCREMENTAL: 0
+
 jobs:
   macos:
     name: macOS universal
@@ -49,14 +52,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
       - name: Build portable executable (static CRT)
         env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-        run: cargo build --release --locked --manifest-path rust/Cargo.toml -p nodecraft
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release --locked --manifest-path rust/Cargo.toml -p nodecraft --target x86_64-pc-windows-msvc
       - name: Verify static CRT (no VCRUNTIME140 / MSVCP140 dependency)
         shell: pwsh
         run: |
-          $exe = "rust/target/release/nodecraft.exe"
+          $exe = "rust/target/x86_64-pc-windows-msvc/release/nodecraft.exe"
           if (-not (Test-Path $exe)) { throw "Missing $exe" }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -74,8 +79,11 @@ jobs:
         run: |
           $stage = "dist/NodeCraft"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item rust/target/release/nodecraft.exe "$stage/NodeCraft.exe"
+          Copy-Item rust/target/x86_64-pc-windows-msvc/release/nodecraft.exe "$stage/NodeCraft.exe"
           Set-Content -Path "$stage/portable.txt" -Value "NodeCraft stores settings in ./config/settings.json when this file is present."
+          if (Test-Path samples) {
+            Copy-Item -Recurse -Force samples "$stage/samples"
+          }
           if (Test-Path examples) {
             Copy-Item -Recurse -Force examples "$stage/examples"
           }
