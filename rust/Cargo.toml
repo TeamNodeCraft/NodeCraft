@@ -7,6 +7,9 @@ members = [
   "crates/nodecraft-node-contract",
   "crates/nodecraft-kernel",
   "crates/nodecraft-worker",
+  "crates/nodecraft-data",
+  "crates/nodecraft-script",
+  "crates/nodecraft-drawing",
   "crates/nodecraft-engine",
   "crates/nodecraft-display",
   "crates/nodecraft-mesh",
@@ -18,6 +21,7 @@ members = [
   "crates/nodecraft-node-canvas",
   "crates/nodecraft-color-picker",
   "crates/nodecraft-script-editor",
+  "crates/nodecraft-partdown",
   "crates/nodecraft-session",
   "crates/nodecraft-sketch",
   "crates/nodecraft-solidcore",
@@ -97,7 +101,8 @@ scx-threads = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b
 scx-deform = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
 scx-surfacing = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
 scx-weld = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-# cadmpeg (CADIR) is pinned to exactly the versions and features SolidCraft pins.
-cadmpeg-core = "=0.6.12"
-cadmpeg-ir = "=0.6.12"
-cadmpeg-registry = { version = "=0.6.12", default-features = false, features = ["fcstd", "rhino", "step", "usd"] }
+# cadmpeg (CADIR) for native CAD project import (STEP, FreeCAD, Rhino, USD,
+# SolidWorks, Fusion, Parasolid, IGES, ACIS, Onshape, SolidCraft, etc.).
+cadmpeg-core = "=0.7.12"
+cadmpeg-ir = "=0.7.12"
+cadmpeg-registry = "=0.7.12"

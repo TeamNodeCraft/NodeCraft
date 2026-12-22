@@ -10,14 +10,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 
-use cadmpeg_core::decode::{
-    DecodeArena, DecodeContext, DecodeDepth, DecodeMode, DecodePolicy, ResourceLimits, View,
-};
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodePolicy, ResourceLimits, View};
 use cadmpeg_ir::codec::{Codec, DecodeFailure, DecodeOptions};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::geometry as cg;
 use cadmpeg_ir::math::{Point3, Vector3};
-use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, PrototypeReference};
+use cadmpeg_ir::products::{Occurrence, ProductDefinition, Storage};
 use cadmpeg_ir::topology as ct;
 use cadmpeg_ir::transform::Transform;
 use cadmpeg_ir::units::{OrthonormalFrame3, UnitVector3};
@@ -48,7 +46,6 @@ fn extension_of(path: &str) -> String {
 /// The decode policy: cadmpeg's tight service profile under our input cap.
 fn policy() -> DecodePolicy {
     DecodePolicy {
-        mode: DecodeMode::Salvage,
         limits: ResourceLimits { max_input_bytes: MAX_INPUT_BYTES, ..ResourceLimits::service() },
     }
 }
@@ -130,7 +127,7 @@ fn read_inner(bytes: &[u8], path: &str) -> Result<CadImport, String> {
         .map_err(|e| format!("{path}: {e}"))?
         .ok_or_else(|| format!("{path}: unrecognised file contents"))?;
     let format = codec.id().as_str().to_string();
-    let options = DecodeOptions { depth: DecodeDepth::Full, policy: self::policy() };
+    let options = DecodeOptions { policy: self::policy(), ..DecodeOptions::default() };
     let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|error| match error {
         DecodeFailure::Codec(error) => {
             format!("{path}: could not read this {format} file: {error}")
@@ -152,8 +149,7 @@ fn read_inner(bytes: &[u8], path: &str) -> Result<CadImport, String> {
     let arena = DecodeArena::new();
     let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64)
         .map_err(|error| error.to_string())?;
-    let validation =
-        validate_neutral_for_decode(&ctx, &ir, Vec::new()).map_err(|error| error.to_string())?;
+    let validation = validate_neutral_for_decode(&ctx, &ir).map_err(|error| error.to_string())?;
     ctx.finish_session().map_err(|error| error.to_string())?;
     warnings.extend(
         validation
@@ -175,7 +171,7 @@ fn read_inner(bytes: &[u8], path: &str) -> Result<CadImport, String> {
     let placements = Placements::of(&ir);
     warnings.extend(placements.warnings.iter().cloned());
     let by_id: BTreeMap<&str, &ct::Body> =
-        ir.model.bodies.iter().map(|body| (body.id.as_str(), body)).collect();
+        ir.geometry.bodies.iter().map(|body| (body.id.as_str(), body)).collect();
 
     let mut bodies = Vec::new();
     let mut failures = Vec::new();
@@ -306,6 +302,19 @@ fn read_inner(bytes: &[u8], path: &str) -> Result<CadImport, String> {
     let system = match format.as_str() {
         "fcstd" => "FreeCAD".to_string(),
         "rhino" => "Rhino".to_string(),
+        "sldprt" => "SolidWorks".to_string(),
+        "f3d" => "Fusion".to_string(),
+        "xt" => "Parasolid".to_string(),
+        "iges" => "IGES".to_string(),
+        "sat" => "ACIS".to_string(),
+        "inventor" => "Inventor".to_string(),
+        "solidedge" => "Solid Edge".to_string(),
+        "catia" => "CATIA".to_string(),
+        "creo" => "Creo".to_string(),
+        "nx" => "NX".to_string(),
+        "solidcraft" => "SolidCraft".to_string(),
+        "onshape" => "Onshape".to_string(),
+        "usd" => "OpenUSD".to_string(),
         other => other.to_string(),
     };
     let solid_types = types.per_solid.clone();
@@ -356,7 +365,7 @@ fn add_solid(types: &mut CadTypeReport, solid: CadSolidTypeReport) {
 /// states none.
 pub fn to_model(ir: &CadIr) -> Model {
     let points: HashMap<&str, [f64; 3]> = ir
-        .model
+        .geometry
         .points
         .iter()
         .map(|point| (point.id.as_str(), point3(point.position().get())))
@@ -391,42 +400,58 @@ struct Converter<'a> {
 
 impl Converter<'_> {
     fn convert(&mut self, ir: &CadIr) {
-        for curve in &ir.model.curves {
+        for curve in &ir.geometry.curves {
             let carrier = self.curve_geometry(curve.id.as_str(), &curve.geometry);
             self.model.curves.push(scx_cadir::Curve { id: curve.id.as_str().to_owned(), carrier });
         }
-        for surface in &ir.model.surfaces {
+        for surface in &ir.geometry.surfaces {
             let carrier = self.surface_geometry(surface.id.as_str(), &surface.geometry);
             self.model
                 .surfaces
                 .push(scx_cadir::Surface { id: surface.id.as_str().to_owned(), carrier });
         }
-        for body in &ir.model.bodies {
+        let mut regions_by_body: HashMap<&str, Vec<&str>> = HashMap::new();
+        for region in &ir.geometry.regions {
+            regions_by_body.entry(region.body.as_str()).or_default().push(region.id.as_str());
+        }
+        for body in &ir.geometry.bodies {
+            let region_ids = regions_by_body
+                .get(body.id.as_str())
+                .map(|list| ids(list.iter().copied()))
+                .unwrap_or_default();
             self.model.bodies.push(scx_cadir::Body {
                 id: body.id.as_str().to_owned(),
                 name: body.name.clone(),
                 kind: body_kind(body.kind),
-                regions: ids(body.regions.iter().map(|id| id.as_str())),
+                regions: region_ids,
                 placement: body.transform.as_ref().map(placement),
             });
         }
-        for region in &ir.model.regions {
+        for region in &ir.geometry.regions {
             self.model.regions.push(scx_cadir::Region {
                 id: region.id.as_str().to_owned(),
                 body: region.body.as_str().to_owned(),
-                shells: ids(region.shells.iter().map(|id| id.as_str())),
+                shells: ids(region.stated_shells().map(|id| id.as_str())),
             });
         }
-        for shell in &ir.model.shells {
+        let mut faces_by_shell: HashMap<&str, Vec<&str>> = HashMap::new();
+        for face in &ir.geometry.faces {
+            faces_by_shell.entry(face.shell.as_str()).or_default().push(face.id.as_str());
+        }
+        for shell in &ir.geometry.shells {
+            let face_ids = faces_by_shell
+                .get(shell.id.as_str())
+                .map(|list| ids(list.iter().copied()))
+                .unwrap_or_default();
             self.model.shells.push(scx_cadir::Shell {
                 id: shell.id.as_str().to_owned(),
                 region: shell.region.as_str().to_owned(),
-                faces: ids(shell.faces().iter().map(|id| id.as_str())),
-                wire_edges: ids(shell.wire_edges().iter().map(|id| id.as_str())),
-                free_vertices: ids(shell.free_vertices().iter().map(|id| id.as_str())),
+                faces: face_ids,
+                wire_edges: ids(shell.wire_edges().map(|id| id.as_str())),
+                free_vertices: ids(shell.free_vertices().map(|id| id.as_str())),
             });
         }
-        for face in &ir.model.faces {
+        for face in &ir.geometry.faces {
             self.model.faces.push(scx_cadir::Face {
                 id: face.id.as_str().to_owned(),
                 shell: face.shell.as_str().to_owned(),
@@ -436,7 +461,7 @@ impl Converter<'_> {
                 tolerance: face.tolerance.as_ref().map(|tolerance| tolerance.get()),
             });
         }
-        for loop_ in &ir.model.loops {
+        for loop_ in &ir.geometry.loops {
             let boundary = match &loop_.boundary {
                 ct::LoopBoundary::Vertex { vertex, .. } => {
                     scx_cadir::Boundary::Vertex(vertex.as_str().to_owned())
@@ -451,7 +476,7 @@ impl Converter<'_> {
                 boundary,
             });
         }
-        for coedge in &ir.model.coedges {
+        for coedge in &ir.geometry.coedges {
             self.model.coedges.push(scx_cadir::Coedge {
                 id: coedge.id.as_str().to_owned(),
                 owner_loop: coedge.owner_loop.as_str().to_owned(),
@@ -460,7 +485,7 @@ impl Converter<'_> {
                 pcurve: None,
             });
         }
-        for edge in &ir.model.edges {
+        for edge in &ir.geometry.edges {
             let carrier = match &edge.carrier {
                 ct::EdgeCarrier::Free => scx_cadir::EdgeCarrier::Free,
                 ct::EdgeCarrier::Endpoints(ends) => {
@@ -477,12 +502,12 @@ impl Converter<'_> {
             self.model.edges.push(scx_cadir::Edge {
                 id: edge.id.as_str().to_owned(),
                 carrier,
-                start: edge.start.as_str().to_owned(),
-                end: edge.end.as_str().to_owned(),
+                start: edge.start().map(|v| v.as_str().to_owned()).unwrap_or_default(),
+                end: edge.end().map(|v| v.as_str().to_owned()).unwrap_or_default(),
                 tolerance: edge.tolerance.as_ref().map(|tolerance| tolerance.get()),
             });
         }
-        for vertex in &ir.model.vertices {
+        for vertex in &ir.geometry.vertices {
             // A vertex whose point the source does not state has no position: NaN is refused
             // by the reader (a finite number is required), so the faces at it are refused.
             let point = self.points.get(vertex.point.as_str()).copied().unwrap_or([f64::NAN; 3]);
@@ -647,13 +672,22 @@ fn sense(sense: ct::Sense) -> scx_cadir::Sense {
 
 fn face_loops(loops: &ct::FaceLoops) -> scx_cadir::FaceLoops {
     match loops {
-        ct::FaceLoops::Unspecified { loops } => {
+        ct::FaceLoops::Unspecified { loops } | ct::FaceLoops::PartialUnspecified { loops } => {
             scx_cadir::FaceLoops::Unspecified(ids(loops.iter().map(|id| id.as_str())))
         }
         ct::FaceLoops::Classified { outer, inner } => scx_cadir::FaceLoops::Classified {
             outer: outer.as_str().to_owned(),
             inner: ids(inner.iter().map(|id| id.as_str())),
         },
+        ct::FaceLoops::PartialClassified { outer: Some(outer), inner } => {
+            scx_cadir::FaceLoops::Classified {
+                outer: outer.as_str().to_owned(),
+                inner: ids(inner.iter().map(|id| id.as_str())),
+            }
+        }
+        ct::FaceLoops::PartialClassified { outer: None, inner } => {
+            scx_cadir::FaceLoops::Unspecified(ids(inner.iter().map(|id| id.as_str())))
+        }
     }
 }
 
@@ -704,92 +738,132 @@ struct Placements {
 
 impl Placements {
     fn of(ir: &CadIr) -> Self {
+        const IDENTITY: [[f64; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         let definitions: BTreeMap<&str, &ProductDefinition> = ir
             .model
             .product_definitions
             .iter()
             .map(|definition| (definition.id.as_str(), definition))
             .collect();
+        let occ_by_id: BTreeMap<&str, &Occurrence> = ir
+            .model
+            .occurrences
+            .iter()
+            .map(|occurrence| (occurrence.id.as_str(), occurrence))
+            .collect();
+        let placed_defs: std::collections::BTreeSet<&str> =
+            ir.model.occurrences.iter().map(|occurrence| occurrence.prototype.as_str()).collect();
+
         let mut warnings = Vec::new();
         let mut unplaced = 0usize;
-        let mut world: BTreeMap<&str, [[f64; 4]; 4]> = BTreeMap::new();
-        // Resolve root-first; a cycle or a missing parent is a warning, never a panic.
-        let mut pending: Vec<&Occurrence> = ir.model.occurrences.iter().collect();
-        for _ in 0..=pending.len() {
-            let mut progressed = false;
-            let mut next = Vec::new();
-            for occurrence in pending {
-                let rows = match &occurrence.parent {
-                    OccurrenceParent::Root {} => Some(occurrence.transform.rows()),
-                    OccurrenceParent::Occurrence { occurrence: parent } => world
-                        .get(parent.as_str())
-                        .map(|parent_rows| matrix_mul(*parent_rows, occurrence.transform.rows())),
-                };
-                match rows {
-                    Some(rows) => {
-                        world.insert(occurrence.id.as_str(), rows);
-                        progressed = true;
-                    }
-                    None => next.push(occurrence),
-                }
-            }
-            pending = next;
-            if pending.is_empty() || !progressed {
-                break;
-            }
-        }
-        for occurrence in &pending {
-            unplaced += 1;
-            warnings.push(format!(
-                "assembly occurrence {:?}: its parent occurrence was not resolved; the instance was not placed",
-                occurrence.name.clone().unwrap_or_else(|| occurrence.id.to_string())
-            ));
-        }
         let mut by_definition: BTreeMap<String, Vec<Instance>> = BTreeMap::new();
-        for occurrence in &ir.model.occurrences {
-            let Some(rows) = world.get(occurrence.id.as_str()).copied() else {
-                continue;
-            };
-            let label = occurrence.name.clone().unwrap_or_else(|| occurrence.id.to_string());
-            match &occurrence.prototype {
-                PrototypeReference::Local { definition } => {
-                    if !definitions.contains_key(definition.as_str()) {
-                        unplaced += 1;
-                        warnings.push(format!(
-                            "assembly occurrence {label:?}: its product definition was not found; the instance was not placed"
-                        ));
-                        continue;
-                    }
-                    by_definition.entry(definition.as_str().to_owned()).or_default().push(
-                        Instance {
-                            name: occurrence.name.clone().filter(|name| !name.trim().is_empty()),
-                            rows,
-                        },
-                    );
-                }
-                PrototypeReference::External { document, .. } => {
-                    unplaced += 1;
-                    let document = match document {
-                        cadmpeg_ir::products::ExternalDocument::Path { path } => path.to_string(),
-                        cadmpeg_ir::products::ExternalDocument::DocumentId { document_id } => {
-                            document_id.to_string()
-                        }
-                        cadmpeg_ir::products::ExternalDocument::Missing {} => {
-                            "an unnamed document".to_string()
-                        }
-                    };
-                    warnings.push(format!(
-                        "assembly occurrence {label:?}: external document {document} is not resolved by CADIR; the instance was not placed"
-                    ));
-                }
-                PrototypeReference::Unresolved {} => {
-                    unplaced += 1;
-                    warnings.push(format!(
-                        "assembly occurrence {label:?}: its prototype is unresolved; the instance was not placed"
-                    ));
-                }
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk<'a>(
+            def: &'a ProductDefinition,
+            parent_rows: [[f64; 4]; 4],
+            definitions: &BTreeMap<&'a str, &'a ProductDefinition>,
+            occ_by_id: &BTreeMap<&'a str, &'a Occurrence>,
+            visiting: &mut Vec<&'a str>,
+            by_definition: &mut BTreeMap<String, Vec<Instance>>,
+            unplaced: &mut usize,
+            warnings: &mut Vec<String>,
+        ) {
+            if visiting.contains(&def.id.as_str()) {
+                warnings.push(format!(
+                    "assembly product definition {:?}: cyclic occurrence reference ignored",
+                    def.label.as_deref().or(def.source_name.as_deref()).unwrap_or(def.id.as_str())
+                ));
+                return;
             }
+            visiting.push(def.id.as_str());
+            for occ_id in &def.occurrences {
+                let Some(&occurrence) = occ_by_id.get(occ_id.as_str()) else {
+                    *unplaced += 1;
+                    warnings.push(format!(
+                        "assembly occurrence {:?}: occurrence record not found",
+                        occ_id.as_str()
+                    ));
+                    continue;
+                };
+                if occurrence.suppressed == Some(true) {
+                    continue;
+                }
+                let label = occurrence.name.clone().unwrap_or_else(|| occurrence.id.to_string());
+                let local_rows =
+                    occurrence.transform.as_ref().map(|t| (*t).rows()).unwrap_or(IDENTITY);
+                let world_rows = matrix_mul(parent_rows, local_rows);
+                let Some(&proto) = definitions.get(occurrence.prototype.as_str()) else {
+                    *unplaced += 1;
+                    warnings.push(format!(
+                        "assembly occurrence {label:?}: its product definition was not found; the instance was not placed"
+                    ));
+                    continue;
+                };
+                if let Storage::External(doc) = &proto.storage {
+                    *unplaced += 1;
+                    let doc_name = doc
+                        .path
+                        .as_ref()
+                        .map(|p| p.as_str().to_owned())
+                        .or_else(|| doc.document_id.as_ref().map(|d| d.as_str().to_owned()))
+                        .unwrap_or_else(|| "an unnamed document".to_owned());
+                    warnings.push(format!(
+                        "assembly occurrence {label:?}: external document {doc_name} is not resolved by CADIR; the instance was not placed"
+                    ));
+                    continue;
+                }
+                by_definition.entry(proto.id.as_str().to_owned()).or_default().push(Instance {
+                    name: occurrence.name.clone().filter(|name| !name.trim().is_empty()),
+                    rows: world_rows,
+                });
+                walk(
+                    proto,
+                    world_rows,
+                    definitions,
+                    occ_by_id,
+                    visiting,
+                    by_definition,
+                    unplaced,
+                    warnings,
+                );
+            }
+            visiting.pop();
         }
+
+        // Start from root definitions (or any non-external definition not placed by another).
+        let mut roots: Vec<&ProductDefinition> = ir
+            .model
+            .product_definitions
+            .iter()
+            .filter(|def| {
+                def.is_root()
+                    || (!placed_defs.contains(def.id.as_str())
+                        && !matches!(def.storage, Storage::External(_)))
+            })
+            .collect();
+        if roots.is_empty() {
+            roots = ir.model.product_definitions.iter().collect();
+        }
+        let mut visiting = Vec::new();
+        for root in roots {
+            walk(
+                root,
+                IDENTITY,
+                &definitions,
+                &occ_by_id,
+                &mut visiting,
+                &mut by_definition,
+                &mut unplaced,
+                &mut warnings,
+            );
+        }
+
         Self { by_definition, count: ir.model.occurrences.len(), unplaced, warnings }
     }
 
@@ -824,16 +898,15 @@ fn body_color(ir: &CadIr, body: &ct::Body) -> Option<[f64; 3]> {
     if let Some(color) = body.color {
         return Some(rgb(color));
     }
-    let faces: BTreeMap<&str, &ct::Face> =
-        ir.model.faces.iter().map(|face| (face.id.as_str(), face)).collect();
-    let shells: BTreeMap<&str, &ct::Shell> =
-        ir.model.shells.iter().map(|shell| (shell.id.as_str(), shell)).collect();
-    let regions: BTreeMap<&str, &ct::Region> =
-        ir.model.regions.iter().map(|region| (region.id.as_str(), region)).collect();
+    let mut faces_by_shell: BTreeMap<&str, Vec<&ct::Face>> = BTreeMap::new();
+    for face in &ir.geometry.faces {
+        faces_by_shell.entry(face.shell.as_str()).or_default().push(face);
+    }
     let mut found: Option<[f64; 3]> = None;
-    for region in body.regions.iter().filter_map(|id| regions.get(id.as_str())) {
-        for shell in region.shells.iter().filter_map(|id| shells.get(id.as_str())) {
-            for face in shell.faces().iter().filter_map(|id| faces.get(id.as_str())) {
+    for region in ir.geometry.regions.iter().filter(|region| region.body == body.id) {
+        for shell_id in region.stated_shells() {
+            let Some(shell_faces) = faces_by_shell.get(shell_id.as_str()) else { continue };
+            for face in shell_faces {
                 let Some(color) = face.color else { continue };
                 let color = rgb(color);
                 match found {
@@ -998,15 +1071,13 @@ mod tests {
         for (i, corner) in corners.iter().enumerate() {
             let point =
                 PointId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "point"), i);
-            ir.model.points.push(Point::new(
+            ir.geometry.points.push(Point::new(
                 point.clone(),
-                cadmpeg_ir::features::FinitePoint3::new(Point3::new(
-                    corner[0], corner[1], corner[2],
-                ))
-                .unwrap(),
+                cadmpeg_ir::units::FinitePoint3::new(Point3::new(corner[0], corner[1], corner[2]))
+                    .unwrap(),
                 None,
             ));
-            ir.model.vertices.push(Vertex {
+            ir.geometry.vertices.push(Vertex {
                 id: VertexId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "vertex"), i),
                 point,
                 tolerance: None,
@@ -1018,7 +1089,7 @@ mod tests {
             let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
             let curve =
                 CurveId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "curve"), i);
-            ir.model.curves.push(Curve {
+            ir.geometry.curves.push(Curve {
                 id: curve.clone(),
                 geometry: CurveGeometry::Solved(SolvedCurveGeometry::Line(
                     LineCurve::try_new(
@@ -1030,17 +1101,19 @@ mod tests {
                 parameter_range: None,
                 source_object: None,
             });
-            ir.model.edges.push(Edge {
+            ir.geometry.edges.push(Edge {
                 id: EdgeId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "edge"), i),
                 carrier: ct::EdgeCarrier::new(Some(curve), Some([0.0, len])).unwrap(),
-                start: VertexId::compose(
-                    &cadmpeg_ir::identity_namespace!("test", "box", "vertex"),
-                    *a,
-                ),
-                end: VertexId::compose(
-                    &cadmpeg_ir::identity_namespace!("test", "box", "vertex"),
-                    *b,
-                ),
+                ends: Some(ct::EdgeEnds::new(
+                    VertexId::compose(
+                        &cadmpeg_ir::identity_namespace!("test", "box", "vertex"),
+                        *a,
+                    ),
+                    VertexId::compose(
+                        &cadmpeg_ir::identity_namespace!("test", "box", "vertex"),
+                        *b,
+                    ),
+                )),
                 tolerance: None,
             });
         }
@@ -1050,7 +1123,6 @@ mod tests {
             RegionId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "region"), 0_usize);
         let shell =
             ShellId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "shell"), 0_usize);
-        let mut face_ids = Vec::new();
         for (fi, (name, normal, origin, ring)) in faces.into_iter().enumerate() {
             let face = FaceId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "face"), fi);
             let surface =
@@ -1058,7 +1130,7 @@ mod tests {
             let loop_id =
                 LoopId::compose(&cadmpeg_ir::identity_namespace!("test", "box", "loop"), fi);
             let n = Vector3::new(normal[0], normal[1], normal[2]);
-            ir.model.surfaces.push(Surface {
+            ir.geometry.surfaces.push(Surface {
                 id: surface.clone(),
                 geometry: SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane(
                     PlaneSurface::try_new(
@@ -1077,7 +1149,7 @@ mod tests {
                     fi * 4 + k,
                 );
                 coedges.push(coedge.clone());
-                ir.model.coedges.push(Coedge {
+                ir.geometry.coedges.push(Coedge {
                     id: coedge,
                     owner_loop: loop_id.clone(),
                     edge: EdgeId::compose(
@@ -1090,12 +1162,12 @@ mod tests {
                     use_curve: None,
                 });
             }
-            ir.model.loops.push(Loop {
+            ir.geometry.loops.push(Loop {
                 id: loop_id.clone(),
                 face: face.clone(),
                 boundary: ct::LoopBoundary::Ring(ct::LoopRing::new(coedges, Vec::new()).unwrap()),
             });
-            ir.model.faces.push(Face {
+            ir.geometry.faces.push(Face {
                 id: face.clone(),
                 shell: shell.clone(),
                 surface,
@@ -1105,33 +1177,26 @@ mod tests {
                 color: None,
                 tolerance: None,
             });
-            face_ids.push(face);
         }
         // Each edge has two coedges, one in each direction: pair them as their radial neighbours.
         let mut by_edge: BTreeMap<String, Vec<CoedgeId>> = BTreeMap::new();
-        for coedge in &ir.model.coedges {
+        for coedge in &ir.geometry.coedges {
             by_edge.entry(coedge.edge.as_str().to_owned()).or_default().push(coedge.id.clone());
         }
-        for coedge in &mut ir.model.coedges {
+        for coedge in &mut ir.geometry.coedges {
             let partners = &by_edge[coedge.edge.as_str()];
             coedge.radial_next = partners.iter().find(|p| **p != coedge.id).unwrap().clone();
         }
-        ir.model.shells.push(
-            Shell::new(shell.clone(), region.clone(), face_ids, Vec::new(), Vec::new()).unwrap(),
-        );
-        ir.model.regions.push(Region {
-            id: region.clone(),
-            body: body.clone(),
-            shells: vec![shell],
-        });
-        ir.model.bodies.push(Body {
+        ir.geometry.shells.push(Shell::new(shell.clone(), region.clone()));
+        ir.geometry.regions.push(Region::new(region.clone(), body.clone(), vec![shell]));
+        ir.geometry.bodies.push(Body {
             id: body,
             kind: ct::BodyKind::Solid,
-            regions: vec![region],
             transform: None,
             name: Some("box".into()),
             color: None,
             visible: None,
+            unstated: None,
         });
         ir
     }

@@ -467,8 +467,9 @@ fn solid_variants() -> &'static [ToolItem] {
     })
 }
 
-/// Rich hover tooltip for any dock tool or submenu variant, reading the single
-/// source of truth from `nodecraft-node-contract` (description + port signature).
+/// Rich Markdown-formatted hover tooltip for any dock tool or submenu variant,
+/// reading the single source of truth from `nodecraft-node-contract`
+/// (title, category badge, description, and actual input/output port badges).
 fn tool_tooltip(tool: ToolItem) -> String {
     let mut map = serde_json::Map::new();
     if let Some(primitive) = tool.primitive {
@@ -478,18 +479,82 @@ fn tool_tooltip(tool: ToolItem) -> String {
         map.insert("mode".to_owned(), serde_json::Value::String(mode.to_owned()));
     }
     let values = serde_json::Value::Object(map);
+    let meta = nodecraft_node_contract::metadata(tool.node_type);
+    let is_data = nodecraft_node_contract::is_data_node(tool.node_type);
+    let cat_label = meta.map_or("Node", |m| m.category);
+    let cat_tone = if is_data { "orange" } else { "blue" };
+
     let mut lines = Vec::new();
-    if let Some(desc) = nodecraft_node_contract::description(tool.node_type, &values) {
+    lines.push(format!("# {} [{cat_tone}:{}]", tool.label, cat_label.to_ascii_uppercase()));
+    if let Some(desc) = nodecraft_node_contract::description(tool.node_type, &values)
+        && !desc.is_empty()
+    {
         lines.push(desc);
     }
-    if let Some(desc) = nodecraft_node_contract::descriptor(tool.node_type) {
-        let inputs: Vec<&str> = desc.inputs.iter().map(|p| p.name).collect();
-        let in_str = if inputs.is_empty() { "none".to_owned() } else { inputs.join(", ") };
-        lines.push(format!("In: {in_str}  ->  Out: {:?}", desc.output));
+
+    // Collect real inputs/outputs from metadata (which covers data & assembly nodes)
+    // and descriptor (which covers geometry nodes).
+    let mut in_tags: Vec<String> = Vec::new();
+    let mut out_tags: Vec<String> = Vec::new();
+    if let Some(m) = meta
+        && (m.input_ports.is_some() || m.output_ports.is_some())
+    {
+        for port in m.input_ports.unwrap_or(&[]) {
+            let tone = if is_data
+                || !matches!(
+                    *port,
+                    "shape"
+                        | "profile"
+                        | "sketch"
+                        | "a"
+                        | "b"
+                        | "parent"
+                        | "child"
+                        | "parentFrame"
+                        | "childFrame"
+                        | "frame"
+                        | "axis"
+                        | "plane"
+                        | "path"
+                        | "points"
+                        | "boundary"
+                        | "faces"
+                        | "edges"
+                ) {
+                "orange"
+            } else {
+                "blue"
+            };
+            in_tags.push(format!("[{tone}:{port}]"));
+        }
+        for port in m.output_ports.unwrap_or(&[]) {
+            let tone = if matches!(*port, "shape" | "sketch" | "plane" | "axis" | "flat") {
+                "blue"
+            } else {
+                "orange"
+            };
+            out_tags.push(format!("[{tone}:{port}]"));
+        }
+    } else if let Some(desc) = nodecraft_node_contract::descriptor(tool.node_type) {
+        for p in desc.inputs {
+            in_tags.push(format!("[blue:{}]", p.name));
+        }
+        if !matches!(desc.output, nodecraft_node_contract::ValueKind::Empty) {
+            out_tags.push(format!("[blue:{:?}]", desc.output));
+        }
     }
-    if lines.is_empty() {
-        lines.push(tool.label.to_owned());
+
+    if !in_tags.is_empty() || !out_tags.is_empty() {
+        lines.push("::: Ports".to_owned());
+        if !in_tags.is_empty() {
+            lines.push(format!("**In** {}", in_tags.join(" ")));
+        }
+        if !out_tags.is_empty() {
+            lines.push(format!("**Out** {}", out_tags.join(" ")));
+        }
+        lines.push(":::".to_owned());
     }
+
     lines.join("\n")
 }
 
@@ -557,7 +622,7 @@ impl NodeCraftApp {
         let mut export_svg = false;
 
         let dock_content = egui::Area::new(egui::Id::new("drawing-tool-dock"))
-            .order(egui::Order::Tooltip)
+            .order(super::POPUP_MENU_LAYER_ORDER)
             .fixed_pos(dock.min + TOOL_METRICS.content_offset())
             .show(ctx, |ui| {
                 ui.set_width(TOOL_METRICS.width);
@@ -753,7 +818,7 @@ impl NodeCraftApp {
         let mut section_rects = Vec::new();
         let mut first_section_rect = None;
         let dock_content = egui::Area::new(egui::Id::new("node-tool-dock"))
-            .order(egui::Order::Tooltip)
+            .order(super::POPUP_MENU_LAYER_ORDER)
             .fixed_pos(dock.min + TOOL_METRICS.content_offset())
             .show(ctx, |ui| {
                 ui.set_width(TOOL_METRICS.width);
@@ -893,6 +958,7 @@ impl NodeCraftApp {
                 self.selected_nodes.insert(source);
             }
         } else if let Some(section) = hovered_section
+            && !ctx.input(|input| input.pointer.any_down())
             && self.active_tool_menu() != Some(section)
         {
             self.open_tool_menu(section, false);
@@ -938,7 +1004,7 @@ impl NodeCraftApp {
             let search_popup_y = (search_centre_y - TOOL_METRICS.row_size() * 0.5 - 8.0)
                 .clamp(panel.top() + 8.0, panel.bottom() - 48.0);
             let search_response = egui::Area::new(egui::Id::new("node-tool-search"))
-                .order(egui::Order::Foreground)
+                .order(super::POPUP_MENU_LAYER_ORDER)
                 .fixed_pos(egui::Pos2::new(dock.max.x + TOOL_DOCK_GAP, search_popup_y))
                 .show(ctx, |ui| {
                     egui::Frame::new()
@@ -1336,7 +1402,7 @@ impl NodeCraftApp {
         let mut solid_split_rect = None;
         let mut solid_submenu: Option<&'static [ToolItem]> = None;
         let menu_response = egui::Area::new(egui::Id::new("node-tool-dock-menu"))
-            .order(egui::Order::Foreground)
+            .order(super::POPUP_MENU_LAYER_ORDER)
             .fixed_pos(menu_pos)
             .show(ctx, |ui| {
                 egui::Frame::new()
@@ -1474,7 +1540,7 @@ impl NodeCraftApp {
                                     solid_split_rect = Some(rect);
                                     solid_submenu = item.submenu;
                                 }
-                                let response = response.on_hover_text(&item.hover);
+                                let response = crate::rich_tooltip::attach(response, &item.hover);
                                 if chevron.as_ref().is_some_and(|response| response.clicked()) {
                                     self.tool_solid_submenu_open = !self.tool_solid_submenu_open;
                                     solid_submenu = item.submenu;
@@ -1504,7 +1570,7 @@ impl NodeCraftApp {
                 (workspace.bottom() - 12.0 - submenu_height).max(workspace.top() + 12.0),
             );
             let submenu = egui::Area::new(egui::Id::new("node-tool-dock-solid-menu"))
-                .order(egui::Order::Foreground)
+                .order(super::POPUP_MENU_LAYER_ORDER)
                 .fixed_pos(egui::Pos2::new(x, y))
                 .show(ctx, |ui| {
                     egui::Frame::new()
@@ -1552,7 +1618,8 @@ impl NodeCraftApp {
                                     submenu_font.clone(),
                                     theme.color(theme.text),
                                 );
-                                let response = response.on_hover_text(tool_tooltip(*tool));
+                                let response =
+                                    crate::rich_tooltip::attach(response, &tool_tooltip(*tool));
                                 if response.clicked() {
                                     chosen = Some(MenuAction::Tool(*tool));
                                 }
@@ -1604,6 +1671,15 @@ mod tests {
                 "Pattern 2D",
                 "Offset Curve",
                 "Project Curve",
+                "Intersection Curve",
+                "Extract Edge / Isocurve",
+                "Blend / Bridge Curve",
+                "Boundary Patch",
+                "Parametric Surface",
+                "Network / Coons Surface",
+                "Surface Extrude",
+                "Surface Revolve",
+                "Surface Sweep",
                 "Solid",
                 "Extrude",
                 "Loft",
@@ -1611,7 +1687,8 @@ mod tests {
                 "Revolve",
                 "Sweep",
                 "Pipe",
-                "Boundary Patch",
+                "3D Text",
+                "Thread (ISO / UNC)",
                 "COTS Hardware",
                 "Sheet Metal",
                 "Tube Bend",
@@ -1675,6 +1752,20 @@ mod tests {
                         "Pattern 2D",
                         "Offset Curve",
                         "Project Curve",
+                        "Intersection Curve",
+                        "Extract Edge / Isocurve",
+                        "Blend / Bridge Curve",
+                    ],
+                ),
+                (
+                    Some("Surface"),
+                    vec![
+                        "Boundary Patch",
+                        "Parametric Surface",
+                        "Network / Coons Surface",
+                        "Surface Extrude",
+                        "Surface Revolve",
+                        "Surface Sweep",
                     ],
                 ),
                 (None, vec!["Solid"]),
@@ -1687,7 +1778,8 @@ mod tests {
                         "Revolve",
                         "Sweep",
                         "Pipe",
-                        "Boundary Patch",
+                        "3D Text",
+                        "Thread (ISO / UNC)",
                     ],
                 ),
                 (
@@ -1754,6 +1846,18 @@ mod tests {
                     ]
                 ),
                 (Some("Select"), vec!["Select Body", "Select Faces", "Select Edges"]),
+                (
+                    Some("Surface"),
+                    vec![
+                        "Trim Surface",
+                        "Untrim Surface",
+                        "Extend Surface",
+                        "Delete Face",
+                        "Replace Face",
+                        "Wrap / Emboss on Surface",
+                    ],
+                ),
+                (Some("Edge"), vec!["Variable / G2 Fillet"]),
             ],
         );
         assert_eq!(shape(ToolSection::Boolean), vec![(None, vec!["Boolean", "Split"])]);
@@ -1779,7 +1883,13 @@ mod tests {
                 (Some("Inspect"), vec!["Measure", "Clearance Check", "CNC DFM Check"]),
             ],
         );
-        assert_eq!(shape(ToolSection::Animate), vec![(None, vec![])]);
+        assert_eq!(
+            shape(ToolSection::Animate),
+            vec![
+                (Some("Drivers"), vec!["Time", "Wave", "Keyframe"]),
+                (Some("Scene Graph"), vec!["Animate Transform", "Animate Joint"]),
+            ],
+        );
         assert_eq!(
             shape(ToolSection::Io),
             vec![(

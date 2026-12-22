@@ -38,6 +38,7 @@ use nodecraft_solidcore::Brep;
 use crate::node_task::{ExactNodeTask, TaskResult};
 use crate::{Eval, Part, RequestIndex, SketchOutput};
 
+pub(crate) mod animate;
 mod axis;
 pub(crate) mod bom;
 mod boolean;
@@ -47,15 +48,16 @@ mod chamfer;
 mod circularpattern;
 pub(crate) mod clearance;
 mod combine;
+mod curve_ops;
 mod curve_pattern;
 mod deform;
 pub(crate) mod dfm_cnc;
 mod draft;
 pub(crate) mod drawing;
-mod drawing_hlr;
 mod exporter;
 mod extrude;
 mod fabrication;
+mod face_ops;
 mod fillet;
 pub(crate) mod frame;
 mod gear;
@@ -68,9 +70,11 @@ mod loft;
 mod look;
 pub(crate) mod measure;
 mod mirror;
+mod network_surface;
 mod offset_solid;
 pub(crate) mod offsetcurve;
 mod offsetfaces;
+mod parametric_surface;
 pub(crate) mod part;
 mod patch;
 mod plane;
@@ -93,13 +97,19 @@ mod sketch;
 mod spline;
 mod split;
 mod stepimporter;
+mod surface_extend;
+mod surface_sweep;
+mod surface_trim;
 mod surfaceloft;
 mod sweep;
 mod thicken;
+mod thread;
 mod translate;
 pub(crate) mod tube_bend;
+mod variable_fillet;
 pub(crate) mod voronoi;
 mod weld;
+mod wrap_text;
 
 #[cfg(test)]
 pub(crate) use primitive::primitive_brep;
@@ -1335,6 +1345,9 @@ static NODES: &[&dyn BuiltinNode] = &[
     &frame::AlignNode,
     &part::PartNode,
     &clearance::ClearanceNode,
+    &animate::AnimDriverNode,
+    &animate::SceneTransformNode,
+    &animate::AnimJointNode,
     &joint::JointNode,
     &curve_pattern::CurvePattern,
     &point_pattern::PointPattern,
@@ -1355,6 +1368,23 @@ static NODES: &[&dyn BuiltinNode] = &[
     &deform::DeformNode,
     &fabrication::FabricationNode,
     &weld::WeldNode,
+    &parametric_surface::ParametricSurfaceNode,
+    &network_surface::NetworkSurfaceNode,
+    &surface_sweep::SurfaceExtrudeNode,
+    &surface_sweep::SurfaceRevolveNode,
+    &surface_sweep::SurfaceSweepNode,
+    &surface_trim::SurfaceTrimNode,
+    &surface_trim::SurfaceUntrimNode,
+    &surface_extend::SurfaceExtendNode,
+    &face_ops::DeleteFaceNode,
+    &face_ops::ReplaceFaceNode,
+    &variable_fillet::VariableFilletNode,
+    &curve_ops::IntersectionCurveNode,
+    &curve_ops::ExtractCurveNode,
+    &curve_ops::BlendCurveNode,
+    &wrap_text::Text3dNode,
+    &wrap_text::WrapSurfaceNode,
+    &thread::ThreadNode,
 ];
 
 fn registry() -> &'static HashMap<&'static str, &'static dyn BuiltinNode> {

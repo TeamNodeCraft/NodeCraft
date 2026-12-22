@@ -624,6 +624,12 @@ pub(crate) struct ObjectUniforms {
     light_params: [f32; 4],
     // Section clip plane `[nx, ny, nz, d]`; zero disables clipping.
     clip_plane: [f32; 4],
+    // Real-time surface analysis inspection uniforms:
+    // analysis_mode: 0 = None, 1 = Zebra, 2 = Curvature, 3 = DraftAngle.
+    // analysis_param: zebra_stripes (for Zebra) or draft_angle_deg (for DraftAngle).
+    analysis_mode: u32,
+    analysis_param: f32,
+    _analysis_pad: [u32; 2],
 }
 
 /// Depth-only shadow pass shader for instanced plan geometry (with section clip support).
@@ -639,6 +645,9 @@ struct U {
     key_light: vec4<f32>,
     light_params: vec4<f32>,
     clip_plane: vec4<f32>,
+    analysis_mode: u32,
+    analysis_param: f32,
+    _analysis_pad: vec2<u32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 
@@ -787,6 +796,9 @@ struct U {
     key_light: vec4<f32>,
     light_params: vec4<f32>,
     clip_plane: vec4<f32>,
+    analysis_mode: u32,
+    analysis_param: f32,
+    _analysis_pad: vec2<u32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -853,6 +865,9 @@ struct U {
     key_light: vec4<f32>,
     light_params: vec4<f32>,
     clip_plane: vec4<f32>,
+    analysis_mode: u32,
+    analysis_param: f32,
+    _analysis_pad: vec2<u32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
@@ -1003,6 +1018,24 @@ fn sample_shadow(world: vec3<f32>, n: vec3<f32>, light_dir: vec3<f32>, frag_xy: 
     return vogel_pcf_shadow(shadow_map, shadow_sampler, uv, depth, frag_xy, u.shadow_params.z * 2.25);
 }
 
+fn curvature_ramp(t: f32) -> vec3<f32> {
+    // 5-stop scientific colour ramp: deep blue -> cyan -> green -> yellow -> red.
+    let c0 = vec3<f32>(0.04, 0.10, 0.45);
+    let c1 = vec3<f32>(0.02, 0.58, 0.80);
+    let c2 = vec3<f32>(0.08, 0.72, 0.28);
+    let c3 = vec3<f32>(0.92, 0.76, 0.06);
+    let c4 = vec3<f32>(0.88, 0.10, 0.08);
+    let x = clamp(t, 0.0, 1.0) * 4.0;
+    if (x < 1.0) {
+        return mix(c0, c1, x);
+    } else if (x < 2.0) {
+        return mix(c1, c2, x - 1.0);
+    } else if (x < 3.0) {
+        return mix(c2, c3, x - 2.0);
+    }
+    return mix(c3, c4, x - 3.0);
+}
+
 @fragment
 fn fs(in: Out) -> @location(0) vec4<f32> {
     if (dot(u.clip_plane.xyz, u.clip_plane.xyz) > 0.5
@@ -1015,21 +1048,45 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
     if (u.eye.w > 0.5) { v = normalize(u.eye.xyz - in.world); }
     if (dot(n, v) < 0.0) { n = -n; }
 
-    if (u.params.y > 0.5) {
-        // Zebra analysis is a perfect mirror of a procedural striped skybox.
-        // Sample the reflected view ray in spherical coordinates instead of
-        // shading the surface: the environment itself is high-contrast vertical
-        // bands, so a smooth surface reflects smooth bands and a crease makes
-        // them break. This is deliberately independent of metallic/roughness.
+    if (u.analysis_mode == 1u) {
+        // Mode 1 — Zebra Stripes: reflection vector mapped through crisp studio
+        // black-and-white bands with subtle Fresnel modulation for readable silhouettes.
         let reflected = reflect(-v, n);
-        let longitude = atan2(reflected.x, -reflected.z);
-        let latitude = asin(clamp(reflected.y, -1.0, 1.0));
-        let phase = longitude * 14.0 + latitude * 3.0;
-        let wave = sin(phase);
+        let stripes = max(u.analysis_param, 1.0);
+        let wave = sin(reflected.y * stripes * 3.14159265);
         let aa = clamp(fwidth(wave) * 0.9, 0.004, 0.3);
         let stripe = smoothstep(-aa, aa, wave);
-        let tone = mix(0.0, 1.0, stripe);
+        let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+        let tone = mix(0.03, 0.98, stripe) * mix(1.0, 0.82, fresnel) + 0.06 * fresnel;
         return vec4<f32>(encode(vec3<f32>(tone)), u.params.x * in.alpha);
+    } else if (u.analysis_mode == 2u) {
+        // Mode 2 — Curvature Map: real-time differential mean curvature from
+        // screen-space derivatives mapped through a 5-stop scientific colour ramp.
+        let dn = length(dpdx(n)) + length(dpdy(n));
+        let dp = max(length(dpdx(in.world)) + length(dpdy(in.world)), 1.0e-5);
+        let k = dn / dp;
+        let t = clamp(log2(1.0 + k * 25.0) / 5.0, 0.0, 1.0);
+        let ramp = curvature_ramp(t);
+        let key_dir = normalize(u.key_light.xyz);
+        let lambert = 0.62 + 0.38 * max(dot(n, key_dir), 0.0);
+        let rim = 0.08 * pow(1.0 - max(dot(n, v), 0.0), 2.5);
+        return vec4<f32>(encode(ramp * lambert + vec3<f32>(rim)), u.params.x * in.alpha);
+    } else if (u.analysis_mode == 3u) {
+        // Mode 3 — Draft Angle Map (pull direction +Z):
+        // green (>= threshold), amber (0..threshold), red (< 0 undercut).
+        let cos_a = dot(n, vec3<f32>(0.0, 0.0, 1.0));
+        let draft_deg = degrees(asin(clamp(cos_a, -1.0, 1.0)));
+        let threshold = max(u.analysis_param, 0.01);
+        let aa = clamp(fwidth(draft_deg) * 0.75, 0.02, 0.25);
+        let c_undercut = vec3<f32>(0.85, 0.12, 0.12);
+        let c_warn = vec3<f32>(0.92, 0.66, 0.06);
+        let c_ok = vec3<f32>(0.10, 0.68, 0.24);
+        let above_zero = smoothstep(-2.0 * aa, 0.0, draft_deg);
+        let above_thresh = smoothstep(threshold - 2.0 * aa, threshold, draft_deg);
+        let draft_col = mix(mix(c_undercut, c_warn, above_zero), c_ok, above_thresh);
+        let key_dir = normalize(u.key_light.xyz);
+        let lambert = 0.62 + 0.38 * max(dot(n, key_dir), 0.0);
+        return vec4<f32>(encode(draft_col * lambert), u.params.x * in.alpha);
     }
 
     let base = decode_srgb(in.colour);
@@ -4070,7 +4127,11 @@ impl GpuViewport {
             plan.set_triangles(view.triangles);
             plan.set_translucent(view.translucent);
             plan.set_edge_width(view.edge_width_px);
-            plan.set_edges_enabled(view.edges && !view.zebra);
+            plan.set_edges_enabled(
+                view.edges
+                    && view.effective_surface_analysis()
+                        != crate::viewport::SurfaceAnalysisMode::Zebra,
+            );
             plan.set_show_seam_edges(view.show_seam_edges);
             plan.set_edge_style(view.edge_style);
             // Face-colours is a table fill, not a different renderer: the plan
@@ -4200,6 +4261,17 @@ impl GpuViewport {
         }
     }
 
+    /// Apply strictly-realtime per-body delta transforms published by the
+    /// animation thread without touching B-rep or resident mesh buffers.
+    pub fn set_animation_overrides(
+        &mut self,
+        overrides: std::collections::HashMap<u64, [[f32; 4]; 4]>,
+    ) {
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.set_anim_overrides(overrides);
+        }
+    }
+
     /// Generation of the active pick scene (display or edit-ghost edges).
     pub fn pick_key(&self) -> u64 {
         self.pick_key
@@ -4265,6 +4337,14 @@ impl GpuViewport {
                 selected.iter().cloned().collect(),
                 hovered.map(ToOwned::to_owned),
             );
+        }
+    }
+
+    /// Hand whole-body selection indices to the plan renderer (PBR accent tint
+    /// + full-body selected edge ribbons).
+    pub fn set_selected_bodies(&mut self, bodies: &std::collections::BTreeSet<usize>) {
+        if let Ok(mut plan) = self.plan.lock() {
+            plan.set_selected_bodies(bodies.iter().copied().collect());
         }
     }
 
@@ -4669,6 +4749,7 @@ impl GpuViewport {
             None
         };
         let clip_plane = section_spec.map_or([0.0; 4], |s| s.plane);
+        let (analysis_mode, analysis_param) = view.surface_analysis_uniforms();
         let object = ObjectUniforms {
             view_proj: gpu_vp,
             // `back.w` encodes the depth-away sign for per-body Z-fighting bias
@@ -4677,7 +4758,7 @@ impl GpuViewport {
             eye: [eye[0], eye[1], eye[2], if camera.fov > 0.0 { 1.0 } else { 0.0 }],
             params: [
                 if view.translucent { 0.34 } else { 1.0 },
-                if view.zebra { 1.0 } else { 0.0 },
+                if analysis_mode == 1 { 1.0 } else { 0.0 },
                 view.roughness,
                 view.metallic,
             ],
@@ -4692,12 +4773,15 @@ impl GpuViewport {
                 if view.ignore_look_colors || view.override_material { 1.0 } else { 0.0 },
             ],
             clip_plane,
+            analysis_mode,
+            analysis_param,
+            _analysis_pad: [0; 2],
         };
-        // Disable unclipped screen-space AO/GI while a section cut is active so
-        // interior geometry behind the cut plane never bleeds through the solid cap.
+        // Disable unclipped screen-space AO/GI while a section cut or surface analysis
+        // mode is active so interior geometry or lighting overlays never corrupt readouts.
         let ssao_camera = if (view.ssao || view.studio_gi)
             && !view.translucent
-            && !view.zebra
+            && analysis_mode == 0
             && !view.clip_enabled
         {
             let diag = ((bounds.max.x - bounds.min.x).powi(2)
@@ -6797,6 +6881,9 @@ mod tests {
             key_light: default_key_light(),
             light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
             clip_plane: [0.0; 4],
+            analysis_mode: 0,
+            analysis_param: 0.0,
+            _analysis_pad: [0; 2],
         };
         let mut plan = crate::gpu_plan::PlanState::new(
             &device,
@@ -6898,6 +6985,9 @@ mod tests {
             key_light: default_key_light(),
             light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
             clip_plane: [0.0; 4],
+            analysis_mode: 0,
+            analysis_param: 0.0,
+            _analysis_pad: [0; 2],
         };
         let mut plan = crate::gpu_plan::PlanState::new(
             &device,
@@ -6985,6 +7075,7 @@ mod tests {
             }],
             None,
             true,
+            &[],
         );
         let expected = colours[offsets[0] as usize + face as usize];
         assert_eq!(
@@ -7069,6 +7160,9 @@ mod tests {
             key_light: default_key_light(),
             light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
             clip_plane: [0.0; 4],
+            analysis_mode: 0,
+            analysis_param: 0.0,
+            _analysis_pad: [0; 2],
         };
         let plan = mirrored_plan_pair(&device, &queue, immediate);
         plan.write_uniforms(&queue, &uniforms, None, [64.0, 64.0]);
@@ -7364,6 +7458,9 @@ mod tests {
             key_light: default_key_light(),
             light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
             clip_plane: [0.0; 4],
+            analysis_mode: 0,
+            analysis_param: 0.0,
+            _analysis_pad: [0; 2],
         };
         object.prepare(&device, &queue, &object_uniforms);
         let frame = crate::gpu_pick::PickFrame {
@@ -7838,6 +7935,9 @@ mod tests {
             key_light: default_key_light(),
             light_params: [1.0, 1.0, crate::gpu_ibl::IBL_MAX_MIP, 0.0],
             clip_plane: [0.0; 4],
+            analysis_mode: 0,
+            analysis_param: 0.0,
+            _analysis_pad: [0; 2],
         };
         plan.set_plans(plans, true, None, 1);
         plan.prepare_chunks(device, queue);
@@ -8327,6 +8427,19 @@ mod tests {
             });
             let err = pollster::block_on(guard.pop());
             assert!(err.is_none(), "WGSL validation failed for {label}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn surface_analysis_uniforms_and_shaders_align() {
+        assert_eq!(std::mem::size_of::<ObjectUniforms>() % 16, 0);
+        for shader in [object_shader(), plan_object_shader()] {
+            assert!(shader.contains("analysis_mode: u32"));
+            assert!(shader.contains("analysis_param: f32"));
+            assert!(shader.contains("u.analysis_mode == 1u"));
+            assert!(shader.contains("u.analysis_mode == 2u"));
+            assert!(shader.contains("u.analysis_mode == 3u"));
+            assert!(shader.contains("curvature_ramp"));
         }
     }
 

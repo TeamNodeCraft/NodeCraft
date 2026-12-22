@@ -29,7 +29,7 @@ use scx_planar::{Region, Segment};
 use scx_surface::SurfaceJets;
 use scx_surface::blend::Section;
 
-use crate::kernel_pool::Kernel;
+use crate::Kernel;
 
 /// 0-based index into a [`ScxHost`]'s body table.
 pub type BodyHandle = usize;
@@ -177,6 +177,11 @@ impl<'a> ScxHost<'a> {
         let handle = self.bodies.len();
         self.bodies.push(body);
         handle
+    }
+
+    /// Push a [`SolidBody`] constructed outside `ScxHost` and return its [`BodyHandle`].
+    pub fn push_external_body(&mut self, body: SolidBody) -> BodyHandle {
+        self.push_body(body)
     }
 
     // -------------------------------------------------------------------------
@@ -966,9 +971,7 @@ impl<'a> ScxHost<'a> {
 
     fn resolve_edge_ids(&self, handle: BodyHandle, edges: &[usize]) -> Result<Vec<EdgeId>, String> {
         let brep = self.body(handle)?.brep();
-        let selections = crate::blend::edge::select_edges_by_ordinals(brep, edges)
-            .map_err(|error| error.to_string())?;
-        Ok(selections.into_iter().map(|selection| selection.edge).collect())
+        crate::topo::select_edges_by_ordinals(brep, edges)
     }
 
     fn blend_edges(

@@ -105,8 +105,8 @@ fn member_manifests_do_not_repeat_the_solidcore_pin() {
     );
 }
 
-/// The cadmpeg crates are pinned to exactly the versions SolidCraft pins, with the
-/// same open-format features. They are bumped together with the SolidCraft pin.
+/// The cadmpeg crates are pinned to an exact shared release version across the
+/// workspace manifest and lockfile so core, IR, and registry codecs stay in sync.
 #[test]
 fn cadmpeg_pins_match_the_solidcraft_pin() {
     let rust = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -116,14 +116,7 @@ fn cadmpeg_pins_match_the_solidcraft_pin() {
             .lines()
             .find(|line| line.trim_start().starts_with(&format!("{name} =")))
             .unwrap_or_else(|| panic!("{name} is missing from the workspace dependencies"));
-        assert!(line.contains("\"=0.6.12\""), "{name} must be pinned exactly to 0.6.12: {line}");
-    }
-    let registry = workspace
-        .lines()
-        .find(|line| line.trim_start().starts_with("cadmpeg-registry ="))
-        .expect("cadmpeg-registry line");
-    for feature in ["default-features = false", "\"fcstd\"", "\"rhino\"", "\"step\""] {
-        assert!(registry.contains(feature), "cadmpeg-registry must state {feature}: {registry}");
+        assert!(line.contains("\"=0.7.12\""), "{name} must be pinned exactly to 0.7.12: {line}");
     }
     let lock = std::fs::read_to_string(rust.join("Cargo.lock")).expect("lockfile");
     for name in ["cadmpeg-core", "cadmpeg-ir", "cadmpeg-registry"] {
@@ -139,8 +132,8 @@ fn cadmpeg_pins_match_the_solidcraft_pin() {
         assert!(found, "Cargo.lock has no {name}");
         assert_eq!(
             version.as_deref(),
-            Some("version = \"0.6.12\""),
-            "{name} in Cargo.lock must resolve to 0.6.12"
+            Some("version = \"0.7.12\""),
+            "{name} in Cargo.lock must resolve to 0.7.12"
         );
     }
 }

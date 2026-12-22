@@ -80,6 +80,7 @@ pub fn load_with_envelope(path: &Path) -> Result<(GraphDocument, Value), String>
     canonicalize_all(&mut document);
     document
         .validate_definitions()
+        .and_then(|()| document.validate_input_multiplicity())
         .and_then(|()| document.node_hashes())
         .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok((document, raw))
@@ -233,6 +234,7 @@ pub fn save_atomic(path: &Path, document: &GraphDocument) -> Result<(), String> 
     prepare_document_for_save(&mut document, path);
     document
         .validate_definitions()
+        .and_then(|()| document.validate_input_multiplicity())
         .and_then(|()| document.node_hashes())
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let value = serde_json::to_value(&document).map_err(|error| error.to_string())?;
@@ -1214,6 +1216,34 @@ mod tests {
         let error = save_atomic_value(&path, &mut envelope, &doc)
             .expect_err("duplicate definition id must be rejected");
         assert!(error.contains("Duplicate graph definition"), "{error}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn load_rejects_multiple_connections_to_single_input_port() {
+        let dir = test_dir();
+        let path = dir.join("multi-input-invalid.nodecraft");
+        let payload = json!({
+            "schemaVersion": 1,
+            "id": "bad",
+            "definitions": [],
+            "root": {
+                "id": "bad",
+                "nodes": [
+                    {"id": "sk1", "type": "profile2d", "values": {}, "x": 0.0, "y": 0.0},
+                    {"id": "sk2", "type": "profile2d", "values": {}, "x": 0.0, "y": 0.0},
+                    {"id": "ext", "type": "extrude", "values": {"amount": 10.0}, "x": 0.0, "y": 0.0}
+                ],
+                "connections": [
+                    {"from": "sk1", "to": "ext", "in": "profile", "out": "sketch"},
+                    {"from": "sk2", "to": "ext", "in": "profile", "out": "sketch"}
+                ],
+                "groups": []
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+        let error = load(&path).expect_err("duplicate connection to extrude.profile must fail");
+        assert!(error.contains("accepts only 1 connection"), "{error}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

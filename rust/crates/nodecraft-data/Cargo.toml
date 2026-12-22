@@ -1,0 +1,16 @@
+[package]
+name = "nodecraft-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust dataflow evaluator for NodeCraft Maths, List, Vector, Convert, Populate, and IK nodes"
+
+[lib]
+name = "nodecraft_data"
+path = "src/lib.rs"
+
+[dependencies]
+nodecraft-expr = { path = "../nodecraft-expr" }
+nodecraft-node-contract = { path = "../nodecraft-node-contract" }
+serde = { workspace = true }
+serde_json = { workspace = true }

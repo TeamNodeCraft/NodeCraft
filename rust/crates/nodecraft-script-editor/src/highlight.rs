@@ -45,6 +45,73 @@ const RHAI_KEYWORDS: &[&str] = &[
 
 const HOST_BUILTINS: &[&str] = &["scx", "params", "length", "angle", "number", "text", "choice"];
 
+const PARTDOWN_KEYWORDS: &[&str] = &[
+    "partdown", "part", "assembly", "param", "let", "sketch", "on", "in", "at", "frame", "use",
+    "joint", "close", "pose", "check", "material", "color", "if", "else", "for", "true", "false",
+    "length", "angle", "count", "number", "choice", "bool", "toggle", "string", "text",
+];
+
+const PARTDOWN_BUILTINS: &[&str] = &[
+    "extrude",
+    "cut",
+    "hole",
+    "fillet",
+    "chamfer",
+    "revolve",
+    "loft",
+    "tube",
+    "sweep",
+    "shell",
+    "mirror",
+    "repeat",
+    "spin",
+    "rect",
+    "circle",
+    "slot",
+    "polygon",
+    "ngon",
+    "gear",
+    "union",
+    "subtract",
+    "intersect",
+    "offset",
+    "translate",
+    "rotate",
+    "scale",
+    "row",
+    "grid",
+    "ring",
+    "edges",
+    "place",
+    "axis",
+    "xy",
+    "xz",
+    "yz",
+    "mm",
+    "cm",
+    "m",
+    "ft",
+    "deg",
+    "rad",
+    "concave",
+    "convex",
+    "vertical",
+    "horizontal",
+    "circular",
+    "top",
+    "bottom",
+    "front",
+    "back",
+    "left",
+    "right",
+    "start",
+    "end",
+    "through",
+    "both",
+    "center",
+    "all",
+];
+
 fn push_span(spans: &mut Vec<HighlightSpan>, start: usize, end: usize, kind: TokenKind) {
     if start >= end {
         return;
@@ -195,12 +262,36 @@ fn scan_number(bytes: &[u8], start: usize) -> usize {
 
 /// Tokenizes Rhai source code into contiguous byte spans covering the entire input.
 pub fn tokenize_rhai(code: &str) -> Vec<HighlightSpan> {
+    tokenize_with_tables(code, RHAI_KEYWORDS, HOST_BUILTINS, false)
+}
+
+/// Tokenizes PartDown 2 source code into contiguous byte spans covering the entire input.
+pub fn tokenize_partdown(code: &str) -> Vec<HighlightSpan> {
+    tokenize_with_tables(code, PARTDOWN_KEYWORDS, PARTDOWN_BUILTINS, true)
+}
+
+fn tokenize_with_tables(
+    code: &str,
+    keywords: &[&str],
+    builtins: &[&str],
+    hash_comments: bool,
+) -> Vec<HighlightSpan> {
     let bytes = code.as_bytes();
     let mut spans = Vec::with_capacity(code.len() / 6 + 4);
     let mut i = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
+
+        if hash_comments && b == b'#' {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] != b'\n' {
+                end += 1;
+            }
+            push_span(&mut spans, i, end, TokenKind::Comment);
+            i = end;
+            continue;
+        }
 
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             let end = scan_line_comment(bytes, i);
@@ -236,9 +327,9 @@ pub fn tokenize_rhai(code: &str) -> Vec<HighlightSpan> {
                 end += 1;
             }
             let ident = &code[i..end];
-            let kind = if RHAI_KEYWORDS.contains(&ident) {
+            let kind = if keywords.contains(&ident) {
                 TokenKind::Keyword
-            } else if HOST_BUILTINS.contains(&ident) {
+            } else if builtins.contains(&ident) {
                 TokenKind::Builtin
             } else {
                 let mut look = end;
@@ -347,9 +438,23 @@ fn highest_severity_at(
     result
 }
 
-/// Builds a syntax-highlighted [`egui::text::LayoutJob`] with inline diagnostic underlines.
+/// Builds a syntax-highlighted [`egui::text::LayoutJob`] with inline diagnostic underlines
+/// for Rhai source code.
 pub fn build_layout_job(
     code: &str,
+    diagnostics: &[ScriptDiagnostic],
+    theme: &EditorTheme,
+    font_id: egui::FontId,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    build_layout_job_for_language(code, "rhai", diagnostics, theme, font_id, wrap_width)
+}
+
+/// Builds a syntax-highlighted [`egui::text::LayoutJob`] with inline diagnostic underlines
+/// for the given script language (`"rhai"` or `"partdown"`).
+pub fn build_layout_job_for_language(
+    code: &str,
+    language: &str,
     diagnostics: &[ScriptDiagnostic],
     theme: &EditorTheme,
     font_id: egui::FontId,
@@ -362,7 +467,7 @@ pub fn build_layout_job(
         return job;
     }
 
-    let spans = tokenize_rhai(code);
+    let spans = if language == "partdown" { tokenize_partdown(code) } else { tokenize_rhai(code) };
     let diag_spans: Vec<(usize, usize, DiagnosticSeverity)> = diagnostics
         .iter()
         .filter_map(|diag| diagnostic_byte_span(code, diag).map(|(s, e)| (s, e, diag.severity)))

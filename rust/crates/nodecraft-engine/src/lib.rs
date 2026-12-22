@@ -12,10 +12,9 @@ pub mod data_eval;
 mod display_eval;
 mod exact_eval;
 pub mod import_io;
-pub mod script_rhai;
-pub mod scx_host;
-mod scx_ops;
 pub use import_io::ImportContext;
+pub(crate) use nodecraft_script::scx_ops;
+pub use nodecraft_script::{script_partdown, script_rhai, scx_host};
 
 pub use cache::EngineCache;
 use cache::import_cache_key;
@@ -77,6 +76,7 @@ pub fn workload_profiler_enabled() -> bool {
     WORKLOAD_PROFILER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 pub mod nodes;
+pub use nodes::bom::{BomReport, BomRow};
 pub use nodes::drawing::{
     DrawingAutoDim, DrawingLayoutOverrides, DrawingSheet, DrawingUserDimension, DrawingUserNote,
     DrawingViewData, render_sheet_svg,
@@ -1720,9 +1720,20 @@ impl Part {
     }
 
     fn datum_plane(&self) -> Option<nodecraft_exact::DatumPlane> {
-        self.datums.iter().find_map(|datum| match datum {
+        if let Some(plane) = self.datums.iter().find_map(|datum| match datum {
             nodecraft_exact::Datum::Plane(plane) => Some(*plane),
             nodecraft_exact::Datum::Axis(_) => None,
+        }) {
+            return Some(plane);
+        }
+        // A 2D sketch has one unambiguous plane (its realized sketch plane), so
+        // wiring a 2D sketch into a `frame` input extracts that plane directly.
+        self.sketches.first().and_then(|sketch| {
+            let m = sketch.realized().matrix();
+            let origin = m.apply_point([0.0, 0.0, 0.0]);
+            let x = m.apply_vector([1.0, 0.0, 0.0]);
+            let normal = m.apply_vector([0.0, 0.0, 1.0]);
+            nodecraft_exact::DatumPlane::from_normal_and_x(origin, normal, Some(x))
         })
     }
 

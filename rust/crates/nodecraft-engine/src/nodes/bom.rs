@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use super::{BuiltinNode, NodeView, PartEval};
 use crate::data_eval::DataValue;
 use crate::{Part, RequestIndex, contract_number, contract_text};
@@ -14,19 +16,24 @@ use crate::{Part, RequestIndex, contract_number, contract_text};
 const BOM_TESSELLATION_TOLERANCE_MM: f64 = 0.05;
 
 /// One grouped row in a Bill of Materials.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BomRow {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BomRow {
     pub part: String,
     pub qty: usize,
     pub stock_mm: String,
     pub unit_mass_g: f64,
     pub total_mass_g: f64,
     pub volume_mm3: f64,
+    /// Indices of the realized bodies in the input [`Part`] grouped into this
+    /// BOM row (0-based, matching `Part::bodies` and viewport `PlanInstance`
+    /// order), so selecting a BOM row can select the exact 3D bodies.
+    #[serde(default)]
+    pub body_indices: Vec<usize>,
 }
 
 /// Complete BOM aggregation result ready for formatting, export, or data ports.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct BomReport {
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BomReport {
     pub rows: Vec<BomRow>,
     pub formatted: String,
     pub total_mass_g: f64,
@@ -238,6 +245,7 @@ pub(crate) fn compute_bom(
             row.qty += 1;
             row.total_mass_g += unit_mass_g;
             row.unit_mass_g = row.total_mass_g / (row.qty as f64);
+            row.body_indices.push(idx);
         } else {
             let stock_mm = format!("{:.1}x{:.1}x{:.1}", dims[0], dims[1], dims[2]);
             index_by_key.insert(key, rows.len());
@@ -248,6 +256,7 @@ pub(crate) fn compute_bom(
                 unit_mass_g,
                 total_mass_g: unit_mass_g,
                 volume_mm3,
+                body_indices: vec![idx],
             });
         }
     }
@@ -343,6 +352,9 @@ impl BuiltinNode for BomNode {
             serde_json::json!((report.total_mass_g * 100.0).round() / 100.0),
         );
         out.insert("table".into(), serde_json::json!(report.formatted));
+        if let Ok(bom_val) = serde_json::to_value(&report) {
+            out.insert("_bom_report".into(), bom_val);
+        }
         Some(out)
     }
 }

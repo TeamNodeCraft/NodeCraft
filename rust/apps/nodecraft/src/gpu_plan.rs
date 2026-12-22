@@ -1079,12 +1079,19 @@ struct DrawGroup {
 /// vertex's colour up from the shared table using the per-instance body index,
 /// so bodies with different face colours still share one instanced draw. Groups
 /// and bodies stay in body order.
-fn plan_draw_groups(plans: &[PlanInstance], extra: Option<[[f32; 4]; 4]>) -> Vec<DrawGroup> {
+fn plan_draw_groups(
+    plans: &[PlanInstance],
+    extra: Option<[[f32; 4]; 4]>,
+    anim_overrides: Option<&std::collections::HashMap<u64, [[f32; 4]; 4]>>,
+) -> Vec<DrawGroup> {
     let mut groups: Vec<DrawGroup> = Vec::new();
     let mut by_plan: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for (body, instance) in plans.iter().enumerate() {
-        let matrix = instance_matrix(&instance.placement);
-        let matrix = extra.map_or(matrix, |extra| multiply_f32(extra, matrix));
+        let base = instance_matrix(&instance.placement);
+        let animated = anim_overrides
+            .and_then(|map| map.get(&instance.body).copied())
+            .map_or(base, |delta| multiply_f32(delta, base));
+        let matrix = extra.map_or(animated, |extra| multiply_f32(extra, animated));
         let plan_key = std::sync::Arc::as_ptr(&instance.plan) as usize;
         let existing = by_plan
             .get(&plan_key)
@@ -1254,6 +1261,7 @@ fn prepare_plan_chunks(
     table: std::sync::Arc<PlanColourTable>,
     alpha: f32,
     extra: Option<[[f32; 4]; 4]>,
+    anim_overrides: Option<&std::collections::HashMap<u64, [[f32; 4]; 4]>>,
     triangles: bool,
     pass: InstanceSlot,
     edge_renderer: &mut EdgeRenderer,
@@ -1261,7 +1269,7 @@ fn prepare_plan_chunks(
     residency: &mut Residency,
 ) -> Vec<PlanChunk> {
     let multiple_faces = plans.len() > 1;
-    let groups = plan_draw_groups(plans, extra);
+    let groups = plan_draw_groups(plans, extra, anim_overrides);
     let mut chunks = Vec::with_capacity(groups.len());
     for group in groups {
         let Some(mesh) = resident_mesh(
@@ -1476,29 +1484,52 @@ fn same_plan_set(a: &[PlanInstance], b: &[PlanInstance]) -> bool {
     same_plan_geometry(a, b) && same_plan_colours(a, b)
 }
 
+fn srgb_u8_to_linear(c: u8) -> f32 {
+    let s = f32::from(c) / 255.0;
+    if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+}
+
 /// Flatten one plan set's face colours into the shared table. Each body owns a
 /// contiguous slice starting at `offsets[body]`; a body's slice covers its
 /// plan's face count even when the display only authored some faces. Face
-/// colouring and the ignore-look override are table fills too, so every draw
-/// path uses the same lookup.
+/// colouring, the ignore-look override, and body selection tinting are table
+/// fills too, so every draw path uses the same lookup.
 pub(crate) fn colour_table_data(
     plans: &[PlanInstance],
     colour: Option<[f32; 3]>,
     face_colours: bool,
+    selected_bodies: &[usize],
 ) -> (Vec<[f32; 4]>, Vec<u32>) {
+    let accent_lin = if selected_bodies.is_empty() {
+        [0.0; 3]
+    } else {
+        let a = crate::theme::get().accent;
+        [srgb_u8_to_linear(a[0]), srgb_u8_to_linear(a[1]), srgb_u8_to_linear(a[2])]
+    };
     let mut colours = Vec::new();
     let mut offsets = Vec::with_capacity(plans.len());
-    for instance in plans {
+    for (body_idx, instance) in plans.iter().enumerate() {
         offsets.push(colours.len() as u32);
+        let is_selected = selected_bodies.contains(&body_idx);
         let count = instance.face_colors.len().max(instance.plan.faces.len()).max(1);
         for face in 0..count {
-            let value = if face_colours {
+            let mut value = if face_colours {
                 face_colour(instance.body, face as u32)
             } else if let Some(value) = colour {
                 value
             } else {
                 instance.face_colors.get(face).copied().unwrap_or(DEFAULT_FACE_COLOUR)
             };
+            if is_selected {
+                // Blend selected body's PBR albedo toward the theme accent in
+                // linear space so it stays cleanly depth-tested and shaded.
+                const TINT: f32 = 0.52;
+                value = [
+                    value[0] * (1.0 - TINT) + accent_lin[0] * TINT,
+                    value[1] * (1.0 - TINT) + accent_lin[1] * TINT,
+                    value[2] * (1.0 - TINT) + accent_lin[2] * TINT,
+                ];
+            }
             colours.push([value[0], value[1], value[2], 0.0]);
         }
     }
@@ -1508,6 +1539,7 @@ pub(crate) fn colour_table_data(
 /// Write the table in place when it still fits, otherwise replace it. A
 /// colour-only edit therefore rewrites two storage buffers and leaves every
 /// chunk, mesh and instance buffer alone.
+#[allow(clippy::too_many_arguments)]
 fn refresh_colour_table(
     renderer: &PlanRenderer,
     cache: &mut Option<std::sync::Arc<PlanColourTable>>,
@@ -1517,8 +1549,9 @@ fn refresh_colour_table(
     plans: &[PlanInstance],
     colour: Option<[f32; 3]>,
     face_colours: bool,
+    selected_bodies: &[usize],
 ) -> std::sync::Arc<PlanColourTable> {
-    let (colours, offsets) = colour_table_data(plans, colour, face_colours);
+    let (colours, offsets) = colour_table_data(plans, colour, face_colours, selected_bodies);
     if let Some(table) = cache.as_ref()
         && table.can_hold(&colours, &offsets)
     {
@@ -1578,6 +1611,9 @@ pub(crate) enum PlanSetState {
 pub(crate) struct PlanState {
     renderer: Option<PlanRenderer>,
     plans: Vec<PlanInstance>,
+    /// Per-body realtime animation delta transforms from `nodecraft-anim`.
+    /// Applied in `plan_draw_groups` without mutating rest-pose `plans`.
+    anim_overrides: std::collections::HashMap<u64, [[f32; 4]; 4]>,
     chunks: Vec<PlanChunk>,
     /// New geometry is prepared gradually while the previous chunks stay
     /// visible; the swap happens only when every new plan is resident.
@@ -1642,6 +1678,7 @@ pub(crate) struct PlanState {
     pending_world_ghost_edges: Option<EdgeCpuBatch>,
     selected_edges: Vec<String>,
     hovered_edge: Option<String>,
+    selected_bodies: Vec<usize>,
     /// Pick-id table for the plan's local edges. Pick index 0 is "none"; the
     /// rest follow chunk order, body slot and plan edge order.
     edge_pick: GhostPickData,
@@ -1699,6 +1736,7 @@ impl PlanState {
         Self {
             renderer: Some(PlanRenderer::install(device, format, samples, depth, reversed, ibl)),
             plans: Vec::new(),
+            anim_overrides: std::collections::HashMap::new(),
             chunks: Vec::new(),
             pending: None,
             activation: 0,
@@ -1740,6 +1778,7 @@ impl PlanState {
             pending_world_ghost_edges: None,
             selected_edges: Vec::new(),
             hovered_edge: None,
+            selected_bodies: Vec::new(),
             edge_pick: GhostPickData::default(),
         }
     }
@@ -1860,6 +1899,18 @@ impl PlanState {
         PlanSetState::Staged
     }
 
+    pub(crate) fn set_anim_overrides(
+        &mut self,
+        overrides: std::collections::HashMap<u64, [[f32; 4]; 4]>,
+    ) {
+        if self.anim_overrides != overrides {
+            self.anim_overrides = overrides;
+            if self.enabled {
+                self.dirty = true;
+            }
+        }
+    }
+
     pub(crate) fn activation(&self) -> u64 {
         self.activation
     }
@@ -1911,6 +1962,16 @@ impl PlanState {
         }
         self.selected_edges = selected;
         self.hovered_edge = hovered;
+    }
+
+    /// Select whole bodies (by plan index) for PBR accent tinting and full-body
+    /// B-rep edge selection ribbons. Rewrites only the colour table in place.
+    pub(crate) fn set_selected_bodies(&mut self, bodies: Vec<usize>) {
+        if self.selected_bodies == bodies {
+            return;
+        }
+        self.selected_bodies = bodies;
+        self.colour_table_dirty = true;
     }
 
     pub(crate) fn edge_pick_data(&self) -> &GhostPickData {
@@ -2289,6 +2350,7 @@ impl PlanState {
                             &pending.plans,
                             pending.colour,
                             self.face_colours,
+                            &self.selected_bodies,
                         )
                     };
                     self.chunks = prepare_plan_chunks(
@@ -2299,6 +2361,7 @@ impl PlanState {
                         table,
                         1.0,
                         None,
+                        (!self.anim_overrides.is_empty()).then_some(&self.anim_overrides),
                         pending.triangles,
                         InstanceSlot::Main,
                         &mut self.edges,
@@ -2337,6 +2400,7 @@ impl PlanState {
                     &self.plans,
                     self.colour_override,
                     self.face_colours,
+                    &self.selected_bodies,
                 )
             };
             self.chunks = prepare_plan_chunks(
@@ -2347,6 +2411,7 @@ impl PlanState {
                 table,
                 1.0,
                 None,
+                (!self.anim_overrides.is_empty()).then_some(&self.anim_overrides),
                 self.triangles,
                 InstanceSlot::Main,
                 &mut self.edges,
@@ -2369,6 +2434,7 @@ impl PlanState {
                     &self.plans,
                     self.colour_override,
                     self.face_colours,
+                    &self.selected_bodies,
                 )
             };
             // Normally the table was rewritten in place, so every chunk already
@@ -2396,6 +2462,7 @@ impl PlanState {
                         &self.ghost_plans,
                         self.ghost_colour,
                         self.face_colours,
+                        &[],
                     )
                 };
                 let chunks = prepare_plan_chunks(
@@ -2405,6 +2472,7 @@ impl PlanState {
                     &self.ghost_plans,
                     table,
                     self.ghost_alpha,
+                    None,
                     None,
                     false,
                     InstanceSlot::Ghost,
@@ -2694,6 +2762,43 @@ impl PlanState {
                 }
             }
             EdgeHighlightSource::Plan => {
+                if !self.selected_bodies.is_empty() {
+                    let selected_bodies = self.selected_bodies.clone();
+                    let body_draws: Vec<_> = self
+                        .chunks
+                        .iter()
+                        .filter_map(|chunk| {
+                            let batch = chunk.edges.as_ref()?;
+                            let slots: Vec<u32> = chunk
+                                .body_list
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, body)| selected_bodies.contains(&(**body as usize)))
+                                .map(|(slot, _)| slot as u32)
+                                .collect();
+                            (!slots.is_empty()).then(|| {
+                                (
+                                    std::sync::Arc::clone(batch),
+                                    std::sync::Arc::clone(&chunk.instances),
+                                    slots,
+                                )
+                            })
+                        })
+                        .collect();
+                    for (batch, instances, slots) in body_draws {
+                        let range = (0, batch.vertex_count);
+                        for slot in slots {
+                            self.edges.paint_range(
+                                pass,
+                                &batch,
+                                &instances,
+                                slot,
+                                range,
+                                EdgeStyle::Selected,
+                            );
+                        }
+                    }
+                }
                 for id in &selected {
                     self.paint_plan_edge_id(pass, id, EdgeStyle::Selected);
                 }
@@ -2878,7 +2983,7 @@ mod tests {
             }),
         ];
         let plans: Vec<PlanInstance> = placements.iter().cloned().map(instance).collect();
-        let groups = plan_draw_groups(&plans, None);
+        let groups = plan_draw_groups(&plans, None, None);
         assert_eq!(
             groups.len(),
             1,
@@ -2929,7 +3034,7 @@ mod tests {
             );
         }
 
-        let groups = plan_draw_groups(&planned.plans, None);
+        let groups = plan_draw_groups(&planned.plans, None, None);
         assert_eq!(groups.len(), 1, "four copies of one box are one chunk");
         assert_eq!(groups[0].bodies, vec![0, 1, 2, 3]);
         assert_eq!(groups[0].matrices.len(), 4, "one instance per copy");
@@ -2975,7 +3080,7 @@ mod tests {
         let red = vec![[1.0, 0.0, 0.0]];
         let green = vec![[0.0, 1.0, 0.0]];
         let plans = vec![instance(red), instance(green), instance(Vec::new())];
-        let groups = plan_draw_groups(&plans, None);
+        let groups = plan_draw_groups(&plans, None, None);
         assert_eq!(groups.len(), 1, "colour is a shader lookup, not a grouping key",);
         assert_eq!(groups[0].bodies, vec![0, 1, 2]);
         assert_eq!(groups[0].matrices.len(), 3);
@@ -3045,7 +3150,7 @@ mod tests {
             instance(22, vec![blue]),
             instance(33, Vec::new()),
         ];
-        let (colours, offsets) = colour_table_data(&plans, None, false);
+        let (colours, offsets) = colour_table_data(&plans, None, false, &[]);
         assert_eq!(offsets, vec![0, 2, 4], "each body starts its own slice");
         assert_eq!(
             colours,
@@ -3061,12 +3166,19 @@ mod tests {
         );
 
         // The ignore-look override is the same table fill for every face.
-        let (colours, _) = colour_table_data(&plans, Some([0.4, 0.5, 0.6]), false);
+        let (colours, _) = colour_table_data(&plans, Some([0.4, 0.5, 0.6]), false, &[]);
         assert!(colours.iter().all(|colour| *colour == [0.4, 0.5, 0.6, 0.0]));
+
+        // Whole-body selection tints only the selected body's face slice.
+        let (base_colours, _) = colour_table_data(&plans, None, false, &[]);
+        let (sel_colours, _) = colour_table_data(&plans, None, false, &[1]);
+        assert_eq!(sel_colours[0..2], base_colours[0..2], "body 0 stays untinted");
+        assert_ne!(sel_colours[2..4], base_colours[2..4], "selected body 1 is accent-tinted");
+        assert_eq!(sel_colours[4..6], base_colours[4..6], "body 2 stays untinted");
 
         // Face-colours mode fills the table from the shared hash, per body and
         // per face.
-        let (colours, offsets) = colour_table_data(&plans, None, true);
+        let (colours, offsets) = colour_table_data(&plans, None, true, &[]);
         for (body, instance) in plans.iter().enumerate() {
             for face in 0..2u32 {
                 let expected = face_colour(instance.body, face);
@@ -3115,7 +3227,7 @@ mod tests {
         let again = vec![instance(1), instance(2)];
         let reordered = vec![instance(2), instance(1)];
         let table = |plans: &[PlanInstance]| {
-            let (colours, offsets) = colour_table_data(plans, None, true);
+            let (colours, offsets) = colour_table_data(plans, None, true, &[]);
             plans
                 .iter()
                 .enumerate()

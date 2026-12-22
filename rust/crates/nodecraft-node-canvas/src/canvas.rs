@@ -25,6 +25,11 @@ use crate::routing::CableRouting;
 /// the top/bottom ports. Cards only grow when their port count or title needs it.
 pub const NODE_MIN_WIDTH: f32 = 152.0;
 pub const NODE_HEIGHT: f32 = 104.0;
+/// Minimum (and target) center-to-center spacing between adjacent ports on a card edge.
+/// Cards stay at `NODE_MIN_WIDTH` when fewer ports need less room, clumping ports around
+/// the center at this spacing, and grow only when a port row exceeds the minimum width.
+const PORT_SPACING: f32 = 28.0;
+const PORT_EDGE_INSET: f32 = 22.0;
 const CABLE_HIT_THRESHOLD: f32 = 18.0;
 /// Keep an acquired insertion target while the pointer is still close to its
 /// moved path. This absorbs one frame of node/path movement without making the
@@ -92,6 +97,25 @@ pub enum NodeEditorAction {
         additive: bool,
     },
     Connect {
+        from: String,
+        to: String,
+        input: String,
+        out: String,
+    },
+    /// Auto-insert a `convert` node between two convertible data ports with
+    /// mismatched scalar/vector types (e.g. `XYZW -> INT` or `FLOAT -> XYZ`).
+    ConnectWithConvert {
+        from: String,
+        to: String,
+        input: String,
+        out: String,
+        target_type: String,
+        swizzle: String,
+    },
+    /// Auto-insert a `frame` (`Coordinate Frame`) node when dragging a `3D`
+    /// solid onto a `PLANE` (`frame`) port so the user can choose which
+    /// reference frame on the solid to extract (`top`, `bottom`, `center`, …).
+    ConnectWithFrame {
         from: String,
         to: String,
         input: String,
@@ -364,8 +388,20 @@ pub struct NodeEditor {
     activity_fade_out: Duration,
     /// Stable clock origin for glow activity timestamps sent to the shader.
     clock_start: Instant,
+    /// Smooth fade-in / fade-out state for the hovered port tag fan.
+    port_fan_fade: Option<PortFanFade>,
+    /// Smooth fade-in / fade-out state for the pinned source tag during wire drag.
+    drag_origin_fade: Option<PortFanFade>,
     #[cfg(test)]
     last_glow_key: Option<u64>,
+}
+
+#[derive(Clone)]
+struct PortFanFade {
+    port: WirePort,
+    alpha: f32,
+    last_frame: Instant,
+    invalid: bool,
 }
 
 impl Default for NodeEditor {
@@ -433,6 +469,8 @@ impl Default for NodeEditor {
             activity_hold: Duration::from_millis(500),
             activity_fade_out: Duration::from_millis(40),
             clock_start: Instant::now(),
+            port_fan_fade: None,
+            drag_origin_fade: None,
             #[cfg(test)]
             last_glow_key: None,
         }
@@ -1389,6 +1427,8 @@ impl NodeEditor {
         let mut activated: Option<String> = None;
         let mut moved_nodes: Option<Vec<(String, f64, f64)>> = None;
         let mut actions = Vec::new();
+        let drag_owned_at_start =
+            self.node_drag.is_some() || self.wire_drag.is_some() || self.lasso.is_some();
         let mut chrome_clicked = false;
         let mut divider_active = false;
         let mut empty_canvas_clicked = false;
@@ -1482,7 +1522,7 @@ impl NodeEditor {
             glows: activity_glows,
             cables,
             cable_vertex_budget: match self.cable_routing {
-                CableRouting::Bezier => 48 * 6,
+                CableRouting::Bezier | CableRouting::Straight => 48 * 6,
                 CableRouting::J => 192 * 6,
             },
             transform: [
@@ -1536,58 +1576,60 @@ impl NodeEditor {
                     let header_font = egui::FontId::proportional(12.0);
                     let header_colour = self.theme.color(self.theme.text);
                     let header_y = panel.min.y + 18.0;
+                    let clip_right = (panel.max.x - 16.0).max(panel.min.x + 16.0);
+                    let fade_start = clip_right - ELISION_FADE_WIDTH;
                     let mut cursor_x = panel.min.x + 16.0;
-                    painter.text(
+                    cursor_x += paint_elided_text(
+                        &painter,
                         egui::pos2(cursor_x, header_y),
-                        egui::Align2::LEFT_CENTER,
                         "NODE EDITOR",
                         header_font.clone(),
                         header_colour,
+                        clip_right,
+                        ELISION_FADE_WIDTH,
                     );
-                    cursor_x += painter
-                        .layout_no_wrap(
-                            "NODE EDITOR".to_owned(),
-                            header_font.clone(),
-                            header_colour,
-                        )
-                        .size()
-                        .x;
                     if let Some(label) = self.view_label.as_deref() {
                         let chevron_colour = self.theme.color(self.theme.muted);
-                        let stroke = egui::Stroke::new(1.4, chevron_colour);
                         for segment in label.split(" ❯ ") {
+                            if cursor_x >= clip_right {
+                                break;
+                            }
                             cursor_x += 9.0;
                             let chevron_x = cursor_x - 4.5;
-                            painter.line_segment(
-                                [
-                                    egui::pos2(chevron_x, header_y - 4.0),
-                                    egui::pos2(chevron_x + 4.5, header_y),
-                                ],
-                                stroke,
-                            );
-                            painter.line_segment(
-                                [
-                                    egui::pos2(chevron_x + 4.5, header_y),
-                                    egui::pos2(chevron_x, header_y + 4.0),
-                                ],
-                                stroke,
-                            );
+                            let chevron_alpha = elision_alpha(chevron_x, fade_start, clip_right);
+                            if chevron_alpha > 0.01 {
+                                let stroke = egui::Stroke::new(
+                                    1.4,
+                                    chevron_colour.gamma_multiply(chevron_alpha),
+                                );
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(chevron_x, header_y - 4.0),
+                                        egui::pos2(chevron_x + 4.5, header_y),
+                                    ],
+                                    stroke,
+                                );
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(chevron_x + 4.5, header_y),
+                                        egui::pos2(chevron_x, header_y + 4.0),
+                                    ],
+                                    stroke,
+                                );
+                            }
                             cursor_x += 6.0;
-                            painter.text(
+                            if cursor_x >= clip_right {
+                                break;
+                            }
+                            cursor_x += paint_elided_text(
+                                &painter,
                                 egui::pos2(cursor_x, header_y),
-                                egui::Align2::LEFT_CENTER,
                                 segment,
                                 header_font.clone(),
                                 header_colour,
+                                clip_right,
+                                ELISION_FADE_WIDTH,
                             );
-                            cursor_x += painter
-                                .layout_no_wrap(
-                                    segment.to_owned(),
-                                    header_font.clone(),
-                                    header_colour,
-                                )
-                                .size()
-                                .x;
                         }
                     }
                 }
@@ -1679,9 +1721,7 @@ impl NodeEditor {
                         let target = ui.ctx().pointer_latest_pos().and_then(|pointer| {
                             port_at(document, canvas, self.pan, self.zoom, pointer)
                         });
-                        if let Some(target) =
-                            target.filter(|target| port_compatible(&drag.origin, target))
-                        {
+                        if let Some(target) = target {
                             let (from, to, input, out) = if drag.origin.is_input {
                                 (
                                     target.node_id.clone(),
@@ -1697,7 +1737,32 @@ impl NodeEditor {
                                     drag.origin.port.to_owned(),
                                 )
                             };
-                            actions.push(NodeEditorAction::Connect { from, to, input, out });
+                            if port_compatible(document, &drag.origin, &target) {
+                                actions.push(NodeEditorAction::Connect { from, to, input, out });
+                            } else if let Some(insert) =
+                                auto_insert_spec(document, &drag.origin, &target)
+                            {
+                                match insert {
+                                    AutoInsertSpec::Convert { target_type, swizzle } => {
+                                        actions.push(NodeEditorAction::ConnectWithConvert {
+                                            from,
+                                            to,
+                                            input,
+                                            out,
+                                            target_type: target_type.to_owned(),
+                                            swizzle: swizzle.to_owned(),
+                                        });
+                                    }
+                                    AutoInsertSpec::Frame => {
+                                        actions.push(NodeEditorAction::ConnectWithFrame {
+                                            from,
+                                            to,
+                                            input,
+                                            out,
+                                        });
+                                    }
+                                }
+                            }
                         }
                         self.wire_drag = None;
                     }
@@ -2940,59 +3005,128 @@ impl NodeEditor {
                         Stroke::new(1.0, Color32::from_rgba_unmultiplied(10, 132, 255, 190)),
                     ));
                 }
+                // Smooth fade-in / fade-out for the pinned source tag during wire drag
+                // and for the hovered port tag fan.
+                let drag_origin_target =
+                    self.wire_drag.as_ref().map(|drag| (drag.origin.clone(), false));
+                let drag_origin_alpha =
+                    step_port_fan_fade(&mut self.drag_origin_fade, drag_origin_target, now);
+                if let Some((fade_state, alpha)) =
+                    self.drag_origin_fade.as_ref().zip(drag_origin_alpha)
+                    && let Some(origin_node) =
+                        document.nodes.iter().find(|n| n.id == fade_state.port.node_id)
+                {
+                    paint_compatible_port_highlights(
+                        &painter,
+                        document,
+                        &visible_nodes,
+                        &fade_state.port,
+                        canvas,
+                        draw_pan,
+                        self.zoom,
+                        &self.theme,
+                        alpha,
+                    );
+                    paint_hovered_port_fan(
+                        &painter,
+                        origin_node,
+                        &fade_state.port,
+                        canvas,
+                        draw_pan,
+                        self.zoom,
+                        &self.theme,
+                        false,
+                        alpha,
+                        false,
+                    );
+                }
+
+                let hovered_target = ui
+                    .ctx()
+                    .pointer_latest_pos()
+                    .filter(|p| {
+                        canvas.contains(*p)
+                            && !self.pointer_blockers.iter().any(|rect| rect.contains(*p))
+                    })
+                    .and_then(|pointer| port_at(document, canvas, draw_pan, self.zoom, pointer))
+                    .and_then(|active_port| match &self.wire_drag {
+                        Some(drag) => {
+                            if active_port.node_id == drag.origin.node_id
+                                || active_port.is_input == drag.origin.is_input
+                            {
+                                None
+                            } else {
+                                let invalid =
+                                    !port_compatible(document, &drag.origin, &active_port)
+                                        && auto_insert_spec(document, &drag.origin, &active_port)
+                                            .is_none();
+                                Some((active_port, invalid))
+                            }
+                        }
+                        None => (!self.layout_menu_open && !chrome_clicked)
+                            .then_some((active_port, false)),
+                    });
+                let hovered_alpha =
+                    step_port_fan_fade(&mut self.port_fan_fade, hovered_target, now);
+                if let Some((fade_state, alpha)) = self.port_fan_fade.as_ref().zip(hovered_alpha)
+                    && let Some(node) =
+                        document.nodes.iter().find(|n| n.id == fade_state.port.node_id)
+                {
+                    paint_hovered_port_fan(
+                        &painter,
+                        node,
+                        &fade_state.port,
+                        canvas,
+                        draw_pan,
+                        self.zoom,
+                        &self.theme,
+                        true,
+                        alpha,
+                        fade_state.invalid,
+                    );
+                }
+                if self.port_fan_fade.as_ref().is_some_and(|f| f.alpha > 0.0 && f.alpha < 1.0)
+                    || self
+                        .drag_origin_fade
+                        .as_ref()
+                        .is_some_and(|f| f.alpha > 0.0 && f.alpha < 1.0)
+                {
+                    ui.ctx().request_repaint();
+                }
+                // Paint the active dragged wire in front of both source and destination port tags.
                 if let Some(drag) = &self.wire_drag {
                     let mut end = drag.current;
+                    let mut invalid_snap = false;
                     if let Some(target) = ui
                         .ctx()
                         .pointer_latest_pos()
-                        .and_then(|pointer| port_at(document, canvas, self.pan, self.zoom, pointer))
+                        .and_then(|pointer| port_at(document, canvas, draw_pan, self.zoom, pointer))
                     {
-                        if port_compatible(&drag.origin, &target) {
+                        if target.node_id != drag.origin.node_id
+                            && target.is_input != drag.origin.is_input
+                        {
                             end = target.position;
+                            invalid_snap = !port_compatible(document, &drag.origin, &target)
+                                && auto_insert_spec(document, &drag.origin, &target).is_none();
                         }
                     }
-                    if drag.origin.is_input {
-                        // Cables are directed output → input even when the drag
-                        // started at an input port; keep the preview in that
-                        // direction.
-                        dashed_curve(
+                    let (wire_start, wire_end) = if drag.origin.is_input {
+                        (end, drag.origin.position)
+                    } else {
+                        (drag.origin.position, end)
+                    };
+                    if invalid_snap {
+                        dashed_curve_with_colour(
                             &painter,
-                            end,
-                            drag.origin.position,
+                            wire_start,
+                            wire_end,
                             self.zoom,
+                            self.theme.color(self.theme.node_error),
+                            0.0,
                             self.cable_routing,
                         );
                     } else {
-                        dashed_curve(
-                            &painter,
-                            drag.origin.position,
-                            end,
-                            self.zoom,
-                            self.cable_routing,
-                        );
-                    }
-                }
-                if let Some(pointer) = ui.ctx().pointer_latest_pos().filter(|p| canvas.contains(*p))
-                    && let Some(active_port) =
-                        port_at(document, canvas, draw_pan, self.zoom, pointer)
-                {
-                    let show_fan = match &self.wire_drag {
-                        Some(drag) => port_compatible(&drag.origin, &active_port),
-                        None => !self.layout_menu_open && !chrome_clicked,
-                    };
-                    if show_fan
-                        && let Some(node) =
-                            document.nodes.iter().find(|n| n.id == active_port.node_id)
-                    {
-                        paint_hovered_port_fan(
-                            &painter,
-                            node,
-                            &active_port,
-                            canvas,
-                            draw_pan,
-                            self.zoom,
-                            &self.theme,
-                        );
+                        dashed_curve(&painter, wire_start, wire_end, self.zoom, self.cable_routing);
                     }
                 }
                 if let Some(preview) = &self.insert_preview {
@@ -3113,9 +3247,14 @@ impl NodeEditor {
             // start a lasso.
             actions.clear();
         }
-        if ctx
-            .pointer_latest_pos()
-            .is_some_and(|pointer| self.pointer_blockers.iter().any(|rect| rect.contains(pointer)))
+        let drag_owned = drag_owned_at_start
+            || self.node_drag.is_some()
+            || self.wire_drag.is_some()
+            || self.lasso.is_some();
+        if !drag_owned
+            && ctx.pointer_latest_pos().is_some_and(|pointer| {
+                self.pointer_blockers.iter().any(|rect| rect.contains(pointer))
+            })
         {
             actions.clear();
         }
@@ -3571,6 +3710,7 @@ fn icon_bytes_by_name(name: &str) -> &'static [u8] {
             include_bytes!("../../../../vendor/iconify-design/nodes/listdispatch.svg")
         }
         "vector" => include_bytes!("../../../../vendor/iconify-design/nodes/vector.svg"),
+        "convert" => include_bytes!("../../../../vendor/iconify-design/nodes/convert.svg"),
         "pattern2d" => include_bytes!("../../../../vendor/iconify-design/nodes/pattern2d.svg"),
         "offsetcurve" => include_bytes!("../../../../vendor/iconify-design/nodes/offsetcurve.svg"),
         "profile2d" => include_bytes!("../../../../vendor/iconify-design/nodes/profile2d.svg"),
@@ -3595,6 +3735,17 @@ fn icon_bytes_by_name(name: &str) -> &'static [u8] {
         }
         "offsetsolid" => include_bytes!("../../../../vendor/iconify-design/nodes/offsetsolid.svg"),
         "hardware" => include_bytes!("../../../../vendor/iconify-design/nodes/hardware.svg"),
+        "gear" => include_bytes!("../../../../vendor/iconify-design/nodes/gear.svg"),
+        "weld" => include_bytes!("../../../../vendor/iconify-design/nodes/weld.svg"),
+        "deform" => include_bytes!("../../../../vendor/iconify-design/nodes/deform.svg"),
+        "fabrication" => include_bytes!("../../../../vendor/iconify-design/nodes/fabrication.svg"),
+        "time" => include_bytes!("../../../../vendor/iconify-design/nodes/time.svg"),
+        "wave" => include_bytes!("../../../../vendor/iconify-design/nodes/wave.svg"),
+        "keyframe" => include_bytes!("../../../../vendor/iconify-design/nodes/keyframe.svg"),
+        "scenetransform" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/scenetransform.svg")
+        }
+        "animjoint" => include_bytes!("../../../../vendor/iconify-design/nodes/animjoint.svg"),
         "pocket" => include_bytes!("../../../../vendor/iconify-design/nodes/pocket.svg"),
         "rib" => include_bytes!("../../../../vendor/iconify-design/nodes/rib.svg"),
         "boss" => include_bytes!("../../../../vendor/iconify-design/nodes/boss.svg"),
@@ -3664,8 +3815,8 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
                 _ => &["shape"],
             });
         }
-        "extrude" => return Cow::Borrowed(&["profile", "amount"]),
-        "chamfer" | "fillet" => return Cow::Borrowed(&["shape", "length"]),
+        "extrude" => return Cow::Borrowed(&["profile", "frame", "amount"]),
+        "chamfer" | "fillet" => return Cow::Borrowed(&["shape", "edges", "length"]),
         "boolean" | "fuse" => return Cow::Borrowed(&["a", "b"]),
         "exporter" => return Cow::Borrowed(&["shape"]),
         "parameters" => return Cow::Borrowed(&[]),
@@ -3703,6 +3854,7 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
         "listcombine" => return Cow::Borrowed(&["a", "b"]),
         "listdispatch" => return Cow::Borrowed(&["list", "key"]),
         "vector" => return Cow::Borrowed(&["a", "b", "x", "y", "z", "w", "angle", "t"]),
+        "convert" => return Cow::Borrowed(&["value"]),
         "ik" => {
             return Cow::Borrowed(&[
                 "targetX", "targetY", "targetZ", "targetRx", "targetRy", "targetRz", "baseZ",
@@ -3861,6 +4013,118 @@ fn insertion_ports<'a>(node: &'a nodecraft_session::GraphNode) -> Option<(&'a st
     Some((input, output))
 }
 
+/// Default horizontal fade distance (in logical pixels) used to smoothly
+/// elide overflowing single-line header/breadcrumb text directly in the text
+/// glyph colors rather than painting an opaque mask over the backdrop.
+pub const ELISION_FADE_WIDTH: f32 = 40.0;
+
+/// Smoothstep opacity factor in `0.0..=1.0` for an element at horizontal
+/// coordinate `x` approaching `clip_right` across `fade_start..clip_right`.
+#[must_use]
+pub fn elision_alpha(x: f32, fade_start: f32, clip_right: f32) -> f32 {
+    if x <= fade_start {
+        return 1.0;
+    }
+    if x >= clip_right || clip_right <= fade_start {
+        return 0.0;
+    }
+    let t = ((clip_right - x) / (clip_right - fade_start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Paint single-line text left-aligned at `left_center`, fading individual
+/// glyph colors from full opacity to transparent directly inside the
+/// [`egui::text::LayoutJob`] across `(clip_right - fade_width)..clip_right`.
+///
+/// Returns the unclipped width of `text` so callers can advance `cursor_x`.
+pub fn paint_elided_text(
+    painter: &egui::Painter,
+    left_center: Pos2,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    clip_right: f32,
+    fade_width: f32,
+) -> f32 {
+    if text.is_empty() || left_center.x >= clip_right {
+        return 0.0;
+    }
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    let full_size = full.size();
+    let top_left = Pos2::new(left_center.x, left_center.y - full_size.y * 0.5);
+
+    if left_center.x + full_size.x <= clip_right {
+        painter.galley(top_left, full, color);
+        return full_size.x;
+    }
+
+    let fade_start = clip_right - fade_width.max(1.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+
+    if let Some(placed) = full.rows.first() {
+        let glyphs = &placed.row.glyphs;
+        let mut full_prefix_end = 0usize;
+        let mut char_iter = text.char_indices().peekable();
+        let mut glyph_idx = 0usize;
+
+        while let Some(&(byte_idx, ch)) = char_iter.peek() {
+            let next_byte = byte_idx + ch.len_utf8();
+            let glyph_center_x = glyphs.get(glyph_idx).map_or_else(
+                || left_center.x + full_size.x,
+                |g| left_center.x + g.pos.x + g.advance_width * 0.5,
+            );
+            if glyph_center_x <= fade_start {
+                full_prefix_end = next_byte;
+                char_iter.next();
+                glyph_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        if full_prefix_end > 0 {
+            job.append(
+                &text[..full_prefix_end],
+                0.0,
+                egui::TextFormat::simple(font.clone(), color),
+            );
+        }
+
+        for (byte_idx, ch) in char_iter {
+            let glyph_left_x =
+                glyphs.get(glyph_idx).map_or(clip_right, |g| left_center.x + g.pos.x);
+            if glyph_left_x >= clip_right {
+                break;
+            }
+            let glyph_center_x = glyphs
+                .get(glyph_idx)
+                .map_or(clip_right, |g| left_center.x + g.pos.x + g.advance_width * 0.5);
+            let alpha = elision_alpha(glyph_center_x, fade_start, clip_right);
+            if alpha > 0.005 {
+                let next_byte = byte_idx + ch.len_utf8();
+                job.append(
+                    &text[byte_idx..next_byte],
+                    0.0,
+                    egui::TextFormat::simple(font.clone(), color.gamma_multiply(alpha)),
+                );
+            }
+            glyph_idx += 1;
+        }
+    }
+
+    if !job.text.is_empty() {
+        let faded_galley = painter.layout_job(job);
+        let clipped_rect = painter.clip_rect().intersect(Rect::from_min_max(
+            Pos2::new(painter.clip_rect().min.x, painter.clip_rect().min.y),
+            Pos2::new(clip_right, painter.clip_rect().max.y),
+        ));
+        painter.with_clip_rect(clipped_rect).galley(top_left, faded_galley, Color32::TRANSPARENT);
+    }
+
+    full_size.x
+}
+
 fn node_outputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]> {
     if node.node_type == "group" {
         return Cow::Owned(graph_port_names(node, "outputs"));
@@ -3910,7 +4174,7 @@ fn node_outputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]
         "listdispatch" => &["a", "b"],
         "vector" => &["vec", "x", "y", "z", "w"],
         "ik" => &["j1", "j2", "j3", "j4", "j5", "j6", "reachable", "error"],
-        "math" => &["value"],
+        "math" | "convert" => &["value"],
         _ => &["shape"],
     })
 }
@@ -3923,10 +4187,11 @@ fn port_x(rect: Rect, index: usize, count: usize, scale: f32) -> f32 {
     if count <= 1 {
         return rect.center().x;
     }
-    let inset = 22.0 * scale;
-    let left = rect.min.x + inset;
-    let right = rect.max.x - inset;
-    left + (right - left) * index as f32 / (count - 1) as f32
+    let inset = PORT_EDGE_INSET * scale;
+    let max_span = (rect.width() - 2.0 * inset).max(0.0);
+    let span = ((count - 1) as f32 * PORT_SPACING * scale).min(max_span);
+    let left = rect.center().x - span * 0.5;
+    left + span * index as f32 / (count - 1) as f32
 }
 
 fn port_at(
@@ -3979,15 +4244,395 @@ fn port_at(
     best.map(|(_, port)| port)
 }
 
-fn port_compatible(origin: &WirePort, target: &WirePort) -> bool {
-    origin.node_id != target.node_id && origin.is_input != target.is_input
+fn port_compatible(document: &GraphDocument, origin: &WirePort, target: &WirePort) -> bool {
+    if origin.node_id == target.node_id || origin.is_input == target.is_input {
+        return false;
+    }
+    let (out_port, in_port) = if origin.is_input { (target, origin) } else { (origin, target) };
+    let Some(out_node) = document.nodes.iter().find(|n| n.id == out_port.node_id) else {
+        return false;
+    };
+    let Some(in_node) = document.nodes.iter().find(|n| n.id == in_port.node_id) else {
+        return false;
+    };
+    nodes_ports_compatible(out_node, &out_port.port, in_node, &in_port.port)
+}
+
+fn nodes_ports_compatible(
+    out_node: &nodecraft_session::GraphNode,
+    out_port: &str,
+    in_node: &nodecraft_session::GraphNode,
+    in_port: &str,
+) -> bool {
+    // Subgraph / script interface ports are user-defined and polymorphic.
+    let is_polymorphic = |n: &nodecraft_session::GraphNode| {
+        matches!(n.node_type.as_str(), "group" | "groupinput" | "groupoutput" | "graph")
+            || nodecraft_node_contract::is_script_node(&n.node_type)
+    };
+    if is_polymorphic(out_node) || is_polymorphic(in_node) {
+        return true;
+    }
+    let out_type = port_type_badge(out_node, out_port, false);
+    let in_type = port_type_badge(in_node, in_port, true);
+    if in_node.node_type == "combine" && matches!(out_type, "3D" | "2D" | "ANY") {
+        return true;
+    }
+    port_types_compatible(out_type, in_type)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoInsertSpec {
+    Convert { target_type: &'static str, swizzle: &'static str },
+    Frame,
+}
+
+/// If two ports cannot connect directly but have a well-defined explicit adapter
+/// (`Convert` for numeric/vector data types, or `Coordinate Frame` for extracting a
+/// `PLANE` from a `3D` solid), return that adapter so dropping the wire auto-inserts it.
+/// Impossible cross-domain pairs (e.g. `3D -> FLOAT`) return `None`.
+fn auto_insert_spec(
+    document: &GraphDocument,
+    origin: &WirePort,
+    target: &WirePort,
+) -> Option<AutoInsertSpec> {
+    if origin.node_id == target.node_id || origin.is_input == target.is_input {
+        return None;
+    }
+    if port_compatible(document, origin, target) {
+        return None;
+    }
+    let (out_port, in_port) = if origin.is_input { (target, origin) } else { (origin, target) };
+    let out_node = document.nodes.iter().find(|n| n.id == out_port.node_id)?;
+    let in_node = document.nodes.iter().find(|n| n.id == in_port.node_id)?;
+    let out_type = port_type_badge(out_node, &out_port.port, false);
+    let in_type = port_type_badge(in_node, &in_port.port, true);
+    if out_type == "3D" && in_type == "PLANE" {
+        return Some(AutoInsertSpec::Frame);
+    }
+    let is_convertible_data =
+        |t: &str| matches!(t, "FLOAT" | "INT" | "BOOL" | "XY" | "XYZ" | "XYZW");
+    if !is_convertible_data(out_type) || !is_convertible_data(in_type) {
+        return None;
+    }
+    let (target_type, swizzle) = match (out_type, in_type) {
+        ("XY" | "XYZ" | "XYZW", "FLOAT") => ("float", "x"),
+        ("XY" | "XYZ" | "XYZW", "INT") => ("int", "x"),
+        ("FLOAT" | "INT" | "BOOL", "XY") => ("xy", "xx"),
+        ("XYZ" | "XYZW", "XY") => ("xy", "xy"),
+        ("FLOAT" | "INT" | "BOOL", "XYZ") => ("xyz", "xxx"),
+        ("XYZW", "XYZ") => {
+            if in_port.port == "rot" {
+                ("xyz", "euler")
+            } else {
+                ("xyz", "xyz")
+            }
+        }
+        ("FLOAT" | "INT" | "BOOL", "XYZW") => ("xyzw", "xxx1"),
+        ("XY", "XYZW") => ("xyzw", "xy01"),
+        _ => return None,
+    };
+    Some(AutoInsertSpec::Convert { target_type, swizzle })
+}
+
+/// Shared port-type compatibility matrix used for wire snapping, destination hover
+/// highlighting, and connection creation. Prevents impossible cross-domain routings
+/// (such as plugging a 3D Solid into a FLOAT/XYZ value port, or a number into a
+/// geometry/plane port).
+fn port_types_compatible(out_type: &str, in_type: &str) -> bool {
+    if out_type == in_type {
+        return true;
+    }
+    matches!(
+        (out_type, in_type),
+        // Geometry polymorphism (including 2D sketch -> PLANE, since every 2D sketch
+        // has one unambiguous plane)
+        ("3D" | "2D", "ANY")
+            | ("2D", "PLANE")
+            | ("ANY", "3D" | "2D" | "PLANE" | "AXIS" | "ANY")
+            // Any data type into Convert's polymorphic DATA input
+            | ("FLOAT" | "INT" | "BOOL" | "XY" | "XYZ" | "XYZW" | "LIST" | "TEXT", "DATA")
+            // Numeric & data coercions within the Data domain
+            | ("INT", "FLOAT")
+            | ("FLOAT", "INT")
+            | ("BOOL", "INT" | "FLOAT")
+            | ("XY", "XYZ")
+            | ("XYZ", "XYZW")
+            | ("LIST", "FLOAT" | "INT" | "XY" | "XYZ" | "XYZW" | "BOOL" | "TEXT" | "PTS")
+            | ("FLOAT" | "INT" | "XY" | "XYZ" | "XYZW" | "BOOL" | "TEXT", "LIST")
+    )
+}
+
+/// Compact uppercase data-type badge shown in the coloured end cap of a port tag.
+/// Single source of truth for both hovered and sibling port tags so port names stay
+/// plain (`rot`, `pos`, `quantity`, `shape`) while the tag denotes the value type.
+fn port_type_badge(
+    node: &nodecraft_session::GraphNode,
+    port_name: &str,
+    is_input: bool,
+) -> &'static str {
+    if is_input {
+        if node.node_type == "convert" {
+            return "DATA";
+        }
+        if nodecraft_node_contract::is_script_node(&node.node_type)
+            && let Some(control) =
+                node.values.get("controls").and_then(|value| value.as_array()).and_then(|items| {
+                    items.iter().find(|item| {
+                        item.get("key").and_then(|value| value.as_str()) == Some(port_name)
+                    })
+                })
+        {
+            return match control.get("kind").and_then(|value| value.as_str()) {
+                Some("switch") => "BOOL",
+                Some("text" | "choice") => "TEXT",
+                Some("unitless")
+                    if control
+                        .get("step")
+                        .and_then(|value| value.as_f64())
+                        .is_some_and(|s| (s - 1.0).abs() < 1e-9) =>
+                {
+                    "INT"
+                }
+                _ => "FLOAT",
+            };
+        }
+        if let Some(spec) =
+            nodecraft_node_contract::field_spec(&node.node_type, &node.values, port_name)
+        {
+            return match spec.kind {
+                nodecraft_node_contract::FieldKind::Vec2 { .. } => "XY",
+                nodecraft_node_contract::FieldKind::Vec3 { .. } => "XYZ",
+                nodecraft_node_contract::FieldKind::Quat { .. } => "XYZW",
+                nodecraft_node_contract::FieldKind::Number { step, .. } => {
+                    if (step - 1.0).abs() < 1e-9 { "INT" } else { "FLOAT" }
+                }
+                nodecraft_node_contract::FieldKind::Switch => "BOOL",
+                nodecraft_node_contract::FieldKind::Text { .. }
+                | nodecraft_node_contract::FieldKind::Choice { .. } => "TEXT",
+            };
+        }
+        if let Some(inlet) = nodecraft_node_contract::descriptor(&node.node_type)
+            .and_then(|desc| desc.inputs.iter().find(|spec| spec.name == port_name))
+        {
+            return match inlet.kind {
+                nodecraft_node_contract::ValueKind::Sketch => "2D",
+                nodecraft_node_contract::ValueKind::Plane => "PLANE",
+                nodecraft_node_contract::ValueKind::Axis => "AXIS",
+                nodecraft_node_contract::ValueKind::Any => "ANY",
+                nodecraft_node_contract::ValueKind::Geometry
+                | nodecraft_node_contract::ValueKind::Part
+                | nodecraft_node_contract::ValueKind::Shape => "3D",
+                nodecraft_node_contract::ValueKind::Empty => "ANY",
+            };
+        }
+        return match port_name {
+            "faces" => "FACES",
+            "edges" => "EDGES",
+            "points" => "PTS",
+            "list" | "a" | "b" if inlet_is_data(node, port_name) => "LIST",
+            _ if inlet_is_data(node, port_name) => "FLOAT",
+            _ => "3D",
+        };
+    }
+
+    if node.node_type == "convert" {
+        return match node.values.get("targetType").and_then(|v| v.as_str()) {
+            Some("int") => "INT",
+            Some("xy") => "XY",
+            Some("xyz") => "XYZ",
+            Some("xyzw") => "XYZW",
+            _ => "FLOAT",
+        };
+    }
+    if node.node_type == "parameters" {
+        let meta_kind = node
+            .values
+            .get("meta")
+            .and_then(|m| m.get(port_name))
+            .and_then(|m| m.get("kind").or_else(|| m.get("type")))
+            .and_then(|v| v.as_str());
+        return match meta_kind {
+            Some("xy") => "XY",
+            Some("xyz") => "XYZ",
+            Some("xyzw") => "XYZW",
+            Some("int") => "INT",
+            _ => "FLOAT",
+        };
+    }
+    if node.node_type == "vector" && port_name == "vec" {
+        return match node.values.get("mode").and_then(|v| v.as_str()) {
+            Some("xy") => "XY",
+            Some("xyzw") => "XYZW",
+            _ => "XYZ",
+        };
+    }
+    match port_name {
+        "sketch" => "2D",
+        "plane" => "PLANE",
+        "axis" => "AXIS",
+        "points" => "PTS",
+        "faces" => "FACES",
+        "edges" => "EDGES",
+        "list" | "a" | "b" | "rows" | "issues" | "bends" => "LIST",
+        "passed" | "interfering" | "valid" | "reachable" => "BOOL",
+        "svg" => "SVG",
+        "bbox" | "com" => "XYZ",
+        "count" | "partCount" | "edgeCount" | "frame" => "INT",
+        "shape" | "flat" => "3D",
+        _ if outlet_is_data(node, port_name) => "FLOAT",
+        _ => "3D",
+    }
 }
 
 /// GPU-accelerated hover overlay for a node's port row:
 /// - Fills the hovered port dot solidly with its port colour (blue/orange) + soft glow.
-/// - Fans out every port name on that edge at a clean diagonal angle using native
-///   `epaint::TextShape` rotation so all sibling ports are readable at once without
-///   overlapping, with the hovered port highlighted on top.
+/// - Fans out every port on that edge as a luggage-style tag at `-48°`:
+///   coloured pointed nose with eyelet hole -> plain port name -> coloured data-type cap.
+/// Advance a port tag fade slot toward 1.0 when `target` is `Some` (140 ms fade-in)
+/// or toward 0.0 when `target` is `None` (160 ms fade-out), returning the smoothstep
+/// opacity when visible.
+fn step_port_fan_fade(
+    slot: &mut Option<PortFanFade>,
+    target: Option<(WirePort, bool)>,
+    now: Instant,
+) -> Option<f32> {
+    const FADE_IN_SECS: f32 = 0.14;
+    const FADE_OUT_SECS: f32 = 0.16;
+    match target {
+        Some((port, invalid)) => {
+            if let Some(state) = slot.as_mut() {
+                let dt = now.saturating_duration_since(state.last_frame).as_secs_f32().min(0.05);
+                state.port = port;
+                state.invalid = invalid;
+                state.alpha = (state.alpha + dt / FADE_IN_SECS).min(1.0);
+                state.last_frame = now;
+            } else {
+                *slot = Some(PortFanFade { port, alpha: 0.01, last_frame: now, invalid });
+            }
+        }
+        None => {
+            if let Some(state) = slot.as_mut() {
+                let dt = now.saturating_duration_since(state.last_frame).as_secs_f32().min(0.05);
+                state.alpha = (state.alpha - dt / FADE_OUT_SECS).max(0.0);
+                state.last_frame = now;
+                if state.alpha <= 0.001 {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    slot.as_ref().map(|s| {
+        let t = s.alpha.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    })
+}
+
+/// Softly highlight every visible port that can legally accept (or auto-convert)
+/// the currently dragged cable, sharing the same `port_compatible` / `auto_convert_spec`
+/// invariant and smooth fade envelope as the drag-origin tag.
+#[allow(clippy::too_many_arguments)]
+fn paint_compatible_port_highlights(
+    painter: &egui::Painter,
+    document: &GraphDocument,
+    visible_nodes: &[&nodecraft_session::GraphNode],
+    origin: &WirePort,
+    canvas: Rect,
+    pan: Vec2,
+    zoom: f32,
+    theme: &crate::theme::CanvasTheme,
+    fade: f32,
+) {
+    let fade = fade.clamp(0.0, 1.0);
+    if fade <= 0.005 {
+        return;
+    }
+    let dot_r = (8.0 * zoom).clamp(5.0, 14.0);
+    let target_is_input = !origin.is_input;
+    for node in visible_nodes {
+        if node.id == origin.node_id {
+            continue;
+        }
+        let rect = node_rect(node, canvas, pan, zoom);
+        let edge_y = if target_is_input { rect.min.y } else { rect.max.y };
+        let ports: Vec<String> = if target_is_input {
+            node_inputs(node).iter().map(|p| (*p).to_owned()).collect()
+        } else {
+            node_outputs(node).iter().map(|p| (*p).to_owned()).collect()
+        };
+        let count = ports.len();
+        for (index, port_name) in ports.iter().enumerate() {
+            let candidate = WirePort {
+                node_id: node.id.clone(),
+                port: port_name.clone(),
+                is_input: target_is_input,
+                position: Pos2::ZERO,
+            };
+            let direct = port_compatible(document, origin, &candidate);
+            let convertible = !direct && auto_insert_spec(document, origin, &candidate).is_some();
+            if !direct && !convertible {
+                continue;
+            }
+            let center = Pos2::new(port_x(rect, index, count, zoom), edge_y);
+            let is_data = if target_is_input {
+                inlet_is_data(node, port_name)
+            } else {
+                outlet_is_data(node, port_name)
+            };
+            let port_color = theme.color(if is_data { theme.port_input } else { theme.accent });
+            // Outer soft halo
+            painter.circle_filled(
+                center,
+                dot_r * 1.6,
+                scale_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        port_color.r(),
+                        port_color.g(),
+                        port_color.b(),
+                        if direct { 70 } else { 48 },
+                    ),
+                    fade,
+                ),
+            );
+            // Brightened port fill & crisp ring
+            painter.circle_filled(
+                center,
+                dot_r * 0.92,
+                scale_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        port_color.r(),
+                        port_color.g(),
+                        port_color.b(),
+                        if direct { 215 } else { 150 },
+                    ),
+                    fade,
+                ),
+            );
+            painter.circle_stroke(
+                center,
+                dot_r * 1.02,
+                Stroke::new(
+                    (1.5 * zoom).clamp(1.1, 2.2),
+                    scale_alpha(
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            if direct { 190 } else { 130 },
+                        ),
+                        fade,
+                    ),
+                ),
+            );
+        }
+    }
+}
+
+fn scale_alpha(color: Color32, fade: f32) -> Color32 {
+    let a = (f32::from(color.a()) * fade.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_hovered_port_fan(
     painter: &egui::Painter,
     node: &nodecraft_session::GraphNode,
@@ -3996,7 +4641,14 @@ fn paint_hovered_port_fan(
     pan: Vec2,
     zoom: f32,
     theme: &crate::theme::CanvasTheme,
+    include_siblings: bool,
+    fade: f32,
+    invalid: bool,
 ) {
+    let fade = fade.clamp(0.0, 1.0);
+    if fade <= 0.005 {
+        return;
+    }
     let rect = node_rect(node, canvas, pan, zoom);
     let ports: Vec<String> = if active.is_input {
         node_inputs(node).iter().map(|p| (*p).to_owned()).collect()
@@ -4016,7 +4668,7 @@ fn paint_hovered_port_fan(
     let dir = Vec2::new(angle.cos(), angle.sin());
     let perp = Vec2::new(-angle.sin(), angle.cos());
     let dot_r = (8.0 * zoom).clamp(5.5, 14.0);
-    let tip_gap = dot_r + 2.0 * zoom.clamp(0.7, 1.5);
+    let tip_gap = dot_r + 1.5 * zoom.clamp(0.7, 1.4);
 
     let draw_label = |index: usize, port_name: &str, is_hovered: bool| {
         let center = Pos2::new(port_x(rect, index, count, zoom), edge_y);
@@ -4025,19 +4677,34 @@ fn paint_hovered_port_fan(
         } else {
             outlet_is_data(node, port_name)
         };
-        let port_color = theme.color(if is_data { theme.port_input } else { theme.accent });
+        let port_color = if is_hovered && invalid {
+            theme.color(theme.node_error)
+        } else {
+            theme.color(if is_data { theme.port_input } else { theme.accent })
+        };
 
         if is_hovered {
             painter.circle_filled(
                 center,
                 dot_r * 1.45,
-                Color32::from_rgba_unmultiplied(port_color.r(), port_color.g(), port_color.b(), 60),
+                scale_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        port_color.r(),
+                        port_color.g(),
+                        port_color.b(),
+                        60,
+                    ),
+                    fade,
+                ),
             );
-            painter.circle_filled(center, dot_r, port_color);
+            painter.circle_filled(center, dot_r, scale_alpha(port_color, fade));
             painter.circle_stroke(
                 center,
                 dot_r,
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 200)),
+                Stroke::new(
+                    1.5,
+                    scale_alpha(Color32::from_rgba_unmultiplied(255, 255, 255, 200), fade),
+                ),
             );
         }
 
@@ -4046,85 +4713,155 @@ fn paint_hovered_port_fan(
         } else {
             (9.8 * zoom).clamp(8.5, 12.0)
         };
-        let text_color =
-            if is_hovered { theme.color(theme.text) } else { theme.with_alpha(theme.text, 150) };
-        let display_label = if active.is_input {
-            match nodecraft_node_contract::field_spec(&node.node_type, &node.values, port_name)
-                .map(|spec| spec.kind)
-            {
-                Some(nodecraft_node_contract::FieldKind::Vec2 { .. }) => {
-                    format!("{port_name} · XY")
+        let badge_font_size = (font_size * 0.80).clamp(7.5, 11.5);
+        let text_color = scale_alpha(
+            if is_hovered { theme.color(theme.text) } else { theme.with_alpha(theme.text, 155) },
+            fade,
+        );
+        let luma = 0.299 * f32::from(port_color.r())
+            + 0.587 * f32::from(port_color.g())
+            + 0.114 * f32::from(port_color.b());
+        let badge_text_color = scale_alpha(
+            if is_hovered {
+                if luma > 145.0 {
+                    Color32::from_rgb(18, 18, 22)
+                } else {
+                    Color32::from_rgb(248, 250, 252)
                 }
-                Some(nodecraft_node_contract::FieldKind::Vec3 { .. }) => {
-                    format!("{port_name} · XYZ")
-                }
-                Some(nodecraft_node_contract::FieldKind::Quat { .. }) => {
-                    format!("{port_name} · XYZW")
-                }
-                _ => port_name.to_owned(),
-            }
-        } else {
-            port_name.to_owned()
-        };
-        let galley = painter.layout_no_wrap(
-            display_label,
+            } else {
+                theme.with_alpha(theme.text, 140)
+            },
+            fade,
+        );
+
+        let name_galley = painter.layout_no_wrap(
+            port_name.to_owned(),
             egui::FontId::proportional(font_size),
             text_color,
         );
-        let w = galley.size().x;
-        let h = galley.size().y;
-        let pad_x = if is_hovered { 6.0 } else { 4.5 };
-        let pad_y = if is_hovered { 2.6 } else { 1.8 };
-        let box_h = h + pad_y * 2.0;
-        let tip_len = (box_h * 0.44).clamp(6.0, 10.0);
-        let shoulder_pad = if is_hovered { 4.5 } else { 3.5 };
-        let body_w = w + shoulder_pad + pad_x;
-        let (box_origin, text_origin) = if active.is_input {
-            // Tag nose points down-left toward the dot; body extends up-right along `+dir`.
+        let badge_label = if is_hovered && invalid {
+            "INVALID"
+        } else {
+            port_type_badge(node, port_name, active.is_input)
+        };
+        let badge_galley = painter.layout_no_wrap(
+            badge_label.to_owned(),
+            egui::FontId::monospace(badge_font_size),
+            badge_text_color,
+        );
+
+        let name_w = name_galley.size().x;
+        let name_h = name_galley.size().y;
+        let badge_text_w = badge_galley.size().x;
+        let badge_text_h = badge_galley.size().y;
+
+        let pad_x = if is_hovered { 6.5 } else { 5.0 };
+        let pad_y = if is_hovered { 3.2 } else { 2.4 };
+        let badge_pad_x = if is_hovered { 6.0 } else { 4.5 };
+        let box_h = name_h.max(badge_text_h) + pad_y * 2.0;
+        let frame_pad = (box_h * 0.10).clamp(1.5, 2.2);
+        let tip_len = (box_h * 0.62).clamp(9.5, 14.5);
+        let name_section_w = name_w + pad_x * 2.0;
+        let badge_section_w = badge_text_w + badge_pad_x * 2.0;
+        let nose_gap = frame_pad * 0.8;
+        let total_w = nose_gap + name_section_w + badge_section_w;
+
+        let (box_origin, name_origin, badge_origin, cutout_x0) = if active.is_input {
+            // Tag nose points down-left toward the dot; cutout + type cap extend up-right along `+dir`.
             let shoulder = center + dir * (tip_gap + tip_len);
             let box_o = shoulder - perp * (box_h * 0.5);
-            let text_o = (shoulder + dir * shoulder_pad) - perp * (h * 0.5);
-            (box_o, text_o)
+            let name_o = (shoulder + dir * (nose_gap + pad_x)) - perp * (name_h * 0.5);
+            let badge_o = (shoulder + dir * (nose_gap + name_section_w + badge_pad_x))
+                - perp * (badge_text_h * 0.5);
+            (box_o, name_o, badge_o, nose_gap)
         } else {
-            // Tag nose points up-right toward the dot; body extends down-left along `-dir`.
+            // Tag nose points up-right toward the dot; type cap + cutout extend down-left along `-dir`.
             let shoulder = center - dir * (tip_gap + tip_len);
-            let box_o = (shoulder - dir * body_w) - perp * (box_h * 0.5);
-            let text_o = (shoulder - dir * (shoulder_pad + w)) - perp * (h * 0.5);
-            (box_o, text_o)
+            let box_o = (shoulder - dir * total_w) - perp * (box_h * 0.5);
+            let badge_o = (shoulder - dir * (total_w - badge_pad_x)) - perp * (badge_text_h * 0.5);
+            let name_o =
+                (shoulder - dir * (nose_gap + name_section_w - pad_x)) - perp * (name_h * 0.5);
+            (box_o, name_o, badge_o, badge_section_w)
         };
-        let corner_r = (if is_hovered { 4.2_f32 } else { 3.2_f32 }).min(box_h * 0.45);
-        let corners = rotated_tag_polygon(
+
+        let corner_r = (box_h * 0.36).clamp(4.0, 8.5);
+        let full_tag = rotated_tag_polygon(
             box_origin,
             dir,
             perp,
-            body_w,
+            total_w,
             box_h,
             corner_r,
             tip_len,
             active.is_input,
         );
-        let bg = if is_hovered {
-            theme.with_alpha(theme.popup, 242)
-        } else {
-            theme.with_alpha(theme.popup, 165)
-        };
+        let cutout_h = (box_h - frame_pad * 2.0).max(4.0);
+        let cutout_r = (cutout_h * 0.34).clamp(3.0, 6.5);
+        let cutout_origin = box_origin + dir * cutout_x0 + perp * frame_pad;
+        let cutout_poly =
+            rotated_rounded_rect(cutout_origin, dir, perp, name_section_w, cutout_h, cutout_r);
+
+        let bg = scale_alpha(
+            if is_hovered {
+                theme.with_alpha(theme.popup, 248)
+            } else {
+                theme.with_alpha(theme.popup, 200)
+            },
+            fade,
+        );
+        let outer_fill = scale_alpha(
+            if is_hovered {
+                port_color
+            } else {
+                // Blend a soft translucent accent over the dark popup base for sibling tags.
+                let base = theme.popup;
+                Color32::from_rgba_unmultiplied(
+                    ((u16::from(base[0]) * 3 + u16::from(port_color.r())) / 4) as u8,
+                    ((u16::from(base[1]) * 3 + u16::from(port_color.g())) / 4) as u8,
+                    ((u16::from(base[2]) * 3 + u16::from(port_color.b())) / 4) as u8,
+                    190,
+                )
+            },
+            fade,
+        );
         let border = if is_hovered {
-            Stroke::new(1.3, port_color)
+            Stroke::NONE
         } else {
-            Stroke::new(0.6, theme.with_alpha(theme.border, 110))
+            Stroke::new(
+                0.7,
+                scale_alpha(
+                    Color32::from_rgba_unmultiplied(
+                        port_color.r(),
+                        port_color.g(),
+                        port_color.b(),
+                        95,
+                    ),
+                    fade,
+                ),
+            )
         };
-        painter.add(egui::Shape::convex_polygon(corners, bg, border));
+
+        // 1. Smooth fully-rounded outer tag filled with the port's accent colour
+        //    (forms the rounded nose, subtle frame, and data-type end cap as one shape).
+        painter.add(egui::Shape::convex_polygon(full_tag, outer_fill, border));
+        // 2. Smooth rounded dark cutout pill behind the port name.
+        painter.add(egui::Shape::convex_polygon(cutout_poly, bg, Stroke::NONE));
+        // 3. Port name + type badge labels.
         painter.add(egui::Shape::Text(
-            egui::epaint::TextShape::new(text_origin, galley, text_color).with_angle(angle),
+            egui::epaint::TextShape::new(name_origin, name_galley, text_color).with_angle(angle),
+        ));
+        painter.add(egui::Shape::Text(
+            egui::epaint::TextShape::new(badge_origin, badge_galley, badge_text_color)
+                .with_angle(angle),
         ));
     };
 
-    // Draw non-hovered sibling port labels first, then the hovered port on top.
+    // Draw non-hovered sibling port labels first (when requested), then the active port on top.
     let mut hovered_index = None;
     for (index, port_name) in ports.iter().enumerate() {
         if port_name == &active.port {
             hovered_index = Some(index);
-        } else {
+        } else if include_siblings {
             draw_label(index, port_name, false);
         }
     }
@@ -4133,10 +4870,30 @@ fn paint_hovered_port_fan(
     }
 }
 
-/// Build a strictly convex rotated tag polygon (rounded rectangular body with a
-/// smooth tapered luggage-tag tip pointing toward the port dot on either the
-/// left (`point_left = true`, top inputs) or right (`point_left = false`, bottom
-/// outputs) end).
+/// Strictly convex rotated rounded rectangle for the inner label cutout of a port tag.
+fn rotated_rounded_rect(origin: Pos2, dir: Vec2, perp: Vec2, w: f32, h: f32, r: f32) -> Vec<Pos2> {
+    let r = r.clamp(0.0, (w * 0.5).min(h * 0.5));
+    let mut pts = Vec::with_capacity(28);
+    let push_arc =
+        |pts: &mut Vec<Pos2>, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, segs: usize| {
+            for s in 0..=segs {
+                let a = a0 + (a1 - a0) * (s as f32 / segs as f32);
+                let lx = cx + rad * a.cos();
+                let ly = cy + rad * a.sin();
+                pts.push(origin + dir * lx + perp * ly);
+            }
+        };
+    push_arc(&mut pts, w - r, r, r, -std::f32::consts::FRAC_PI_2, 0.0, 5);
+    push_arc(&mut pts, w - r, h - r, r, 0.0, std::f32::consts::FRAC_PI_2, 5);
+    push_arc(&mut pts, r, h - r, r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 5);
+    push_arc(&mut pts, r, r, r, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2, 5);
+    pts
+}
+
+/// Build a strictly convex rotated tag polygon with C1-tangent rounded tail corners,
+/// smooth rounded shoulders, and a rounded luggage-tag nose pointing toward the port dot
+/// on either the left (`point_left = true`, top inputs) or right (`point_left = false`,
+/// bottom outputs) end.
 #[allow(clippy::too_many_arguments)]
 fn rotated_tag_polygon(
     origin: Pos2,
@@ -4148,9 +4905,17 @@ fn rotated_tag_polygon(
     tip_len: f32,
     point_left: bool,
 ) -> Vec<Pos2> {
-    let r = r.clamp(0.0, (w * 0.5).min(h * 0.5));
-    let tip_r = 1.6_f32.min(tip_len * 0.35);
-    let mut pts = Vec::with_capacity(18);
+    let half_h = h * 0.5;
+    let theta = half_h.atan2(tip_len.max(1.0));
+    let sin_t = theta.sin().max(0.15);
+    let tan_half_t = (theta * 0.5).tan();
+    let sr = (h * 0.28).min(tip_len * 0.45);
+    let dx_s = (sr * tan_half_t).min(w * 0.25);
+    let tip_r = (h * 0.17).min(tip_len * sin_t * 0.48);
+    let tip_cx_offset = tip_r / sin_t;
+    let r = r.clamp(0.0, ((w - dx_s) * 0.5).max(0.0).min(half_h));
+
+    let mut pts = Vec::with_capacity(34);
     let push_arc =
         |pts: &mut Vec<Pos2>, cx: f32, cy: f32, rad: f32, a0: f32, a1: f32, segs: usize| {
             for s in 0..=segs {
@@ -4160,35 +4925,67 @@ fn rotated_tag_polygon(
                 pts.push(origin + dir * lx + perp * ly);
             }
         };
-    let half_h = h * 0.5;
+
     if point_left {
-        push_arc(&mut pts, w - r, r, r, -std::f32::consts::FRAC_PI_2, 0.0, 3);
-        push_arc(&mut pts, w - r, h - r, r, 0.0, std::f32::consts::FRAC_PI_2, 3);
-        pts.push(origin + perp * h);
+        push_arc(&mut pts, w - r, r, r, -std::f32::consts::FRAC_PI_2, 0.0, 6);
+        push_arc(&mut pts, w - r, h - r, r, 0.0, std::f32::consts::FRAC_PI_2, 6);
         push_arc(
             &mut pts,
-            -tip_len + tip_r,
+            dx_s,
+            h - sr,
+            sr,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::FRAC_PI_2 + theta,
+            4,
+        );
+        push_arc(
+            &mut pts,
+            -tip_len + tip_cx_offset,
             half_h,
             tip_r,
-            std::f32::consts::FRAC_PI_2 + 0.35,
-            3.0 * std::f32::consts::FRAC_PI_2 - 0.35,
-            2,
+            std::f32::consts::FRAC_PI_2 + theta,
+            3.0 * std::f32::consts::FRAC_PI_2 - theta,
+            5,
         );
-        pts.push(origin);
+        push_arc(
+            &mut pts,
+            dx_s,
+            sr,
+            sr,
+            3.0 * std::f32::consts::FRAC_PI_2 - theta,
+            3.0 * std::f32::consts::FRAC_PI_2,
+            4,
+        );
     } else {
-        pts.push(origin + dir * w);
         push_arc(
             &mut pts,
-            w + tip_len - tip_r,
+            w - dx_s,
+            sr,
+            sr,
+            -std::f32::consts::FRAC_PI_2,
+            -std::f32::consts::FRAC_PI_2 + theta,
+            4,
+        );
+        push_arc(
+            &mut pts,
+            w + tip_len - tip_cx_offset,
             half_h,
             tip_r,
-            -std::f32::consts::FRAC_PI_2 + 0.35,
-            std::f32::consts::FRAC_PI_2 - 0.35,
-            2,
+            -std::f32::consts::FRAC_PI_2 + theta,
+            std::f32::consts::FRAC_PI_2 - theta,
+            5,
         );
-        pts.push(origin + dir * w + perp * h);
-        push_arc(&mut pts, r, h - r, r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 3);
-        push_arc(&mut pts, r, r, r, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2, 3);
+        push_arc(
+            &mut pts,
+            w - dx_s,
+            h - sr,
+            sr,
+            std::f32::consts::FRAC_PI_2 - theta,
+            std::f32::consts::FRAC_PI_2,
+            4,
+        );
+        push_arc(&mut pts, r, h - r, r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI, 6);
+        push_arc(&mut pts, r, r, r, std::f32::consts::PI, 3.0 * std::f32::consts::FRAC_PI_2, 6);
     }
     pts
 }
@@ -4250,13 +5047,19 @@ fn port_index(ports: &[&str], name: &str) -> usize {
 }
 
 pub fn node_width(node: &nodecraft_session::GraphNode) -> f32 {
-    if node.node_type == "group" {
+    let min_width = if node.node_type == "group" {
         // Graph cards are intentionally wider than operation cards.
-        return 280.0;
-    }
-    let title = node_title(&node.node_type).chars().count() as f32;
-    let ports = node_input_count(node).max(node_outputs(node).len()) as f32;
-    NODE_MIN_WIDTH.max(44.0 + ports * 24.0).max(52.0 + title * 9.5)
+        280.0
+    } else {
+        NODE_MIN_WIDTH
+    };
+    let port_count = node_input_count(node).max(node_outputs(node).len());
+    let ports_width = if port_count <= 1 {
+        0.0
+    } else {
+        PORT_EDGE_INSET * 2.0 + (port_count - 1) as f32 * PORT_SPACING
+    };
+    min_width.max(ports_width)
 }
 
 /// Graph-space card and clearance metrics used by layout code. Keep background,
@@ -5078,7 +5881,13 @@ fn build_cables_for(
         let highlighted =
             highlighted.contains(&index) || is_selected || trace.is_traced_cable(connection);
         let is_data = connection_is_data(from_node, to_node, connection);
-        let core = theme.f32(cable_core_color(theme, is_data, highlighted));
+        let mismatched =
+            !nodes_ports_compatible(from_node, &connection.out, to_node, &connection.input);
+        let core = theme.f32(if mismatched {
+            theme.node_error
+        } else {
+            cable_core_color(theme, is_data, highlighted)
+        });
         let outline = if highlighted { selected_outline } else { outline };
         cables.push(CableVertex::new(&routing, core, outline, total_width, core_ratio));
     }
@@ -6821,7 +7630,91 @@ mod tests {
         assert!(!output_hit.is_input);
         assert_eq!(input_hit.node_id, node.id);
         assert_eq!(output_hit.node_id, node.id);
-        assert!(!port_compatible(&input_hit, &output_hit));
+        assert!(!port_compatible(&document, &input_hit, &output_hit));
+    }
+
+    #[test]
+    fn impossible_cross_domain_port_routings_are_rejected() {
+        let mut solid_a = node_of("solid", serde_json::json!({"primitiveType": "cylinder"}));
+        solid_a.id = "solid_a".into();
+        let mut solid_b = node_of("solid", serde_json::json!({"primitiveType": "cylinder"}));
+        solid_b.id = "solid_b".into();
+        let mut params = node_of(
+            "parameters",
+            serde_json::json!({
+                "outputs": ["len", "pos"],
+                "meta": { "len": { "kind": "float" }, "pos": { "kind": "xyz" } }
+            }),
+        );
+        params.id = "params".into();
+        let mut frame = node_of("frame", serde_json::json!({}));
+        frame.id = "frame".into();
+        let mut translate = node_of("translate", serde_json::json!({}));
+        translate.id = "translate".into();
+        let mut select_edges = node_of("selectedges", serde_json::json!({}));
+        select_edges.id = "sel_edges".into();
+        let mut select_faces = node_of("selectfaces", serde_json::json!({}));
+        select_faces.id = "sel_faces".into();
+        let mut fillet = node_of("fillet", serde_json::json!({}));
+        fillet.id = "fillet".into();
+
+        let mut document = GraphDocument::new("compat");
+        document.nodes =
+            vec![solid_a, solid_b, params, frame, translate, select_edges, select_faces, fillet];
+
+        let out = |id: &str, port: &str| WirePort {
+            node_id: id.into(),
+            port: port.into(),
+            is_input: false,
+            position: Pos2::ZERO,
+        };
+        let inp = |id: &str, port: &str| WirePort {
+            node_id: id.into(),
+            port: port.into(),
+            is_input: true,
+            position: Pos2::ZERO,
+        };
+
+        // Impossible routings must be blocked:
+        assert!(!port_compatible(&document, &out("solid_a", "shape"), &inp("solid_b", "radius")));
+        assert!(!port_compatible(&document, &out("solid_a", "shape"), &inp("solid_b", "pos")));
+        assert!(!port_compatible(&document, &out("solid_a", "shape"), &inp("solid_b", "frame")));
+        assert!(!port_compatible(&document, &out("params", "len"), &inp("translate", "shape")));
+        assert!(!port_compatible(&document, &out("params", "len"), &inp("solid_b", "frame")));
+        assert!(!port_compatible(&document, &out("params", "len"), &inp("solid_b", "pos")));
+        assert!(!port_compatible(&document, &out("sel_faces", "faces"), &inp("fillet", "edges")));
+
+        // Valid routings must be allowed:
+        assert!(port_compatible(&document, &out("solid_a", "shape"), &inp("translate", "shape")));
+        assert!(port_compatible(&document, &out("params", "len"), &inp("solid_b", "radius")));
+        assert!(port_compatible(&document, &out("params", "pos"), &inp("solid_b", "pos")));
+        assert!(port_compatible(&document, &out("params", "pos"), &inp("translate", "rot")));
+        assert!(port_compatible(&document, &out("frame", "plane"), &inp("solid_b", "frame")));
+        assert!(port_compatible(&document, &out("sel_edges", "edges"), &inp("fillet", "edges")));
+
+        // Convertible data mismatches offer auto-insert Convert, 3D -> PLANE offers
+        // auto-insert Coordinate Frame, and impossible cross-domain stays None:
+        assert_eq!(
+            auto_insert_spec(&document, &out("params", "len"), &inp("solid_b", "pos")),
+            Some(AutoInsertSpec::Convert { target_type: "xyz", swizzle: "xxx" })
+        );
+        assert_eq!(
+            auto_insert_spec(&document, &out("params", "pos"), &inp("solid_b", "radius")),
+            Some(AutoInsertSpec::Convert { target_type: "float", swizzle: "x" })
+        );
+        assert_eq!(
+            auto_insert_spec(&document, &out("solid_a", "shape"), &inp("solid_b", "frame")),
+            Some(AutoInsertSpec::Frame)
+        );
+        assert_eq!(
+            auto_insert_spec(&document, &out("solid_a", "shape"), &inp("solid_b", "radius")),
+            None
+        );
+        // 2D sketch -> PLANE is directly compatible (one unambiguous plane):
+        let mut sketch = node_of("profile2d", serde_json::json!({}));
+        sketch.id = "sketch".into();
+        document.nodes.push(sketch);
+        assert!(port_compatible(&document, &out("sketch", "sketch"), &inp("solid_b", "frame")));
     }
 
     #[test]
@@ -7555,6 +8448,103 @@ mod tests {
     }
 
     #[test]
+    fn port_type_badge_identifies_data_and_geometry_types() {
+        let translate = node_of("translate", serde_json::json!({}));
+        assert_eq!(port_type_badge(&translate, "shape", true), "ANY");
+        assert_eq!(port_type_badge(&translate, "axis", true), "AXIS");
+        assert_eq!(port_type_badge(&translate, "pos", true), "XYZ");
+        assert_eq!(port_type_badge(&translate, "rot", true), "XYZW");
+        assert_eq!(port_type_badge(&translate, "shape", false), "3D");
+
+        let part = node_of("part", serde_json::json!({}));
+        assert_eq!(port_type_badge(&part, "shape", true), "ANY");
+        assert_eq!(port_type_badge(&part, "quantity", true), "INT");
+
+        let shell = node_of("shell", serde_json::json!({}));
+        assert_eq!(port_type_badge(&shell, "shape", true), "3D");
+
+        let extrude = node_of("extrude", serde_json::json!({}));
+        assert_eq!(port_type_badge(&extrude, "frame", true), "PLANE");
+        assert_eq!(port_type_badge(&extrude, "amount", true), "FLOAT");
+
+        let params = node_of(
+            "parameters",
+            serde_json::json!({
+                "outputs": ["len", "count", "uv", "pos", "rot"],
+                "meta": {
+                    "len": { "kind": "float" },
+                    "count": { "kind": "int" },
+                    "uv": { "kind": "xy" },
+                    "pos": { "kind": "xyz" },
+                    "rot": { "kind": "xyzw" }
+                }
+            }),
+        );
+        assert_eq!(port_type_badge(&params, "len", false), "FLOAT");
+        assert_eq!(port_type_badge(&params, "count", false), "INT");
+        assert_eq!(port_type_badge(&params, "uv", false), "XY");
+        assert_eq!(port_type_badge(&params, "pos", false), "XYZ");
+        assert_eq!(port_type_badge(&params, "rot", false), "XYZW");
+    }
+
+    #[test]
+    fn new_nodes_have_dedicated_non_recycled_icons() {
+        let pairs = [
+            ("gear", "hardware"),
+            ("weld", "fillet"),
+            ("deform", "tubebend"),
+            ("fabrication", "dfmcnc"),
+            ("time", "range"),
+            ("wave", "spline"),
+            ("keyframe", "liststep"),
+            ("sceneTransform", "translate"),
+            ("animjoint", "joint"),
+        ];
+        let fallback = icon_bytes_by_name("__missing__");
+        for (new_node, old_node) in pairs {
+            let (new_name, new_bytes) = icon_for_tool(new_node, None, None);
+            let (old_name, old_bytes) = icon_for_tool(old_node, None, None);
+            assert_ne!(new_name, old_name, "{new_node} should not recycle {old_node}'s icon");
+            assert_ne!(new_bytes, old_bytes, "{new_node} SVG bytes should differ from {old_node}");
+            assert_ne!(new_bytes, fallback, "{new_node} should not fall back to box.svg");
+        }
+    }
+
+    #[test]
+    fn ports_clump_at_minimum_spacing_on_minimum_and_wide_cards() {
+        // Few-port cards stay at NODE_MIN_WIDTH regardless of title length,
+        // and clump their ports around the card center at PORT_SPACING.
+        let frame = node_of("frame", serde_json::json!({}));
+        assert_eq!(node_width(&frame), NODE_MIN_WIDTH);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(node_width(&frame), NODE_HEIGHT));
+        let count = node_input_count(&frame);
+        assert_eq!(count, 3);
+        let xs: Vec<f32> = (0..count).map(|i| port_x(rect, i, count, 1.0)).collect();
+        assert!((xs[1] - rect.center().x).abs() < 1e-4);
+        assert!((xs[1] - xs[0] - PORT_SPACING).abs() < 1e-4);
+        assert!((xs[2] - xs[1] - PORT_SPACING).abs() < 1e-4);
+
+        // Wide cards (e.g. group) with few ports also clump around center instead of stretching.
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, NODE_HEIGHT));
+        let wide_xs: Vec<f32> = (0..2).map(|i| port_x(wide, i, 2, 1.0)).collect();
+        assert!((wide_xs[1] - wide_xs[0] - PORT_SPACING).abs() < 1e-4);
+        assert!(((wide_xs[0] + wide_xs[1]) * 0.5 - wide.center().x).abs() < 1e-4);
+
+        // Many-port cards grow to fit every port at PORT_SPACING with edge insets.
+        let profile = node_of("profile2d", serde_json::json!({}));
+        let p_count = node_input_count(&profile);
+        let p_width = node_width(&profile);
+        assert!(p_width > NODE_MIN_WIDTH);
+        let p_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(p_width, NODE_HEIGHT));
+        let p_xs: Vec<f32> = (0..p_count).map(|i| port_x(p_rect, i, p_count, 1.0)).collect();
+        for pair in p_xs.windows(2) {
+            assert!((pair[1] - pair[0] - PORT_SPACING).abs() < 1e-4);
+        }
+        assert!((p_xs[0] - (p_rect.min.x + PORT_EDGE_INSET)).abs() < 1e-4);
+        assert!(((p_rect.max.x - PORT_EDGE_INSET) - *p_xs.last().unwrap()).abs() < 1e-4);
+    }
+
+    #[test]
     fn translate_exposes_every_declared_inlet() {
         let mut translate = node_at(0.0, 0.0);
         translate.node_type = "translate".into();
@@ -7632,8 +8622,8 @@ mod tests {
             ("exporter", serde_json::json!({}), "export", "Export STEP"),
             ("stepimporter", serde_json::json!({}), "import", "Import STEP"),
             ("linkedpart", serde_json::json!({}), "linked", "Linked Part"),
-            ("time", serde_json::json!({}), "box", "Node"),
-            ("sceneTransform", serde_json::json!({}), "box", "Node"),
+            ("time", serde_json::json!({}), "time", "Time"),
+            ("sceneTransform", serde_json::json!({}), "scenetransform", "Animate Transform"),
             ("box", serde_json::json!({}), "box", "Box"),
             ("cylinder", serde_json::json!({}), "cylinder", "Cylinder"),
             ("cone", serde_json::json!({}), "cone", "Cone"),
@@ -8024,5 +9014,80 @@ mod tests {
         assert_eq!(highlighted.len(), 2);
         assert_eq!(highlighted[0].core, theme.f32(theme.data_cable_selected));
         assert_eq!(highlighted[1].core, theme.f32(theme.cable_selected));
+    }
+
+    #[test]
+    fn dragging_node_over_pointer_blocker_keeps_node_locked_during_autoscroll() {
+        let mut editor = NodeEditor::default();
+        let mut doc = GraphDocument::new("drag-over-dock");
+        doc.nodes.push(nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "n1".into(),
+            node_type: "solid".into(),
+            x: 200.0,
+            y: 200.0,
+            suppressed: false,
+            values: serde_json::json!({"primitiveType": "box"}),
+        });
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let panel = editor.panel_rect(screen);
+        let canvas = panel_canvas(panel);
+        // Simulate the left tool dock sitting right inside the left autoscroll margin.
+        let dock_blocker = Rect::from_min_size(
+            Pos2::new(panel.min.x + 12.0, panel.min.y + 80.0),
+            Vec2::new(56.0, 420.0),
+        );
+        editor.set_pointer_blockers(vec![dock_blocker]);
+
+        let start_pointer = Pos2::new(panel.min.x + 240.0, panel.min.y + 200.0);
+        let dock_pointer = dock_blocker.center();
+        editor.node_drag = Some(NodeDrag {
+            primary: "n1".to_owned(),
+            ids: vec!["n1".to_owned()],
+            last_pointer: start_pointer,
+            shake: ShakeDetector::default(),
+        });
+
+        let pan_before = editor.pan;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(dock_pointer),
+                egui::Event::PointerButton {
+                    pos: dock_pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let mut emitted = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            emitted = editor.show(
+                ui.ctx(),
+                screen,
+                &doc,
+                &HashSet::from(["n1".to_owned()]),
+                &HashSet::new(),
+                None,
+                None,
+            );
+        });
+        out.textures_delta.clear();
+        let pan_after = editor.pan;
+        assert!(
+            pan_after != pan_before,
+            "dragging over the left tool dock should still trigger edge autoscroll (canvas={canvas:?})"
+        );
+        let moved = emitted.iter().find_map(|action| match action {
+            NodeEditorAction::MoveNodes { positions } => Some(positions.clone()),
+            _ => None,
+        });
+        assert!(
+            moved.is_some(),
+            "MoveNodes must NOT be cleared by pointer_blockers while a node drag is active"
+        );
     }
 }

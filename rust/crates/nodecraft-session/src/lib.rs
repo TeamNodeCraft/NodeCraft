@@ -290,6 +290,43 @@ impl GraphDocument {
     }
 
     /// Validate definition identity, interfaces and owned graph topology.
+    /// Reject documents where multiple connections target the same single-input port.
+    pub fn validate_input_multiplicity(&self) -> Result<(), SessionError> {
+        fn check_graph(
+            nodes: &[GraphNode],
+            connections: &[GraphConnection],
+            scope: &str,
+        ) -> Result<(), SessionError> {
+            let types: std::collections::HashMap<&str, &str> =
+                nodes.iter().map(|n| (n.id.as_str(), n.node_type.as_str())).collect();
+            let mut counts: std::collections::HashMap<(&str, &str), usize> =
+                std::collections::HashMap::new();
+            for conn in connections {
+                let port = if conn.input.is_empty() { "shape" } else { conn.input.as_str() };
+                let Some(&node_type) = types.get(conn.to.as_str()) else {
+                    continue;
+                };
+                if nodecraft_node_contract::input_port_collects_many(node_type, port) {
+                    continue;
+                }
+                let entry = counts.entry((conn.to.as_str(), port)).or_default();
+                *entry += 1;
+                if *entry > 1 {
+                    return Err(SessionError::InvalidInput(format!(
+                        "{scope}: node {:?} ({node_type}) input port {port:?} accepts only 1 connection, found multiple",
+                        conn.to
+                    )));
+                }
+            }
+            Ok(())
+        }
+        check_graph(&self.nodes, &self.connections, "root")?;
+        for def in &self.definitions {
+            check_graph(&def.nodes, &def.connections, &format!("definition {:?}", def.id))?;
+        }
+        Ok(())
+    }
+
     pub fn validate_definitions(&self) -> Result<(), SessionError> {
         let mut ids = BTreeSet::new();
         ids.insert(self.root.id.clone());
@@ -1326,13 +1363,11 @@ fn apply_one_command(
             }
             let input = if input.is_empty() { "shape".to_string() } else { input.clone() };
             let out = if out.is_empty() { "shape".to_string() } else { out.clone() };
-            // Combine, Surface Loft sections, and Boolean (a/b) collect every connected input.
+            // Only multi-input ports (combine, boolean a/b/shape, loft/surfaceloft sections, patch curves)
+            // collect multiple connections; every other input port accepts a single wire.
             let collects_many =
                 document.nodes.iter().find(|node| &node.id == to).is_some_and(|node| {
-                    node.node_type == "combine"
-                        || (node.node_type == "surfaceloft" && input == "sections")
-                        || (matches!(node.node_type.as_str(), "boolean" | "fuse")
-                            && matches!(input.as_str(), "a" | "b"))
+                    nodecraft_node_contract::input_port_collects_many(&node.node_type, &input)
                 });
             if collects_many {
                 if document.connections.iter().any(|link| {

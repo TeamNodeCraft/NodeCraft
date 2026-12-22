@@ -1686,6 +1686,112 @@ fn step_import_fields(
     }
 }
 
+fn convert_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
+    let theme = crate::theme::get();
+    let target_type =
+        nodecraft_node_contract::resolve_choice("convert", &node.values, "targetType")
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
+    let current_swizzle = nodecraft_node_contract::resolve_text("convert", &node.values, "swizzle")
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default();
+
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Output Type").size(11.0).color(theme.color(theme.muted)));
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for (id, label) in
+            [("float", "FLOAT"), ("int", "INT"), ("xy", "XY"), ("xyz", "XYZ"), ("xyzw", "XYZW")]
+        {
+            let selected = target_type == id;
+            let fill = if selected {
+                theme.color(theme.accent)
+            } else {
+                theme.with_alpha(theme.control, 220)
+            };
+            let text_col =
+                if selected { theme.color(theme.control) } else { theme.color(theme.text) };
+            let btn =
+                egui::Button::new(egui::RichText::new(label).size(10.5).strong().color(text_col))
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, theme.with_alpha(theme.border, 190)))
+                    .corner_radius(egui::CornerRadius::same(6));
+            if ui.add(btn).clicked() && !selected {
+                output
+                    .changes
+                    .push(Change { field: "targetType".into(), value: Value::String(id.into()) });
+                let default_swiz = match id {
+                    "xy" => "xy",
+                    "xyz" => "xyz",
+                    "xyzw" => "xyzw",
+                    _ => "x",
+                };
+                output.changes.push(Change {
+                    field: "swizzle".into(),
+                    value: Value::String(default_swiz.into()),
+                });
+            }
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new("Swizzle / Mapping").size(11.0).color(theme.color(theme.muted)));
+    ui.add_space(3.0);
+    let mut swiz_buf = current_swizzle.clone();
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut swiz_buf)
+            .desired_width(ui.available_width())
+            .hint_text("e.g. x, z, len, xzy, xxx, 00x, euler"),
+    );
+    if resp.changed() {
+        output.changes.push(Change { field: "swizzle".into(), value: Value::String(swiz_buf) });
+    }
+
+    ui.add_space(6.0);
+    let presets: &[&str] = match target_type.as_str() {
+        "xy" => &["xy", "yx", "xz", "yz", "xx", "x0", "0x"],
+        "xyz" => &["xyz", "xzy", "zyx", "xxx", "xy0", "x00", "0x0", "00x", "euler"],
+        "xyzw" => &["xyzw", "xyz1", "xyz0", "xxxx", "euler"],
+        _ => &["x", "y", "z", "w", "len"],
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for &preset in presets {
+            let active = current_swizzle.eq_ignore_ascii_case(preset);
+            let fill = if active {
+                theme.with_alpha(theme.port_input, 230)
+            } else {
+                theme.with_alpha(theme.control, 190)
+            };
+            let text_col =
+                if active { egui::Color32::from_rgb(18, 18, 22) } else { theme.color(theme.text) };
+            let chip = egui::Button::new(
+                egui::RichText::new(preset.to_ascii_uppercase())
+                    .size(10.0)
+                    .monospace()
+                    .color(text_col),
+            )
+            .fill(fill)
+            .stroke(egui::Stroke::new(0.8, theme.with_alpha(theme.border, 170)))
+            .corner_radius(egui::CornerRadius::same(5));
+            if ui.add(chip).clicked() {
+                output
+                    .changes
+                    .push(Change { field: "swizzle".into(), value: Value::String(preset.into()) });
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    let summary = format!(
+        "Swizzle '{}' -> {}",
+        current_swizzle.to_ascii_uppercase(),
+        target_type.to_ascii_uppercase()
+    );
+    ui.label(egui::RichText::new(summary).size(10.5).color(theme.color(theme.muted)));
+}
+
 fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
     let theme = crate::theme::get();
     let mut entries = node
@@ -1780,10 +1886,30 @@ fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
             let Some(val) = entries.get_mut(key) else {
                 continue;
             };
-            let is_number = matches!(val, Value::Number(_));
             let key_meta = meta.get(key).and_then(Value::as_object);
-            let is_int =
-                key_meta.and_then(|m| m.get("kind")).and_then(Value::as_str) == Some("int");
+            let stored_kind = key_meta
+                .and_then(|m| m.get("kind").or_else(|| m.get("type")))
+                .and_then(Value::as_str);
+            let param_kind = match stored_kind {
+                Some("int") => "int",
+                Some("xy") => "xy",
+                Some("xyz") => "xyz",
+                Some("xyzw") => "xyzw",
+                Some("float") => "float",
+                _ => match val {
+                    Value::Array(arr) if arr.iter().all(Value::is_number) => match arr.len() {
+                        2 => "xy",
+                        3 => "xyz",
+                        4 => "xyzw",
+                        _ => "float",
+                    },
+                    _ => "float",
+                },
+            };
+            let is_int = param_kind == "int";
+            let is_vec = matches!(param_kind, "xy" | "xyz" | "xyzw");
+            let is_number = matches!(val, Value::Number(_)) && !is_vec;
+            let is_numeric_kind = is_number || is_vec;
             let min_bound = key_meta.and_then(|m| m.get("min")).and_then(Value::as_f64);
             let max_bound = key_meta.and_then(|m| m.get("max")).and_then(Value::as_f64);
             let default_bound = key_meta.and_then(|m| m.get("default")).and_then(Value::as_f64);
@@ -1815,58 +1941,77 @@ fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
                         }
                     }
 
-                    match &mut *val {
-                        Value::Number(num) => {
-                            let mut v = num.as_f64().unwrap_or(0.0);
-                            let step = if is_int { 1.0 } else { 0.5 };
-                            let decimals = if is_int { 0 } else { 3 };
-                            let mut dv = egui::DragValue::new(&mut v).speed(step);
-                            if is_int {
-                                dv = dv.max_decimals(0);
-                            }
-                            if min_bound.is_some() || max_bound.is_some() {
-                                dv = dv.range(
-                                    min_bound.unwrap_or(f64::NEG_INFINITY)
-                                        ..=max_bound.unwrap_or(f64::INFINITY),
+                    if is_vec {
+                        let badge = match param_kind {
+                            "xy" => "XY",
+                            "xyz" => "XYZ",
+                            _ => "XYZW",
+                        };
+                        let (badge_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(val_w, FIELD_ROW_HEIGHT),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(badge_rect.right() - 4.0, badge_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            badge,
+                            egui::FontId::proportional(10.5),
+                            theme.color(theme.muted),
+                        );
+                    } else {
+                        match &mut *val {
+                            Value::Number(num) => {
+                                let mut v = num.as_f64().unwrap_or(0.0);
+                                let step = if is_int { 1.0 } else { 0.5 };
+                                let decimals = if is_int { 0 } else { 3 };
+                                let mut dv = egui::DragValue::new(&mut v).speed(step);
+                                if is_int {
+                                    dv = dv.max_decimals(0);
+                                }
+                                if min_bound.is_some() || max_bound.is_some() {
+                                    dv = dv.range(
+                                        min_bound.unwrap_or(f64::NEG_INFINITY)
+                                            ..=max_bound.unwrap_or(f64::INFINITY),
+                                    );
+                                }
+                                let mut resp = ui.add_sized([val_w, FIELD_ROW_HEIGHT], dv);
+                                crate::widgets::locked_number_drag(
+                                    ui, &mut resp, &mut v, step, decimals, min_bound, max_bound,
                                 );
+                                if resp.changed() {
+                                    if let Some(lo) = min_bound {
+                                        v = v.max(lo);
+                                    }
+                                    if let Some(hi) = max_bound {
+                                        v = v.min(hi);
+                                    }
+                                    *val = if is_int {
+                                        serde_json::json!(v.round() as i64)
+                                    } else {
+                                        serde_json::json!(v)
+                                    };
+                                    dirty = true;
+                                }
                             }
-                            let mut resp = ui.add_sized([val_w, FIELD_ROW_HEIGHT], dv);
-                            crate::widgets::locked_number_drag(
-                                ui, &mut resp, &mut v, step, decimals, min_bound, max_bound,
-                            );
-                            if resp.changed() {
-                                if let Some(lo) = min_bound {
-                                    v = v.max(lo);
+                            Value::Bool(flag) => {
+                                if crate::widgets::switch(ui, flag).changed() {
+                                    dirty = true;
                                 }
-                                if let Some(hi) = max_bound {
-                                    v = v.min(hi);
-                                }
-                                *val = if is_int {
-                                    serde_json::json!(v.round() as i64)
-                                } else {
-                                    serde_json::json!(v)
+                            }
+                            other => {
+                                let mut text = match other {
+                                    Value::String(s) => s.clone(),
+                                    _ => other.to_string(),
                                 };
-                                dirty = true;
-                            }
-                        }
-                        Value::Bool(flag) => {
-                            if crate::widgets::switch(ui, flag).changed() {
-                                dirty = true;
-                            }
-                        }
-                        other => {
-                            let mut text = match other {
-                                Value::String(s) => s.clone(),
-                                _ => other.to_string(),
-                            };
-                            let resp = ui.add_sized(
-                                [val_w, FIELD_ROW_HEIGHT],
-                                egui::TextEdit::singleline(&mut text),
-                            );
-                            if resp.changed() {
-                                *other = serde_json::from_str::<Value>(text.trim())
-                                    .unwrap_or_else(|_| Value::String(text));
-                                dirty = true;
+                                let resp = ui.add_sized(
+                                    [val_w, FIELD_ROW_HEIGHT],
+                                    egui::TextEdit::singleline(&mut text),
+                                );
+                                if resp.changed() {
+                                    *other = serde_json::from_str::<Value>(text.trim())
+                                        .unwrap_or_else(|_| Value::String(text));
+                                    dirty = true;
+                                }
                             }
                         }
                     }
@@ -1926,6 +2071,71 @@ fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
                     }
                 });
 
+                if is_vec {
+                    let count = match param_kind {
+                        "xy" => 2,
+                        "xyz" => 3,
+                        _ => 4,
+                    };
+                    let mut comps = [0.0_f64; 4];
+                    if count == 4 {
+                        comps[3] = 1.0;
+                    }
+                    if let Value::Array(arr) = val {
+                        for (i, slot) in comps.iter_mut().take(count).enumerate() {
+                            if let Some(v) = arr.get(i).and_then(Value::as_f64) {
+                                *slot = v;
+                            }
+                        }
+                    } else if let Some(v) = val.as_f64() {
+                        comps[0] = v;
+                    }
+                    let axis_colors = [
+                        egui::Color32::from_rgb(235, 110, 110),
+                        egui::Color32::from_rgb(120, 210, 125),
+                        egui::Color32::from_rgb(110, 165, 240),
+                        egui::Color32::from_rgb(195, 135, 235),
+                    ];
+                    let labels = ["X", "Y", "Z", "W"];
+                    let mut vec_changed = false;
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let avail = ui.available_width();
+                        let per_w = ((avail - (count as f32) * 14.0) / count as f32).max(26.0);
+                        for i in 0..count {
+                            ui.label(
+                                egui::RichText::new(labels[i])
+                                    .size(10.0)
+                                    .strong()
+                                    .color(axis_colors[i]),
+                            );
+                            let mut dv = egui::DragValue::new(&mut comps[i])
+                                .speed(if count == 4 { 0.05 } else { 0.5 })
+                                .max_decimals(3);
+                            if min_bound.is_some() || max_bound.is_some() {
+                                dv = dv.range(
+                                    min_bound.unwrap_or(f64::NEG_INFINITY)
+                                        ..=max_bound.unwrap_or(f64::INFINITY),
+                                );
+                            }
+                            if ui.add_sized([per_w, 22.0], dv).changed() {
+                                if let Some(lo) = min_bound {
+                                    comps[i] = comps[i].max(lo);
+                                }
+                                if let Some(hi) = max_bound {
+                                    comps[i] = comps[i].min(hi);
+                                }
+                                vec_changed = true;
+                            }
+                        }
+                    });
+                    if vec_changed {
+                        *val = serde_json::json!(&comps[..count]);
+                        dirty = true;
+                    }
+                }
+
                 if expanded {
                     ui.add_space(4.0);
                     egui::Frame::NONE
@@ -1942,11 +2152,11 @@ fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
                                 .unwrap_or_default();
                             let mut changed_here = false;
 
-                            // Top row: Float / Int toggle (for numbers) + Remove × on the right
+                            // Top row: Data Type selector (Float / Int / XY / XYZ / XYZW) + Remove × on the right
                             let label_w = 50.0;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                if is_number {
+                                if is_numeric_kind {
                                     ui.add_sized(
                                         [label_w, 22.0],
                                         egui::Label::new(
@@ -1955,60 +2165,53 @@ fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
                                                 .color(theme.color(theme.muted)),
                                         ),
                                     );
-                                    let btn_w = 50.0;
-                                    for (label, target_int) in [("Float", false), ("Int", true)] {
-                                        let active = is_int == target_int;
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            egui::vec2(btn_w, 22.0),
-                                            egui::Sense::click(),
-                                        );
-                                        if resp.hovered() {
-                                            ui.ctx()
-                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        let fill = if active {
-                                            theme.color(theme.accent)
-                                        } else if resp.hovered() {
-                                            theme.with_alpha(theme.control, 240)
-                                        } else {
-                                            theme.with_alpha(theme.control, 190)
-                                        };
-                                        let fg = if active {
-                                            theme.color(theme.control)
-                                        } else {
-                                            theme.color(theme.text)
-                                        };
-                                        ui.painter().rect(
-                                            rect,
-                                            cr,
-                                            fill,
-                                            egui::Stroke::new(
-                                                1.0,
-                                                theme.with_alpha(theme.border, 160),
-                                            ),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            label,
-                                            egui::FontId::proportional(11.5),
-                                            fg,
-                                        );
-                                        if resp.clicked() && !active {
-                                            entry_meta.insert(
-                                                "kind".to_owned(),
-                                                Value::String(
-                                                    if target_int { "int" } else { "float" }
-                                                        .to_owned(),
-                                                ),
-                                            );
-                                            if target_int && let Some(v) = val.as_f64() {
-                                                *val = serde_json::json!(v.round() as i64);
-                                                dirty = true;
+                                    let mut next_kind = param_kind.to_owned();
+                                    let type_choices = [
+                                        ("float".to_owned(), "Float".to_owned()),
+                                        ("int".to_owned(), "Int".to_owned()),
+                                        ("xy".to_owned(), "XY (Vec2)".to_owned()),
+                                        ("xyz".to_owned(), "XYZ (Vec3)".to_owned()),
+                                        ("xyzw".to_owned(), "XYZW (Quat)".to_owned()),
+                                    ];
+                                    let choice_w = (ui.available_width() - 32.0).max(80.0);
+                                    if draw_choice(
+                                        ui,
+                                        &format!("param-kind-{}-{key}", node.id),
+                                        &mut next_kind,
+                                        &type_choices,
+                                        choice_w,
+                                    ) && next_kind != param_kind
+                                    {
+                                        let mut cur = [0.0_f64; 4];
+                                        cur[3] = 1.0;
+                                        match val {
+                                            Value::Number(n) => {
+                                                cur[0] = n.as_f64().unwrap_or(0.0);
                                             }
-                                            changed_here = true;
+                                            Value::Array(arr) => {
+                                                for (i, slot) in cur.iter_mut().enumerate() {
+                                                    if let Some(v) =
+                                                        arr.get(i).and_then(Value::as_f64)
+                                                    {
+                                                        *slot = v;
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
                                         }
+                                        *val = match next_kind.as_str() {
+                                            "int" => serde_json::json!(cur[0].round() as i64),
+                                            "xy" => serde_json::json!([cur[0], cur[1]]),
+                                            "xyz" => serde_json::json!([cur[0], cur[1], cur[2]]),
+                                            "xyzw" => {
+                                                serde_json::json!([cur[0], cur[1], cur[2], cur[3]])
+                                            }
+                                            _ => serde_json::json!(cur[0]),
+                                        };
+                                        entry_meta
+                                            .insert("kind".to_owned(), Value::String(next_kind));
+                                        dirty = true;
+                                        changed_here = true;
                                     }
                                 }
                                 ui.with_layout(
@@ -2060,13 +2263,18 @@ fn parameters_fields(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
                                 );
                             });
 
-                            if is_number {
+                            if is_numeric_kind {
                                 // Default, Min, Max — each on its own line
-                                for (label, meta_key, current) in [
-                                    ("Default", "default", default_bound),
-                                    ("Min", "min", min_bound),
-                                    ("Max", "max", max_bound),
-                                ] {
+                                let bound_rows: &[(&str, &str, Option<f64>)] = if is_vec {
+                                    &[("Min", "min", min_bound), ("Max", "max", max_bound)]
+                                } else {
+                                    &[
+                                        ("Default", "default", default_bound),
+                                        ("Min", "min", min_bound),
+                                        ("Max", "max", max_bound),
+                                    ]
+                                };
+                                for &(label, meta_key, current) in bound_rows {
                                     ui.add_space(5.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2364,6 +2572,65 @@ fn script_name_field(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
     });
 }
 
+fn script_language_field(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
+    let current = node
+        .values
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE);
+    let theme = crate::theme::get();
+    field_row(ui, "Language", |ui, control_width| {
+        let half = ((control_width - 4.0) * 0.5).max(36.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (id, label) in [("rhai", "Rhai"), ("partdown", "PartDown")] {
+                let selected = current == id;
+                let fill =
+                    if selected { theme.color(theme.accent) } else { theme.color(theme.panel) };
+                let text_color = if selected {
+                    egui::Color32::from_rgb(16, 18, 22)
+                } else {
+                    theme.color(theme.text)
+                };
+                let btn = egui::Button::new(
+                    egui::RichText::new(label).size(11.5).strong().color(text_color),
+                )
+                .fill(fill)
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if selected { theme.color(theme.accent) } else { theme.color(theme.border) },
+                ))
+                .corner_radius(5.0)
+                .min_size(egui::vec2(half, FIELD_ROW_HEIGHT));
+                if ui.add(btn).clicked() && !selected {
+                    output.changes.push(Change {
+                        field: "language".to_owned(),
+                        value: Value::String(id.to_owned()),
+                    });
+                    let existing_code =
+                        node.values.get("code").and_then(Value::as_str).unwrap_or("");
+                    let is_default_or_empty = existing_code.trim().is_empty()
+                        || existing_code == nodecraft_node_contract::DEFAULT_SCRIPT_CODE
+                        || existing_code
+                            == nodecraft_engine::script_partdown::DEFAULT_PARTDOWN_CODE;
+                    if is_default_or_empty {
+                        let next_code = if id == "partdown" {
+                            nodecraft_engine::script_partdown::DEFAULT_PARTDOWN_CODE
+                        } else {
+                            nodecraft_node_contract::DEFAULT_SCRIPT_CODE
+                        };
+                        output.changes.push(Change {
+                            field: "code".to_owned(),
+                            value: Value::String(next_code.to_owned()),
+                        });
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// The loaded STEP file's display name, without its extension.
 fn step_file_name(node: &GraphNode) -> Option<String> {
     let path = node.values.get("path").and_then(Value::as_str)?;
@@ -2422,6 +2689,9 @@ pub fn show(
     } else if node.node_type == "parameters" {
         section_label(ui, &section_title(node));
         parameters_fields(ui, node, &mut output);
+    } else if node.node_type == "convert" {
+        section_label(ui, &section_title(node));
+        convert_fields(ui, node, &mut output);
     } else if matches!(node.node_type.as_str(), "groupinput" | "groupoutput") {
         section_label(ui, &section_title(node));
         marker_interface_fields(ui, node, &mut output, editable_root_ports);
@@ -2483,6 +2753,7 @@ pub fn show(
         }
         if node.node_type == "script" {
             script_name_field(ui, node, &mut output);
+            script_language_field(ui, node, &mut output);
         }
         for spec in &specs {
             let wired_source = wired_inputs.get(&spec.key).or_else(|| {
@@ -3804,8 +4075,26 @@ mod tests {
             ),
             ("loft", serde_json::json!({}), "Loft", "Node", "VALUES", None),
             ("linkedpart", serde_json::json!({}), "Linkedpart", "Output", "VALUES", None),
-            ("time", serde_json::json!({}), "Time", "Node", "VALUES", None),
-            ("sceneTransform", serde_json::json!({}), "SceneTransform", "Node", "VALUES", None),
+            (
+                "time",
+                serde_json::json!({}),
+                "Time",
+                "Animate",
+                "TIME",
+                Some(
+                    "Realtime playback clock driven on the animation thread. Outputs seconds, normalized phase (0..1), and frame number without re-evaluating CAD geometry.",
+                ),
+            ),
+            (
+                "sceneTransform",
+                serde_json::json!({}),
+                "Animate Transform",
+                "Animate",
+                "ANIMATE TRANSFORM",
+                Some(
+                    "Strictly realtime scene-graph transform driven on the animation thread. Moves or rotates GPU mesh instances with zero B-rep rebuilds or re-tessellation.",
+                ),
+            ),
             ("not-a-node", serde_json::json!({}), "Not A Node", "Node", "VALUES", None),
         ];
         for (node_type, values, title, badge, section, description) in cases {

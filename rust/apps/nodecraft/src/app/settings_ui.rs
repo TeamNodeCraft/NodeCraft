@@ -228,32 +228,34 @@ impl NodeCraftApp {
                         content.add_space(8.0);
                         content.horizontal(|ui| {
                             ui.label("Cable routing");
-                            let routing_label = match cable_routing {
-                                CableRouting::J => "j-routing",
-                                CableRouting::Bezier => "bezier-routing",
-                            };
+                            let routing_label = cable_routing.setting_id();
                             crate::widgets::choice_dropdown(
                                 ui,
                                 "cable-routing",
                                 routing_label,
                                 ui.spacing().combo_width,
-                                2,
+                                3,
                                 |ui| {
                                     ui.selectable_value(
                                         &mut cable_routing,
                                         CableRouting::J,
-                                        "j-routing",
+                                        CableRouting::J.setting_id(),
                                     );
                                     ui.selectable_value(
                                         &mut cable_routing,
                                         CableRouting::Bezier,
-                                        "bezier-routing",
+                                        CableRouting::Bezier.setting_id(),
+                                    );
+                                    ui.selectable_value(
+                                        &mut cable_routing,
+                                        CableRouting::Straight,
+                                        CableRouting::Straight.setting_id(),
                                     );
                                 },
                             );
                         });
                         content.small(
-                            "Bezier routing keeps the original smooth cable curves.",
+                            "Choose between orthogonal j-routing, smooth bezier curves, or direct straight cables.",
                         );
                         content.add_space(6.0);
                         content.scope(|ui| {

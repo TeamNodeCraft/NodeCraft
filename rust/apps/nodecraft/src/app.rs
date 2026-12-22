@@ -53,9 +53,11 @@ use crate::engine_bridge;
 /// lose to a menu created earlier in the frame.
 pub(super) const CONTENT_OVERLAY_ORDER: egui::Order = egui::Order::Middle;
 
-/// The breadcrumb belongs to the node canvas (Foreground), but the File menu is
-/// raised to the Tooltip order so it still paints above the breadcrumb.
+/// The breadcrumb belongs to the node canvas (Foreground), while menus and
+/// popups (File menu, tool dock flyouts, tool search, submenus) are raised to
+/// `POPUP_MENU_LAYER_ORDER` so they always paint above the breadcrumb.
 pub(super) const BREADCRUMB_LAYER_ORDER: egui::Order = egui::Order::Foreground;
+pub(super) const POPUP_MENU_LAYER_ORDER: egui::Order = egui::Order::Tooltip;
 
 use crate::control_server;
 use crate::file_dialog::{FileDialogKind, FileDialogResult, PendingFileDialog};
@@ -420,6 +422,11 @@ enum DialogAction {
     SaveDrawingSvg {
         svg: String,
     },
+    /// Save a UTF-8 text export (e.g. BOM CSV or JSON) to a chosen file.
+    SaveTextFile {
+        content: String,
+        label: &'static str,
+    },
 }
 
 /// Node values for a chosen CAD source, stored in the importer's path mode.
@@ -598,6 +605,8 @@ enum NodeActivation {
     EditScript,
     /// 2D Drawing nodes swap the node canvas for the interactive 2D drawing sheet editor.
     EditDrawing,
+    /// BOM nodes swap the node canvas for the interactive Bill of Materials viewer.
+    EditBom,
     /// Everything else becomes the explicit edit target and reveals its inspector.
     EditNode,
 }
@@ -610,24 +619,28 @@ fn node_activation(node_type: &str) -> NodeActivation {
         "group" => NodeActivation::EnterGroup,
         "graph" => NodeActivation::EnterGraph,
         "drawing" => NodeActivation::EditDrawing,
+        "bom" => NodeActivation::EditBom,
         _ => NodeActivation::EditNode,
     }
 }
 
-/// Resolve a `script` node's declared `inputs` and `outputs` for `code` overlaid
-/// on `current_values`, and store them back onto `values`.
+/// Resolve a `script` node's declared `inputs`, `outputs`, and `controls` for
+/// `code` overlaid on `current_values`, and store them back onto `values`.
 fn seed_script_ports(values: &mut serde_json::Value) -> (Vec<String>, Vec<String>) {
     let inputs = nodecraft_engine::script_rhai::resolve_script_inputs(values);
     let outputs = nodecraft_engine::script_rhai::resolve_script_outputs(values);
+    let controls = nodecraft_engine::script_rhai::resolve_script_controls(values);
     if let Some(obj) = values.as_object_mut() {
         obj.insert("inputs".to_owned(), serde_json::json!(inputs));
         obj.insert("outputs".to_owned(), serde_json::json!(outputs));
+        obj.insert("controls".to_owned(), serde_json::json!(controls));
     }
     (inputs, outputs)
 }
 
-/// Compute commands to sync `values["inputs"]`, `values["outputs"]`, and stale
-/// connections on `node_id` after `code` is committed.
+/// Compute commands to sync `values["inputs"]`, `values["outputs"]`,
+/// `values["controls"]`, and stale connections on `node_id` after `code` or
+/// `language` is committed.
 fn script_port_sync_commands(
     document: &GraphDocument,
     node_id: &str,
@@ -642,6 +655,7 @@ fn script_port_sync_commands(
     let temp = serde_json::Value::Object(merged);
     let inputs = nodecraft_engine::script_rhai::resolve_script_inputs(&temp);
     let outputs = nodecraft_engine::script_rhai::resolve_script_outputs(&temp);
+    let controls = nodecraft_engine::script_rhai::resolve_script_controls(&temp);
 
     let mut commands = Vec::new();
     let inputs_json = serde_json::json!(inputs);
@@ -660,9 +674,19 @@ fn script_port_sync_commands(
             value: outputs_json,
         });
     }
+    let controls_json = serde_json::json!(controls);
+    if current_values.get("controls") != Some(&controls_json) {
+        commands.push(Command::SetValue {
+            node: node_id.to_owned(),
+            field: "controls".to_owned(),
+            value: controls_json,
+        });
+    }
 
     for link in &document.connections {
-        let stale_input = link.to == node_id && !inputs.iter().any(|port| port == &link.input);
+        let valid_input = inputs.iter().any(|port| port == &link.input)
+            || controls.iter().any(|c| c.key == link.input);
+        let stale_input = link.to == node_id && !valid_input;
         let stale_output = link.from == node_id && !outputs.iter().any(|port| port == &link.out);
         if stale_input || stale_output {
             commands.push(Command::Disconnect {
@@ -1083,6 +1107,11 @@ pub struct NodeCraftApp {
     last_exact: Option<(u64, engine_bridge::Evaluation)>,
     /// Live evaluated outputs for lightweight `Maths & List` (`f(x)`) dataflow nodes.
     data_eval: nodecraft_engine::data_eval::DataEvalOutput,
+    /// Dedicated strictly-realtime animation thread (`nodecraft-anim`).
+    animation: crate::animation::AnimationRuntime,
+    anim_scene_sig: (u64, u64),
+    anim_applied_rev: u64,
+    anim_frame: crate::animation::AnimFrame,
     pending_dirty: HashSet<String>,
     layout_animation: Option<LayoutAnimation>,
     node_position_animation: Option<NodePositionAnimation>,
@@ -1143,6 +1172,10 @@ pub struct NodeCraftApp {
     drawing_editor: Option<crate::drawing_editor::DrawingEditorState>,
     /// Tab id and session generation when `drawing_editor` was opened.
     drawing_editor_scope: Option<(u64, u64)>,
+    /// In-canvas Bill of Materials viewer when a `bom` node is double-clicked.
+    bom_editor: Option<crate::bom_editor::BomEditorState>,
+    /// Tab id and session generation when `bom_editor` was opened.
+    bom_editor_scope: Option<(u64, u64)>,
     control_requests: Receiver<control_server::Request>,
     last_pointer: Option<egui::Pos2>,
 }
@@ -1707,6 +1740,10 @@ impl NodeCraftApp {
             auto_eval_due: None,
             last_exact: None,
             data_eval: nodecraft_engine::data_eval::DataEvalOutput::default(),
+            animation: crate::animation::AnimationRuntime::spawn(Some(cc.egui_ctx.clone())),
+            anim_scene_sig: (u64::MAX, u64::MAX),
+            anim_applied_rev: 0,
+            anim_frame: crate::animation::AnimFrame::default(),
             pending_dirty: HashSet::new(),
             layout_animation: None,
             node_position_animation: None,
@@ -1756,6 +1793,8 @@ impl NodeCraftApp {
             script_editor_runtime_error: None,
             drawing_editor: None,
             drawing_editor_scope: None,
+            bom_editor: None,
+            bom_editor_scope: None,
             control_requests: control_server::start(cc.egui_ctx.clone()),
             last_pointer: None,
         };
@@ -2033,8 +2072,200 @@ impl NodeCraftApp {
         if let Some(editor) = &self.drawing_editor {
             entries
                 .push(BreadcrumbEntry { label: editor.display_name.clone(), definition_id: None });
+        } else if let Some(editor) = &self.bom_editor {
+            entries
+                .push(BreadcrumbEntry { label: editor.display_name.clone(), definition_id: None });
         }
         entries
+    }
+
+    fn sync_animation_runtime(&mut self) {
+        let doc_rev = self.session.as_ref().map_or(0, |s| s.revision());
+        let plans = self.viewport.plans();
+        let mut plan_sig = plans.len() as u64;
+        for p in plans {
+            plan_sig = plan_sig.wrapping_mul(0x100000001b3) ^ p.body;
+        }
+        let sig = (doc_rev, plan_sig);
+        if sig != self.anim_scene_sig {
+            self.anim_scene_sig = sig;
+            let scene = self
+                .session
+                .as_ref()
+                .map(|s| crate::animation::AnimScene::compile(s.document(), plans))
+                .unwrap_or_default();
+            self.animation.set_scene(scene);
+        }
+        let frame = self.animation.snapshot();
+        if frame.revision != self.anim_applied_rev {
+            self.anim_applied_rev = frame.revision;
+            self.viewport.set_animation_overrides(frame.body_overrides.clone());
+        }
+        self.anim_frame = frame;
+    }
+
+    fn show_animation_transport(
+        &mut self,
+        ctx: &egui::Context,
+        viewport_rect: egui::Rect,
+        editor_panel: Option<egui::Rect>,
+        inspector_rect: egui::Rect,
+    ) {
+        if !self.anim_frame.has_animation {
+            return;
+        }
+        let theme = crate::theme::get();
+        let left_bound = editor_panel.map_or(viewport_rect.left() + 16.0, |r| r.right() + 16.0);
+        let right_bound = (inspector_rect.left() - 16.0).max(left_bound + 240.0);
+        let center_x = (left_bound + right_bound) * 0.5;
+        let bar_y = viewport_rect.bottom() - 48.0;
+        let frame = &self.anim_frame;
+        let mut t = frame.time_sec as f32;
+        let dur = frame.duration_sec.max(0.1) as f32;
+        let frame_num = (frame.time_sec * frame.fps).floor() as i64;
+
+        let mut do_reset = false;
+        let mut do_toggle = false;
+        let mut seek_to = None;
+        let mut next_loop = None;
+        let mut next_speed = None;
+
+        egui::Area::new(egui::Id::new("animation-transport-bar"))
+            .order(POPUP_MENU_LAYER_ORDER)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2(center_x, bar_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme.with_alpha(theme.popup, 240))
+                    .stroke(egui::Stroke::new(1.0, theme.color(theme.border_strong)))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("|<")
+                                            .size(11.0)
+                                            .color(theme.color(theme.text)),
+                                    )
+                                    .fill(theme.color(theme.control))
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Reset timeline to 0.00s")
+                                .clicked()
+                            {
+                                do_reset = true;
+                            }
+                            let play_label = if frame.playing { "Pause" } else { "Play" };
+                            let play_fill = if frame.playing {
+                                theme.color(theme.accent)
+                            } else {
+                                theme.color(theme.control)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(play_label)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(theme.color(theme.text)),
+                                    )
+                                    .fill(play_fill)
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Play / Pause realtime scene-graph animation")
+                                .clicked()
+                            {
+                                do_toggle = true;
+                            }
+                            let slider_w = (right_bound - left_bound - 340.0).clamp(110.0, 260.0);
+                            ui.spacing_mut().slider_width = slider_w;
+                            let slider = ui.add(
+                                egui::Slider::new(&mut t, 0.0..=dur)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            );
+                            if slider.changed() {
+                                seek_to = Some(f64::from(t));
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{:.2}s / {:.1}s  F{}",
+                                    frame.time_sec, frame.duration_sec, frame_num
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme.color(theme.text)),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(frame.loop_mode.label())
+                                            .size(10.5)
+                                            .color(theme.color(theme.muted)),
+                                    )
+                                    .fill(theme.color(theme.control))
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Cycle playback loop mode")
+                                .clicked()
+                            {
+                                next_loop = Some(frame.loop_mode.next());
+                            }
+                            let speed_label = format!("{:.1}x", frame.speed);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(speed_label)
+                                            .size(10.5)
+                                            .color(theme.color(theme.muted)),
+                                    )
+                                    .fill(theme.color(theme.control))
+                                    .corner_radius(egui::CornerRadius::same(6)),
+                                )
+                                .on_hover_text("Cycle playback speed (0.5x / 1x / 2x)")
+                                .clicked()
+                            {
+                                next_speed = Some(if (frame.speed - 0.5).abs() < 0.05 {
+                                    1.0
+                                } else if (frame.speed - 1.0).abs() < 0.05 {
+                                    2.0
+                                } else {
+                                    0.5
+                                });
+                            }
+                            let rt_badge = if frame.playing && frame.actual_hz > 1.0 {
+                                format!("RT {:.0}Hz", frame.actual_hz)
+                            } else {
+                                "RT".to_owned()
+                            };
+                            ui.label(
+                                egui::RichText::new(rt_badge)
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(theme.color(theme.accent)),
+                            );
+                        });
+                    });
+            });
+
+        if do_reset {
+            self.animation.reset();
+        }
+        if do_toggle {
+            self.animation.toggle_play();
+        }
+        if let Some(target) = seek_to {
+            self.animation.seek(target);
+        }
+        if let Some(mode) = next_loop {
+            self.animation.set_loop_mode(mode);
+        }
+        if let Some(s) = next_speed {
+            self.animation.set_speed(s);
+        }
     }
 
     fn show_breadcrumb(&mut self, ctx: &egui::Context, panel: egui::Rect) {
@@ -2048,11 +2279,19 @@ impl NodeCraftApp {
         let muted = theme.color(theme.muted);
         let hover_fill = theme.with_alpha(theme.control, 225);
         let mut clicked = None;
+        let clip_right = (panel.max.x - 16.0).max(panel.min.x + 16.0);
+        let fade_start = clip_right - nodecraft_node_canvas::canvas::ELISION_FADE_WIDTH;
+        let max_bar_width = (clip_right - (panel.min.x + 16.0)).max(0.0);
         let area = egui::Area::new(egui::Id::new("node-editor-breadcrumb"))
             .order(BREADCRUMB_LAYER_ORDER)
             .fixed_pos(panel.min + egui::vec2(16.0, 7.0))
             .interactable(true)
             .show(ctx, |ui| {
+                ui.set_max_width(max_bar_width);
+                ui.set_clip_rect(egui::Rect::from_min_max(
+                    egui::pos2(panel.min.x + 16.0, panel.min.y),
+                    egui::pos2(clip_right, panel.min.y + 36.0),
+                ));
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 ui.horizontal(|ui| {
                     let title_width = ui
@@ -2062,40 +2301,58 @@ impl NodeCraftApp {
                         .x;
                     let (title_rect, _) =
                         ui.allocate_exact_size(egui::vec2(title_width, 22.0), egui::Sense::hover());
-                    ui.painter().text(
+                    nodecraft_node_canvas::canvas::paint_elided_text(
+                        ui.painter(),
                         title_rect.left_center(),
-                        egui::Align2::LEFT_CENTER,
                         "NODE EDITOR",
                         font.clone(),
                         text,
+                        clip_right,
+                        nodecraft_node_canvas::canvas::ELISION_FADE_WIDTH,
                     );
                     for (index, entry) in entries.iter().enumerate() {
+                        if ui.cursor().min.x >= clip_right {
+                            break;
+                        }
                         let (chevron_rect, _) =
                             ui.allocate_exact_size(egui::vec2(14.0, 22.0), egui::Sense::hover());
                         let centre = chevron_rect.center();
-                        let stroke = egui::Stroke::new(1.4, muted);
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(centre.x - 3.0, centre.y - 4.0),
-                                egui::pos2(centre.x + 1.5, centre.y),
-                            ],
-                            stroke,
+                        let chevron_alpha = nodecraft_node_canvas::canvas::elision_alpha(
+                            centre.x, fade_start, clip_right,
                         );
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(centre.x + 1.5, centre.y),
-                                egui::pos2(centre.x - 3.0, centre.y + 4.0),
-                            ],
-                            stroke,
-                        );
-                        let width = ui
+                        if chevron_alpha > 0.01 {
+                            let stroke =
+                                egui::Stroke::new(1.4, muted.gamma_multiply(chevron_alpha));
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(centre.x - 3.0, centre.y - 4.0),
+                                    egui::pos2(centre.x + 1.5, centre.y),
+                                ],
+                                stroke,
+                            );
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(centre.x + 1.5, centre.y),
+                                    egui::pos2(centre.x - 3.0, centre.y + 4.0),
+                                ],
+                                stroke,
+                            );
+                        }
+                        if ui.cursor().min.x >= clip_right {
+                            break;
+                        }
+                        let full_width = ui
                             .painter()
                             .layout_no_wrap(entry.label.clone(), font.clone(), text)
                             .size()
                             .x
                             + 14.0;
-                        let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::click());
+                        let avail = (clip_right - ui.cursor().min.x).max(0.0);
+                        let visible_width = full_width.min(avail);
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(visible_width, 22.0),
+                            egui::Sense::click(),
+                        );
                         if response.hovered() {
                             ui.painter().add(nodecraft_node_canvas::squircle::shape(
                                 rect,
@@ -2105,12 +2362,15 @@ impl NodeCraftApp {
                             ));
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            entry.label.clone(),
+                        let text_left = egui::pos2(rect.min.x + 7.0, rect.center().y);
+                        nodecraft_node_canvas::canvas::paint_elided_text(
+                            ui.painter(),
+                            text_left,
+                            &entry.label,
                             font.clone(),
                             text,
+                            clip_right,
+                            nodecraft_node_canvas::canvas::ELISION_FADE_WIDTH,
                         );
                         if response.clicked() {
                             clicked = Some(index);
@@ -2131,12 +2391,13 @@ impl NodeCraftApp {
         let Some(tab) = self.tabs.get(self.active_tab).cloned() else {
             return;
         };
-        if self.drawing_editor.is_some() {
+        if self.drawing_editor.is_some() || self.bom_editor.is_some() {
             let entries = self.breadcrumb_entries();
             if index + 1 >= entries.len() {
                 return;
             }
             self.close_drawing_editor();
+            self.close_bom_editor();
             self.egui_ctx.request_repaint();
             // If we were inside a group tab and clicked an ancestor of that group,
             // fall through to navigate the group breadcrumb too.
@@ -4255,6 +4516,17 @@ impl NodeCraftApp {
                     self.egui_ctx.request_repaint();
                 }
             }
+            NodeActivation::EditBom => {
+                self.selected_nodes.clear();
+                self.selected_nodes.insert(id.to_owned());
+                self.selected_connections.clear();
+                if self.open_bom_editor(id) {
+                    self.open_inspector();
+                    self.sync_selection_preview();
+                    self.status = format!("Viewing Bill of Materials {id}");
+                    self.egui_ctx.request_repaint();
+                }
+            }
             NodeActivation::EditNode => {
                 self.selected_nodes.clear();
                 self.selected_nodes.insert(id.to_owned());
@@ -4286,18 +4558,28 @@ impl NodeCraftApp {
             .filter(|lang| !lang.trim().is_empty())
             .unwrap_or(nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE)
             .to_owned();
+        let default_code = if language == "partdown" {
+            nodecraft_engine::script_partdown::DEFAULT_PARTDOWN_CODE
+        } else {
+            nodecraft_node_contract::DEFAULT_SCRIPT_CODE
+        };
         let code = node
             .values
             .get("code")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or(nodecraft_node_contract::DEFAULT_SCRIPT_CODE)
+            .unwrap_or(default_code)
             .to_owned();
         (display_name, language, code)
     }
 
-    fn script_diagnostics_for(&self, node_id: &str, code: &str) -> Vec<ScriptDiagnostic> {
+    fn script_diagnostics_for(
+        &self,
+        node_id: &str,
+        language: &str,
+        code: &str,
+    ) -> Vec<ScriptDiagnostic> {
         let mut diagnostics: Vec<ScriptDiagnostic> =
-            nodecraft_engine::script_rhai::lint_rhai_script(code)
+            nodecraft_engine::script_rhai::lint_script(language, code)
                 .into_iter()
                 .map(|diag| ScriptDiagnostic {
                     line: diag.line,
@@ -4346,6 +4628,7 @@ impl NodeCraftApp {
         };
         self.close_tool_dock();
         self.close_drawing_editor();
+        self.close_bom_editor();
         self.tool_search_open = false;
         self.tool_menu_rect = None;
         self.script_editor =
@@ -4387,11 +4670,15 @@ impl NodeCraftApp {
         };
         self.close_tool_dock();
         self.close_script_editor();
+        self.close_bom_editor();
         self.tool_search_open = false;
         self.tool_menu_rect = None;
         self.drawing_editor =
             Some(crate::drawing_editor::DrawingEditorState::open(node_id.to_owned(), display_name));
         self.drawing_editor_scope = self.current_script_editor_scope();
+        if self.active_drawing_sheet(node_id).is_none() {
+            self.evaluate();
+        }
         true
     }
 
@@ -4432,6 +4719,65 @@ impl NodeCraftApp {
     fn active_drawing_svg(&self, node_id: &str) -> Option<String> {
         let report = self.node_reports.get(node_id)?;
         report.get("_drawing_svg").and_then(serde_json::Value::as_str).map(str::to_owned)
+    }
+
+    fn open_bom_editor(&mut self, node_id: &str) -> bool {
+        let Some(display_name) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| node.node_type == "bom")
+            .map(inspector::node_title)
+        else {
+            return false;
+        };
+        self.close_tool_dock();
+        self.close_script_editor();
+        self.close_drawing_editor();
+        self.tool_search_open = false;
+        self.tool_menu_rect = None;
+        self.bom_editor =
+            Some(crate::bom_editor::BomEditorState::open(node_id.to_owned(), display_name));
+        self.bom_editor_scope = self.current_script_editor_scope();
+        if self.active_bom_report(node_id).is_none() {
+            self.evaluate();
+        }
+        true
+    }
+
+    fn close_bom_editor(&mut self) {
+        self.bom_editor = None;
+        self.bom_editor_scope = None;
+        self.viewport.clear_selected_bodies();
+    }
+
+    fn sync_bom_editor(&mut self) {
+        let Some(node_id) = self.bom_editor.as_ref().map(|e| e.node_id.clone()) else {
+            return;
+        };
+        if self.bom_editor_scope != self.current_script_editor_scope() {
+            self.close_bom_editor();
+            return;
+        }
+        let Some(display_name) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| node.node_type == "bom")
+            .map(inspector::node_title)
+        else {
+            self.close_bom_editor();
+            return;
+        };
+        if let Some(editor) = self.bom_editor.as_mut() {
+            editor.sync_title(&display_name);
+        }
+    }
+
+    fn active_bom_report(&self, node_id: &str) -> Option<nodecraft_engine::BomReport> {
+        let report = self.node_reports.get(node_id)?;
+        let raw = report.get("_bom_report")?;
+        serde_json::from_value(raw.clone()).ok()
     }
 
     pub(super) fn reset_drawing_layout(&mut self) {
@@ -4477,13 +4823,15 @@ impl NodeCraftApp {
     }
 
     fn refresh_script_editor_diagnostics(&mut self) {
-        let Some((node_id, code)) =
-            self.script_editor.as_ref().map(|editor| (editor.node_id.clone(), editor.code.clone()))
+        let Some((node_id, language, code)) = self
+            .script_editor
+            .as_ref()
+            .map(|editor| (editor.node_id.clone(), editor.language.clone(), editor.code.clone()))
         else {
             self.script_editor_runtime_error = None;
             return;
         };
-        let diagnostics = self.script_diagnostics_for(&node_id, &code);
+        let diagnostics = self.script_diagnostics_for(&node_id, &language, &code);
         let runtime_error = self.node_error_messages.get(&node_id).cloned();
         if let Some(editor) = self.script_editor.as_mut() {
             editor.diagnostics = diagnostics;
@@ -4499,7 +4847,7 @@ impl NodeCraftApp {
             self.close_script_editor();
             return;
         }
-        let Some((display_name, _, committed_code)) = self
+        let Some((display_name, language, committed_code)) = self
             .session
             .as_ref()
             .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
@@ -4513,8 +4861,10 @@ impl NodeCraftApp {
             self.node_error_messages.get(&node_id) != self.script_editor_runtime_error.as_ref();
         if let Some(editor) = self.script_editor.as_mut() {
             let previous_code = editor.code.clone();
+            let previous_lang = editor.language.clone();
+            editor.set_language(&language);
             editor.sync_committed(&display_name, &committed_code);
-            if editor.code != previous_code {
+            if editor.code != previous_code || editor.language != previous_lang {
                 needs_diag_refresh = true;
             }
         }
@@ -5926,6 +6276,39 @@ impl NodeCraftApp {
         self.viewport.set_datums(datums, datum_widget_active);
     }
 
+    /// Body-space node IDs eligible for out-of-closure validation evaluation.
+    ///
+    /// Shared by `sync_selection_preview` and `evaluate_with_cache_policy` so
+    /// selecting an on-demand viewer node (`bom` / `drawing`) never disagrees
+    /// between the two and re-triggers evaluation every frame.
+    pub(super) fn desired_validation_nodes(&self, document: &GraphDocument) -> Vec<String> {
+        let active_viewer_id: Option<&str> = self
+            .bom_editor
+            .as_ref()
+            .map(|e| e.node_id.as_str())
+            .or_else(|| self.drawing_editor.as_ref().map(|e| e.node_id.as_str()));
+        let mut nodes: Vec<String> = self
+            .selected_nodes
+            .iter()
+            .filter(|id| {
+                let is_on_demand_viewer = document
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == **id)
+                    .is_some_and(|n| matches!(n.node_type.as_str(), "bom" | "drawing"));
+                !is_on_demand_viewer || active_viewer_id == Some(id.as_str())
+            })
+            .cloned()
+            .collect();
+        if let Some(viewer_id) = active_viewer_id
+            && !nodes.iter().any(|id| id == viewer_id)
+        {
+            nodes.push(viewer_id.to_owned());
+        }
+        nodes.sort();
+        nodes
+    }
+
     fn sync_selection_preview(&mut self) {
         self.sync_visible_datums();
         let mut changed = false;
@@ -5951,8 +6334,11 @@ impl NodeCraftApp {
             let closure = engine_bridge::target_for(document, evaluation_target.as_deref())
                 .map(|target| target_closure(document, &target))
                 .unwrap_or_default();
-            let mut selected: Vec<String> =
-                self.selected_nodes.iter().filter(|id| !closure.contains(*id)).cloned().collect();
+            let mut selected: Vec<String> = self
+                .desired_validation_nodes(document)
+                .into_iter()
+                .filter(|id| !closure.contains(id))
+                .collect();
             selected.sort();
             selected
         });
@@ -7359,7 +7745,11 @@ impl NodeCraftApp {
         let outputs = created_node
             .map(|n| nodecraft_engine::script_rhai::resolve_script_outputs(&n.values))
             .unwrap_or(seeded_outputs);
-        let diagnostics = self.script_diagnostics_for(&node_id, &initial_code);
+        let diagnostics = self.script_diagnostics_for(
+            &node_id,
+            nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE,
+            &initial_code,
+        );
 
         serde_json::json!({
             "ok": true,
@@ -7555,12 +7945,17 @@ impl NodeCraftApp {
             .map(|editor| editor.code.clone())
             .or_else(|| updated_node.map(|n| Self::script_node_fields(n).2))
             .unwrap_or(committed_code);
+        let active_language = updated_node
+            .map(|n| Self::script_node_fields(n).1)
+            .unwrap_or_else(|| nodecraft_node_contract::DEFAULT_SCRIPT_LANGUAGE.to_owned());
         let diagnostics = self
             .script_editor
             .as_ref()
             .filter(|editor| editor.node_id == resolved_id)
             .map(|editor| editor.diagnostics.clone())
-            .unwrap_or_else(|| self.script_diagnostics_for(&resolved_id, &active_code));
+            .unwrap_or_else(|| {
+                self.script_diagnostics_for(&resolved_id, &active_language, &active_code)
+            });
         let (caret, selection) = if let Some(editor) =
             self.script_editor.as_ref().filter(|editor| editor.node_id == resolved_id)
         {
@@ -8683,8 +9078,11 @@ impl NodeCraftApp {
         let tool_connect_source = self.tool_add_source.clone();
         self.sync_script_editor();
         self.sync_drawing_editor();
+        self.sync_bom_editor();
+        self.sync_animation_runtime();
         let script_editor_open = self.script_editor.is_some();
         let drawing_editor_open = self.drawing_editor.is_some();
+        let bom_editor_open = self.bom_editor.is_some();
         let mut editor_actions = Vec::new();
         let mut viewport_rect = workspace_rect;
         let mut editor_panel_rect = node_panel_rect;
@@ -8748,6 +9146,7 @@ impl NodeCraftApp {
             if !viewport_only
                 && !script_editor_open
                 && !drawing_editor_open
+                && !bom_editor_open
                 && let Some(session) = &self.session
             {
                 let hover_preview = self
@@ -8809,6 +9208,66 @@ impl NodeCraftApp {
                     self.node_editor.interact_panel_resize(ui, viewport_rect, editor_panel_rect);
                 });
             if let Some(output) = script_output {
+                if let Some(next_lang) = output.language_changed
+                    && let Some((node_id, current_code)) = self
+                        .script_editor
+                        .as_ref()
+                        .map(|editor| (editor.node_id.clone(), editor.code.clone()))
+                {
+                    let is_default_or_empty = current_code.trim().is_empty()
+                        || current_code == nodecraft_node_contract::DEFAULT_SCRIPT_CODE
+                        || current_code == nodecraft_engine::script_partdown::DEFAULT_PARTDOWN_CODE;
+                    let next_code = if is_default_or_empty {
+                        if next_lang == "partdown" {
+                            nodecraft_engine::script_partdown::DEFAULT_PARTDOWN_CODE.to_owned()
+                        } else {
+                            nodecraft_node_contract::DEFAULT_SCRIPT_CODE.to_owned()
+                        }
+                    } else {
+                        current_code
+                    };
+                    let mut commands = vec![
+                        Command::SetValue {
+                            node: node_id.clone(),
+                            field: "language".to_owned(),
+                            value: serde_json::Value::String(next_lang.clone()),
+                        },
+                        Command::SetValue {
+                            node: node_id.clone(),
+                            field: "code".to_owned(),
+                            value: serde_json::Value::String(next_code.clone()),
+                        },
+                    ];
+                    if let Some(session) = &self.session
+                        && let Some(node) =
+                            session.document().nodes.iter().find(|n| n.id == node_id)
+                    {
+                        let mut updated_values = node.values.clone();
+                        if let Some(obj) = updated_values.as_object_mut() {
+                            obj.insert(
+                                "language".to_owned(),
+                                serde_json::Value::String(next_lang.clone()),
+                            );
+                        }
+                        commands.extend(script_port_sync_commands(
+                            session.document(),
+                            &node_id,
+                            &next_code,
+                            &updated_values,
+                        ));
+                    }
+                    if self.apply_commands(&commands, Some(&format!("script-lang:{node_id}"))) {
+                        if let Some(editor) = self.script_editor.as_mut()
+                            && editor.node_id == node_id
+                        {
+                            editor.set_language(&next_lang);
+                            editor.code = next_code;
+                            editor.mark_committed();
+                        }
+                        self.evaluate();
+                    }
+                    self.refresh_script_editor_diagnostics();
+                }
                 if output.code_changed {
                     self.refresh_script_editor_diagnostics();
                 }
@@ -8924,8 +9383,109 @@ impl NodeCraftApp {
                     self.egui_ctx.request_repaint();
                 }
             }
+        } else if !viewport_only && bom_editor_open {
+            let theme = crate::theme::get();
+            let panel_rect = editor_panel_rect;
+            let backdrop = if node_only { None } else { node_backdrop };
+            let bom_node_id =
+                self.bom_editor.as_ref().map(|e| e.node_id.clone()).unwrap_or_default();
+            let bom_report = self.active_bom_report(&bom_node_id);
+            let mut bom_output = None;
+            egui::Area::new(egui::Id::new("bom-editor-panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(panel_rect.min)
+                .pivot(egui::Align2::LEFT_TOP)
+                .constrain(false)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(panel_rect.width());
+                    ui.set_height(panel_rect.height());
+                    if let Some((texture, uv)) = backdrop {
+                        ui_shape::image(&ui.painter(), texture, panel_rect, uv);
+                    } else {
+                        ui_shape::fill(&ui.painter(), panel_rect, theme.color(theme.blur_tint));
+                    }
+                    ui_shape::outline(
+                        &ui.painter(),
+                        panel_rect,
+                        egui::Stroke::new(1.0, theme.color(theme.border)),
+                    );
+                    let plans = self.viewport.plans();
+                    if let Some(editor) = self.bom_editor.as_mut() {
+                        bom_output = Some(crate::bom_editor::show_bom_editor(
+                            ui,
+                            panel_rect,
+                            editor,
+                            bom_report.as_ref(),
+                            plans,
+                        ));
+                    }
+                    self.node_editor.interact_panel_resize(ui, viewport_rect, editor_panel_rect);
+                });
+            self.show_breadcrumb(ui.ctx(), editor_panel_rect);
+            if let Some(output) = bom_output {
+                let now = ui.ctx().input(|i| i.time);
+                if output.selection_changed {
+                    self.viewport.set_selected_bodies(output.selected_body_indices);
+                    self.egui_ctx.request_repaint();
+                }
+                if let Some(report) = bom_report.as_ref() {
+                    if output.copy_csv {
+                        let csv = crate::bom_editor::format_bom_csv(report);
+                        ui.ctx().copy_text(csv);
+                        if let Some(editor) = self.bom_editor.as_mut() {
+                            editor.status_toast =
+                                Some(("Copied CSV to clipboard".to_owned(), now + 2.5));
+                        }
+                    }
+                    if output.copy_markdown {
+                        let md = crate::bom_editor::format_bom_markdown(report);
+                        ui.ctx().copy_text(md);
+                        if let Some(editor) = self.bom_editor.as_mut() {
+                            editor.status_toast =
+                                Some(("Copied Markdown to clipboard".to_owned(), now + 2.5));
+                        }
+                    }
+                    if output.export_csv {
+                        let csv = crate::bom_editor::format_bom_csv(report);
+                        self.start_dialog(
+                            ui.ctx(),
+                            DialogAction::SaveTextFile { content: csv, label: "BOM CSV" },
+                            FileDialogKind::SaveText {
+                                suggested_name: "bom.csv".to_owned(),
+                                filter_label: "CSV Bill of Materials",
+                                extension: "csv",
+                            },
+                        );
+                    }
+                    if output.export_json {
+                        let json = crate::bom_editor::format_bom_json(report);
+                        self.start_dialog(
+                            ui.ctx(),
+                            DialogAction::SaveTextFile { content: json, label: "BOM JSON" },
+                            FileDialogKind::SaveText {
+                                suggested_name: "bom.json".to_owned(),
+                                filter_label: "JSON Bill of Materials",
+                                extension: "json",
+                            },
+                        );
+                    }
+                }
+                if output.close_requested {
+                    self.close_bom_editor();
+                    self.egui_ctx.request_repaint();
+                }
+            }
         } else if !viewport_only {
             self.show_breadcrumb(ui.ctx(), editor_panel_rect);
+        }
+        if !node_only {
+            self.show_animation_transport(
+                ui.ctx(),
+                viewport_rect,
+                if viewport_only { None } else { Some(editor_panel_rect) },
+                inspector_rect,
+            );
         }
         self.sync_selection_preview();
         self.handle_gizmo_update(selected_node.as_ref());
@@ -9500,8 +10060,7 @@ impl NodeCraftApp {
                         }
                     }
                     if is_script
-                        && change.field == "code"
-                        && let Some(code_str) = change.value.as_str()
+                        && matches!(change.field.as_str(), "code" | "language")
                         && let Some(session) = &self.session
                     {
                         let current_values = session
@@ -9511,11 +10070,19 @@ impl NodeCraftApp {
                             .find(|n| n.id == node.id)
                             .map(|n| &n.values)
                             .unwrap_or(&node.values);
+                        let mut updated_values = current_values.clone();
+                        if let Some(obj) = updated_values.as_object_mut() {
+                            obj.insert(change.field.clone(), change.value.clone());
+                        }
+                        let code_str = updated_values
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
                         commands.extend(script_port_sync_commands(
                             session.document(),
                             &node.id,
                             code_str,
-                            current_values,
+                            &updated_values,
                         ));
                     }
                     if node.node_type == "look"
@@ -9712,6 +10279,118 @@ impl NodeCraftApp {
                         continue;
                     }
                     self.evaluate();
+                }
+                NodeEditorAction::ConnectWithConvert {
+                    from,
+                    to,
+                    input,
+                    out,
+                    target_type,
+                    swizzle,
+                } => {
+                    if let Some(session) = &self.session {
+                        let document = session.document();
+                        let from_node = document.nodes.iter().find(|n| n.id == from);
+                        let to_node = document.nodes.iter().find(|n| n.id == to);
+                        let (cx, cy) = match (from_node, to_node) {
+                            (Some(a), Some(b)) => ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5),
+                            (Some(a), None) => (a.x, a.y + 160.0),
+                            (None, Some(b)) => (b.x, b.y - 160.0),
+                            (None, None) => (0.0, 0.0),
+                        };
+                        let mut convert_id = "convert".to_owned();
+                        let mut suffix = 2usize;
+                        while document.nodes.iter().any(|n| n.id == convert_id) {
+                            convert_id = format!("convert_{suffix}");
+                            suffix += 1;
+                        }
+                        let convert_node = nodecraft_session::GraphNode {
+                            id: convert_id.clone(),
+                            node_type: "convert".to_owned(),
+                            values: serde_json::json!({
+                                "targetType": target_type,
+                                "swizzle": swizzle,
+                            }),
+                            expressions: std::collections::BTreeMap::new(),
+                            suppressed: false,
+                            x: cx,
+                            y: cy,
+                        };
+                        let commands = vec![
+                            Command::AddNode { node: convert_node },
+                            Command::Connect {
+                                from,
+                                to: convert_id.clone(),
+                                input: "value".to_owned(),
+                                out,
+                            },
+                            Command::Connect {
+                                from: convert_id.clone(),
+                                to,
+                                input,
+                                out: "value".to_owned(),
+                            },
+                        ];
+                        if self.apply_commands(&commands, Some("connect-with-convert")) {
+                            self.selected_nodes.clear();
+                            self.selected_nodes.insert(convert_id);
+                            self.status = format!(
+                                "Inserted Convert ({} -> {})",
+                                swizzle.to_ascii_uppercase(),
+                                target_type.to_ascii_uppercase()
+                            );
+                            self.evaluate();
+                        }
+                    }
+                }
+                NodeEditorAction::ConnectWithFrame { from, to, input, out } => {
+                    if let Some(session) = &self.session {
+                        let document = session.document();
+                        let from_node = document.nodes.iter().find(|n| n.id == from);
+                        let to_node = document.nodes.iter().find(|n| n.id == to);
+                        let (cx, cy) = match (from_node, to_node) {
+                            (Some(a), Some(b)) => ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5),
+                            (Some(a), None) => (a.x, a.y + 160.0),
+                            (None, Some(b)) => (b.x, b.y - 160.0),
+                            (None, None) => (0.0, 0.0),
+                        };
+                        let mut frame_id = "frame".to_owned();
+                        let mut suffix = 2usize;
+                        while document.nodes.iter().any(|n| n.id == frame_id) {
+                            frame_id = format!("frame_{suffix}");
+                            suffix += 1;
+                        }
+                        let frame_node = nodecraft_session::GraphNode {
+                            id: frame_id.clone(),
+                            node_type: "frame".to_owned(),
+                            values: serde_json::json!({ "mode": "top" }),
+                            expressions: std::collections::BTreeMap::new(),
+                            suppressed: false,
+                            x: cx,
+                            y: cy,
+                        };
+                        let commands = vec![
+                            Command::AddNode { node: frame_node },
+                            Command::Connect {
+                                from,
+                                to: frame_id.clone(),
+                                input: "shape".to_owned(),
+                                out,
+                            },
+                            Command::Connect {
+                                from: frame_id.clone(),
+                                to,
+                                input,
+                                out: "plane".to_owned(),
+                            },
+                        ];
+                        if self.apply_commands(&commands, Some("connect-with-frame")) {
+                            self.selected_nodes.clear();
+                            self.selected_nodes.insert(frame_id);
+                            self.status = "Inserted Coordinate Frame".to_owned();
+                            self.evaluate();
+                        }
+                    }
                 }
                 NodeEditorAction::InsertNodeOnCable { node, connection, input, out } => {
                     if let Some(session) = &self.session {
@@ -10020,7 +10699,7 @@ impl NodeCraftApp {
         }
         if self.drawing_editor.is_some() {
             self.show_drawing_tool_dock(ui.ctx(), workspace_rect);
-        } else if self.script_editor.is_none() {
+        } else if self.script_editor.is_none() && self.bom_editor.is_none() {
             self.show_tool_dock(ui.ctx(), workspace_rect, tool_connect_source);
         }
         self.show_debug_window(ui.ctx());
@@ -12551,6 +13230,47 @@ mod tests {
     }
 
     #[test]
+    fn selecting_disconnected_drawing_node_does_not_oscillate_validation_selection() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let mut document = GraphDocument::new("copied-drawing");
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "box1".to_owned(),
+            node_type: "box".to_owned(),
+            values: json!({ "width": 10.0, "depth": 10.0, "height": 10.0 }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "d_copy".to_owned(),
+            node_type: "drawing".to_owned(),
+            values: json!({ "views": "ortho4", "scale": 1.0 }),
+            suppressed: false,
+            x: 200.0,
+            y: 0.0,
+        });
+        app.open_session(Session::new(document), None, "copied-drawing".to_owned());
+        app.selected_nodes.insert("d_copy".to_owned());
+
+        // sync_selection_preview and evaluate must agree on validation_selection
+        // so selecting a disconnected drawing/bom node never re-triggers eval.
+        app.evaluate();
+        assert_eq!(app.validation_selection, Some(Vec::new()));
+        let gen_before = app.proof_generation;
+        app.sync_selection_preview();
+        assert_eq!(app.validation_selection, Some(Vec::new()));
+        assert_eq!(
+            app.proof_generation, gen_before,
+            "sync_selection_preview must not re-trigger evaluation for a selected drawing node"
+        );
+    }
+
+    #[test]
     fn double_click_activation_routes_script_to_edit_script() {
         assert_eq!(node_activation("script"), NodeActivation::EditScript);
 
@@ -13371,6 +14091,49 @@ mod tests {
             top_at_breadcrumb,
             Some(breadcrumb_id),
             "breadcrumb must remain above the node canvas after clicking the canvas (canvas={canvas_id:?})",
+        );
+    }
+
+    #[test]
+    fn tool_dock_menu_renders_above_breadcrumb() {
+        assert!(POPUP_MENU_LAYER_ORDER > BREADCRUMB_LAYER_ORDER);
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 560.0));
+        let workspace = egui::Rect::from_min_size(egui::pos2(0.0, 32.0), egui::vec2(1280.0, 528.0));
+        let panel = app.node_editor.panel_rect(workspace);
+        app.open_tool_menu(tool_dock::ToolSection::Modify, false);
+
+        let menu_id =
+            egui::LayerId::new(POPUP_MENU_LAYER_ORDER, egui::Id::new("node-tool-dock-menu"));
+        let breadcrumb_id =
+            egui::LayerId::new(BREADCRUMB_LAYER_ORDER, egui::Id::new("node-editor-breadcrumb"));
+
+        let mut run_frame = || {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                app.show_tool_dock(ui.ctx(), workspace, None);
+                app.show_breadcrumb(ui.ctx(), panel);
+            });
+            out.textures_delta.clear();
+        };
+        run_frame();
+        run_frame();
+
+        let menu_rect = app.tool_menu_rect.expect("Modify tool menu must be open");
+        let breadcrumb_rect =
+            egui::Rect::from_min_size(panel.min + egui::vec2(16.0, 7.0), egui::vec2(220.0, 22.0));
+        let overlap = menu_rect.intersect(breadcrumb_rect);
+        assert!(
+            overlap.is_positive(),
+            "expected Modify menu ({menu_rect:?}) to overlap breadcrumb ({breadcrumb_rect:?}) on a compact workspace"
+        );
+        let top_at_overlap = ctx.layer_id_at(overlap.center());
+        assert_eq!(
+            top_at_overlap,
+            Some(menu_id),
+            "tool dock menu must paint above the breadcrumb bar (breadcrumb={breadcrumb_id:?})",
         );
     }
 

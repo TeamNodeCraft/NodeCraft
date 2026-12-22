@@ -25,6 +25,7 @@ pub enum FileDialogKind {
     SaveImportCopy { suggested_name: String },
     SaveProfilerTrace { suggested_name: String },
     SaveSvg { suggested_name: String },
+    SaveText { suggested_name: String, filter_label: &'static str, extension: &'static str },
     ChooseDirectory,
 }
 
@@ -79,10 +80,70 @@ fn show(kind: FileDialogKind) -> FileDialogResult {
             .set_file_name(suggested_name)
             .save_file(),
         FileDialogKind::OpenStepFile => rfd::FileDialog::new()
-            .add_filter("CAD model", &["step", "stp", "igs", "iges", "fcstd", "3dm"])
+            .add_filter(
+                "CAD model",
+                &[
+                    "step",
+                    "stp",
+                    "igs",
+                    "iges",
+                    "fcstd",
+                    "3dm",
+                    "sldprt",
+                    "sldasm",
+                    "f3d",
+                    "x_t",
+                    "x_b",
+                    "sat",
+                    "ipt",
+                    "iam",
+                    "par",
+                    "psm",
+                    "prt",
+                    "catpart",
+                    "catproduct",
+                    "sc",
+                    "solidcraft",
+                    "usd",
+                    "usda",
+                    "usdc",
+                    "usdz",
+                    "pvz",
+                ],
+            )
             .pick_file(),
         FileDialogKind::SaveImportCopy { suggested_name } => rfd::FileDialog::new()
-            .add_filter("CAD model", &["step", "stp", "igs", "iges", "fcstd", "3dm"])
+            .add_filter(
+                "CAD model",
+                &[
+                    "step",
+                    "stp",
+                    "igs",
+                    "iges",
+                    "fcstd",
+                    "3dm",
+                    "sldprt",
+                    "sldasm",
+                    "f3d",
+                    "x_t",
+                    "x_b",
+                    "sat",
+                    "ipt",
+                    "iam",
+                    "par",
+                    "psm",
+                    "prt",
+                    "catpart",
+                    "catproduct",
+                    "sc",
+                    "solidcraft",
+                    "usd",
+                    "usda",
+                    "usdc",
+                    "usdz",
+                    "pvz",
+                ],
+            )
             .set_file_name(suggested_name)
             .save_file(),
         FileDialogKind::SaveProfilerTrace { suggested_name } => rfd::FileDialog::new()
@@ -93,6 +154,12 @@ fn show(kind: FileDialogKind) -> FileDialogResult {
             .add_filter("SVG engineering drawing", &["svg"])
             .set_file_name(suggested_name)
             .save_file(),
+        FileDialogKind::SaveText { suggested_name, filter_label, extension } => {
+            rfd::FileDialog::new()
+                .add_filter(filter_label, &[extension])
+                .set_file_name(suggested_name)
+                .save_file()
+        }
         FileDialogKind::ChooseDirectory => rfd::FileDialog::new().pick_folder(),
     };
     match path {

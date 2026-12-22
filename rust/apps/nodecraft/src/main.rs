@@ -8,7 +8,9 @@
 //! requests and displays the resulting mesh.
 
 mod adapter;
+mod animation;
 mod app;
+mod bom_editor;
 mod control_server;
 mod crash_report;
 mod drawing_editor;
@@ -36,6 +38,7 @@ mod gpu_ssao;
 mod gpu_viewport;
 mod hover;
 mod plan_math;
+mod rich_tooltip;
 mod sketch_gui;
 mod source_service;
 mod theme;

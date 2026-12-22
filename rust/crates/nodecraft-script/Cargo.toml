@@ -1,0 +1,32 @@
+[package]
+name = "nodecraft-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sandboxed Rhai and PartDown 2 scripting runtimes backed by ScxHost / SolidCore"
+
+[lib]
+name = "nodecraft_script"
+path = "src/lib.rs"
+
+[dependencies]
+nodecraft-data = { path = "../nodecraft-data" }
+nodecraft-exact = { path = "../nodecraft-exact" }
+nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
+nodecraft-node-contract = { path = "../nodecraft-node-contract" }
+nodecraft-partdown = { path = "../nodecraft-partdown" }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+rhai = { workspace = true }
+scx-blend = { workspace = true }
+scx-boolean = { workspace = true }
+scx-brep = { workspace = true }
+scx-curve = { workspace = true }
+scx-make = { workspace = true }
+scx-num = { workspace = true }
+scx-offset = { workspace = true }
+scx-planar = { workspace = true }
+scx-profile = { workspace = true }
+scx-surface = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"

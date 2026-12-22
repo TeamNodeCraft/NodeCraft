@@ -544,6 +544,143 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true,
         true
     ),
+    descriptor!("parametric_surface", NO_PORTS, ValueKind::Geometry, true, true),
+    descriptor!(
+        "network_surface",
+        &[
+            PortSpec { name: "u_curves", kind: ValueKind::Sketch, required: true },
+            PortSpec { name: "v_curves", kind: ValueKind::Sketch, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "surface_extrude",
+        &[PortSpec { name: "profile", kind: ValueKind::Sketch, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "surface_revolve",
+        &[
+            PortSpec { name: "profile", kind: ValueKind::Sketch, required: true },
+            PortSpec { name: "axis", kind: ValueKind::Axis, required: false },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "surface_sweep",
+        &[
+            PortSpec { name: "profile", kind: ValueKind::Sketch, required: true },
+            PortSpec { name: "path", kind: ValueKind::Sketch, required: true },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "surface_trim",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "tool", kind: ValueKind::Any, required: true },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "surface_untrim",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "surface_extend",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "delete_face",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "replace_face",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "surface", kind: ValueKind::Any, required: true },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "variable_fillet",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "intersection_curve",
+        &[
+            PortSpec { name: "a", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "b", kind: ValueKind::Geometry, required: true },
+        ],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "extract_curve",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "blend_curve",
+        &[
+            PortSpec { name: "a", kind: ValueKind::Sketch, required: true },
+            PortSpec { name: "b", kind: ValueKind::Sketch, required: true },
+        ],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "text_3d",
+        &[PortSpec { name: "plane", kind: ValueKind::Plane, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "wrap_surface",
+        &[
+            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "profile", kind: ValueKind::Sketch, required: true },
+        ],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "thread",
+        &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
     descriptor!(
         "bom",
         &[PortSpec { name: "shape", kind: ValueKind::Geometry, required: true }],
@@ -597,8 +734,24 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!("group", GEOMETRY, ValueKind::Geometry, true, true),
     descriptor!("groupinput", NO_PORTS, ValueKind::Geometry, true, true),
     descriptor!("groupoutput", GEOMETRY, ValueKind::Geometry, true, true),
-    descriptor!("time", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!("time", NO_PORTS, ValueKind::Empty, true, true),
+    descriptor!("wave", NO_PORTS, ValueKind::Empty, true, true),
+    descriptor!("keyframe", NO_PORTS, ValueKind::Empty, true, true),
     descriptor!("sceneTransform", GEOMETRY, ValueKind::Geometry, true, true),
+    NodeDescriptor {
+        node_type: "animjoint",
+        inputs: &[
+            PortSpec { name: "parent", kind: ValueKind::Geometry, required: false },
+            PortSpec { name: "child", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "parentFrame", kind: ValueKind::Plane, required: false },
+            PortSpec { name: "childFrame", kind: ValueKind::Plane, required: false },
+        ],
+        output: ValueKind::Geometry,
+        exact: true,
+        mesh: true,
+        preview_input: Some("child"),
+        preview_requires_value: None,
+    },
     descriptor!(
         "script",
         &[PortSpec { name: "shape", kind: ValueKind::Any, required: false }],
@@ -607,6 +760,7 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true
     ),
     descriptor!("vector", NO_PORTS, ValueKind::Empty, true, true),
+    descriptor!("convert", NO_PORTS, ValueKind::Empty, true, true),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1902,6 +2056,276 @@ const VECTOR_FIELDS: &[NodeFieldSpec] = &[
     field_unitless("t", "Factor / t", 0.5, None, None, 0.05),
 ];
 
+const CONVERT_TARGET_CHOICES: &[(&str, &str)] =
+    &[("float", "Float"), ("int", "Int"), ("xy", "XY"), ("xyz", "XYZ"), ("xyzw", "XYZW")];
+
+const CONVERT_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("targetType", "Target Type", "float", CONVERT_TARGET_CHOICES),
+    NodeFieldSpec {
+        key: "swizzle",
+        label: "Swizzle",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text("x"),
+    },
+];
+
+const ANIM_LOOP_CHOICES: &[(&str, &str)] =
+    &[("loop", "Loop"), ("pingpong", "Ping-Pong"), ("once", "Once")];
+
+const TIME_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("duration", "Duration (s)", 5.0, Some(0.1), Some(3600.0), 0.5),
+    field_unitless("fps", "FPS", 60.0, Some(1.0), Some(240.0), 1.0),
+    field_unitless("speed", "Speed", 1.0, Some(-10.0), Some(10.0), 0.1),
+    field_choice("loopMode", "Loop Mode", "loop", ANIM_LOOP_CHOICES),
+    field_unitless("offset", "Offset (s)", 0.0, None, None, 0.1),
+];
+
+const WAVEFORM_CHOICES: &[(&str, &str)] = &[
+    ("sine", "Sine"),
+    ("cosine", "Cosine"),
+    ("triangle", "Triangle"),
+    ("sawtooth", "Sawtooth"),
+    ("square", "Square"),
+    ("smoothstep", "Smoothstep"),
+];
+
+const WAVE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("waveform", "Waveform", "sine", WAVEFORM_CHOICES),
+    field_unitless("frequency", "Frequency (Hz)", 0.5, Some(0.0), Some(60.0), 0.05),
+    field_unitless("amplitude", "Amplitude", 30.0, None, None, 1.0),
+    field_angle("phase", "Phase°", 0.0, Some(-360.0), Some(360.0), 5.0),
+    field_unitless("offset", "Offset", 0.0, None, None, 1.0),
+];
+
+const KEYFRAME_EASING_CHOICES: &[(&str, &str)] = &[
+    ("smoothstep", "Smoothstep"),
+    ("linear", "Linear"),
+    ("ease_in", "Ease In"),
+    ("ease_out", "Ease Out"),
+    ("step", "Step"),
+];
+
+const KEYFRAME_LOOP_CHOICES: &[(&str, &str)] =
+    &[("loop", "Loop"), ("pingpong", "Ping-Pong"), ("clamp", "Clamp")];
+
+const KEYFRAME_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "keyframes",
+        label: "Keys (t:val)",
+        default: FieldDefault::Text("0:0, 1.5:45, 3.0:-45, 5.0:0"),
+        kind: FieldKind::Text,
+    },
+    field_choice("easing", "Easing", "smoothstep", KEYFRAME_EASING_CHOICES),
+    field_choice("loopMode", "Loop Mode", "loop", KEYFRAME_LOOP_CHOICES),
+];
+
+const DRIVE_CHANNEL_CHOICES: &[(&str, &str)] = &[
+    ("rz", "Rotate Z"),
+    ("rx", "Rotate X"),
+    ("ry", "Rotate Y"),
+    ("tx", "Move X"),
+    ("ty", "Move Y"),
+    ("tz", "Move Z"),
+    ("none", "None"),
+];
+
+const SCENE_TRANSFORM_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("driveChannel", "Drive Channel", "rz", DRIVE_CHANNEL_CHOICES),
+    field_number("tx", "Move X", 0.0, None, None, 1.0),
+    field_number("ty", "Move Y", 0.0, None, None, 1.0),
+    field_number("tz", "Move Z", 0.0, None, None, 1.0),
+    field_angle("rx", "Rotate X", 0.0, Some(-3600.0), Some(3600.0), 1.0),
+    field_angle("ry", "Rotate Y", 0.0, Some(-3600.0), Some(3600.0), 1.0),
+    field_angle("rz", "Rotate Z", 0.0, Some(-3600.0), Some(3600.0), 1.0),
+    field_number("pivotX", "Pivot X", 0.0, None, None, 1.0),
+    field_number("pivotY", "Pivot Y", 0.0, None, None, 1.0),
+    field_number("pivotZ", "Pivot Z", 0.0, None, None, 1.0),
+];
+
+const ANIM_JOINT_KIND_CHOICES: &[(&str, &str)] =
+    &[("revolute", "Revolute"), ("prismatic", "Prismatic")];
+
+const ANIM_JOINT_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("kind", "Joint Type", "revolute", ANIM_JOINT_KIND_CHOICES),
+    field_angle("angle", "Base Angle°", 0.0, Some(-3600.0), Some(3600.0), 1.0),
+    field_number("travel", "Base Travel", 0.0, Some(-10000.0), Some(10000.0), 1.0),
+    field_unitless("minLimit", "Min Limit", -180.0, None, None, 5.0),
+    field_unitless("maxLimit", "Max Limit", 180.0, None, None, 5.0),
+];
+
+const PARAMETRIC_SURFACE_MODES: &[(&str, &str)] =
+    &[("preset", "Preset"), ("equation", "Equation"), ("grid", "Point Grid")];
+
+const PARAMETRIC_SURFACE_PRESETS: &[(&str, &str)] = &[
+    ("wave", "Wave"),
+    ("saddle", "Saddle"),
+    ("dome", "Dome"),
+    ("torus", "Torus"),
+    ("mobius", "Möbius"),
+    ("hyperboloid", "Hyperboloid"),
+];
+
+const PARAMETRIC_SURFACE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "preset", PARAMETRIC_SURFACE_MODES),
+    field_choice("preset", "Preset", "wave", PARAMETRIC_SURFACE_PRESETS),
+    NodeFieldSpec {
+        key: "xExpr",
+        label: "X(u, v)",
+        default: FieldDefault::Text("(u - 0.5) * 80"),
+        kind: FieldKind::Text,
+    },
+    NodeFieldSpec {
+        key: "yExpr",
+        label: "Y(u, v)",
+        default: FieldDefault::Text("(v - 0.5) * 80"),
+        kind: FieldKind::Text,
+    },
+    NodeFieldSpec {
+        key: "zExpr",
+        label: "Z(u, v)",
+        default: FieldDefault::Text("sin(u * tau) * cos(v * tau) * 15"),
+        kind: FieldKind::Text,
+    },
+    field_unitless("uMin", "U Min", 0.0, None, None, 0.1),
+    field_unitless("uMax", "U Max", 1.0, None, None, 0.1),
+    field_unitless("vMin", "V Min", 0.0, None, None, 0.1),
+    field_unitless("vMax", "V Max", 1.0, None, None, 0.1),
+    field_unitless("uSamples", "U Samples", 12.0, Some(2.0), Some(128.0), 1.0),
+    field_unitless("vSamples", "V Samples", 12.0, Some(2.0), Some(128.0), 1.0),
+    field_number("amplitude", "Amplitude", 15.0, Some(-500.0), Some(500.0), 1.0),
+    field_number("width", "Width", 80.0, Some(1.0), Some(5000.0), 5.0),
+    field_number("depth", "Depth", 80.0, Some(1.0), Some(5000.0), 5.0),
+    field_number("thickness", "Thickness", 0.0, Some(0.0), Some(500.0), 0.5),
+];
+
+const SURFACE_CONTINUITY_CHOICES: &[(&str, &str)] =
+    &[("g0", "G0 Position"), ("g1", "G1 Tangent"), ("g2", "G2 Curvature")];
+
+const NETWORK_SURFACE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("continuity", "Continuity", "g1", SURFACE_CONTINUITY_CHOICES),
+    field_number("thickness", "Thickness", 0.0, Some(0.0), Some(500.0), 0.5),
+    field_unitless("uSamples", "U Samples", 16.0, Some(4.0), Some(128.0), 1.0),
+    field_unitless("vSamples", "V Samples", 16.0, Some(4.0), Some(128.0), 1.0),
+];
+
+const SURFACE_EXTRUDE_FIELDS: &[NodeFieldSpec] = &[
+    field_number("distance", "Distance", 30.0, Some(-5000.0), Some(5000.0), 1.0),
+    field_unitless("dx", "Dir X", 0.0, Some(-1.0), Some(1.0), 0.1),
+    field_unitless("dy", "Dir Y", 0.0, Some(-1.0), Some(1.0), 0.1),
+    field_unitless("dz", "Dir Z", 1.0, Some(-1.0), Some(1.0), 0.1),
+    field_switch("symmetric", "Symmetric", false),
+];
+
+const SURFACE_AXIS_CHOICES: &[(&str, &str)] = &[("x", "X Axis"), ("y", "Y Axis"), ("z", "Z Axis")];
+
+const SURFACE_REVOLVE_FIELDS: &[NodeFieldSpec] = &[
+    field_angle("angle", "Angle°", 360.0, Some(1.0), Some(360.0), 5.0),
+    field_choice("axis", "Axis", "y", SURFACE_AXIS_CHOICES),
+    field_number("originX", "Origin X", 0.0, None, None, 1.0),
+    field_number("originY", "Origin Y", 0.0, None, None, 1.0),
+    field_number("originZ", "Origin Z", 0.0, None, None, 1.0),
+];
+
+const SURFACE_SWEEP_FIELDS: &[NodeFieldSpec] = &[
+    field_angle("twist", "Twist°", 0.0, Some(-1440.0), Some(1440.0), 5.0),
+    field_unitless("scale", "End Scale", 1.0, Some(0.05), Some(20.0), 0.1),
+];
+
+const SURFACE_TRIM_KEEP_CHOICES: &[(&str, &str)] =
+    &[("inside", "Inside"), ("outside", "Outside"), ("both", "Both")];
+
+const SURFACE_TRIM_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("keep", "Keep", "inside", SURFACE_TRIM_KEEP_CHOICES),
+    field_switch("flip", "Flip", false),
+];
+
+const SURFACE_UNTRIM_FIELDS: &[NodeFieldSpec] = &[];
+
+const SURFACE_EXTEND_MODES: &[(&str, &str)] = &[("linear", "Linear"), ("smooth", "Smooth")];
+
+const SURFACE_EXTEND_FIELDS: &[NodeFieldSpec] = &[
+    field_number("distance", "Distance", 10.0, Some(0.1), Some(5000.0), 1.0),
+    field_choice("mode", "Mode", "linear", SURFACE_EXTEND_MODES),
+];
+
+const DELETE_FACE_FIELDS: &[NodeFieldSpec] = &[field_switch("heal", "Heal / Cap", false)];
+
+const REPLACE_FACE_FIELDS: &[NodeFieldSpec] = &[field_switch("flip", "Flip Normal", false)];
+
+const FILLET_CONTINUITY_CHOICES: &[(&str, &str)] = &[("g1", "G1 Circular"), ("g2", "G2 Smooth")];
+const VARIABLE_FILLET_MODES: &[(&str, &str)] =
+    &[("variable", "Variable Radius"), ("chordal", "Chordal Width"), ("face", "Face-to-Face")];
+
+const VARIABLE_FILLET_FIELDS: &[NodeFieldSpec] = &[
+    field_number("startRadius", "Start Radius", 2.0, Some(0.05), Some(500.0), 0.25),
+    field_number("endRadius", "End Radius", 6.0, Some(0.05), Some(500.0), 0.25),
+    field_number("midRadius", "Mid Radius", 0.0, Some(0.0), Some(500.0), 0.25),
+    field_choice("continuity", "Continuity", "g1", FILLET_CONTINUITY_CHOICES),
+    field_choice("mode", "Mode", "variable", VARIABLE_FILLET_MODES),
+];
+
+const INTERSECTION_CURVE_FIELDS: &[NodeFieldSpec] = &[];
+
+const EXTRACT_CURVE_MODES: &[(&str, &str)] =
+    &[("edges", "B-Rep Edges"), ("iso_u", "Isocurve U"), ("iso_v", "Isocurve V")];
+
+const EXTRACT_CURVE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "edges", EXTRACT_CURVE_MODES),
+    field_unitless("param", "UV Param", 0.5, Some(0.0), Some(1.0), 0.05),
+    field_unitless("faceIndex", "Face Index", 0.0, Some(0.0), Some(10000.0), 1.0),
+];
+
+const BLEND_CURVE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("continuity", "Continuity", "g1", FILLET_CONTINUITY_CHOICES),
+    field_unitless("tension", "Tension", 1.0, Some(0.05), Some(10.0), 0.1),
+    field_switch("flipA", "Flip A", false),
+    field_switch("flipB", "Flip B", false),
+    field_unitless("samples", "Samples", 24.0, Some(4.0), Some(256.0), 2.0),
+];
+
+const TEXT_ALIGN_CHOICES: &[(&str, &str)] =
+    &[("left", "Left"), ("center", "Center"), ("right", "Right")];
+
+const TEXT_3D_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "text",
+        label: "Text",
+        default: FieldDefault::Text("NODECRAFT"),
+        kind: FieldKind::Text,
+    },
+    field_number("height", "Height", 12.0, Some(0.5), Some(1000.0), 1.0),
+    field_unitless("spacing", "Spacing", 1.15, Some(0.5), Some(5.0), 0.05),
+    field_number("strokeWidth", "Stroke Width", 1.6, Some(0.1), Some(100.0), 0.2),
+    field_number("depth", "Depth", 2.0, Some(0.0), Some(500.0), 0.5),
+    field_choice("align", "Align", "left", TEXT_ALIGN_CHOICES),
+];
+
+const WRAP_MODES: &[(&str, &str)] =
+    &[("emboss", "Emboss"), ("deboss", "Deboss"), ("scribe", "Scribe Curve")];
+
+const WRAP_SURFACE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "emboss", WRAP_MODES),
+    field_number("depth", "Depth", 1.5, Some(0.05), Some(200.0), 0.25),
+    field_unitless("uOffset", "U Offset", 0.0, None, None, 0.5),
+    field_unitless("vOffset", "V Offset", 0.0, None, None, 0.5),
+    field_unitless("scale", "Scale", 1.0, Some(0.05), Some(20.0), 0.1),
+];
+
+const THREAD_STANDARD_CHOICES: &[(&str, &str)] =
+    &[("iso_metric", "ISO Metric"), ("unc", "UNC"), ("custom", "Custom")];
+const THREAD_MODE_CHOICES: &[(&str, &str)] = &[("modeled", "Modeled 3D"), ("cosmetic", "Cosmetic")];
+
+const THREAD_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("standard", "Standard", "iso_metric", THREAD_STANDARD_CHOICES),
+    field_number("diameter", "Diameter", 10.0, Some(1.0), Some(500.0), 0.5),
+    field_number("pitch", "Pitch", 1.5, Some(0.2), Some(50.0), 0.1),
+    field_number("length", "Length", 20.0, Some(1.0), Some(1000.0), 1.0),
+    field_switch("internal", "Internal", false),
+    field_choice("mode", "Mode", "modeled", THREAD_MODE_CHOICES),
+    field_unitless("starts", "Starts", 1.0, Some(1.0), Some(8.0), 1.0),
+    field_switch("leftHand", "Left-Hand", false),
+];
+
 const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("translate", TRANSLATE_FIELDS),
     ("scale", SCALE_FIELDS),
@@ -1960,6 +2384,23 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("cableroute", CABLE_ROUTE_FIELDS),
     ("projectcurve", PROJECT_CURVE_FIELDS),
     ("patch", PATCH_FIELDS),
+    ("parametric_surface", PARAMETRIC_SURFACE_FIELDS),
+    ("network_surface", NETWORK_SURFACE_FIELDS),
+    ("surface_extrude", SURFACE_EXTRUDE_FIELDS),
+    ("surface_revolve", SURFACE_REVOLVE_FIELDS),
+    ("surface_sweep", SURFACE_SWEEP_FIELDS),
+    ("surface_trim", SURFACE_TRIM_FIELDS),
+    ("surface_untrim", SURFACE_UNTRIM_FIELDS),
+    ("surface_extend", SURFACE_EXTEND_FIELDS),
+    ("delete_face", DELETE_FACE_FIELDS),
+    ("replace_face", REPLACE_FACE_FIELDS),
+    ("variable_fillet", VARIABLE_FILLET_FIELDS),
+    ("intersection_curve", INTERSECTION_CURVE_FIELDS),
+    ("extract_curve", EXTRACT_CURVE_FIELDS),
+    ("blend_curve", BLEND_CURVE_FIELDS),
+    ("text_3d", TEXT_3D_FIELDS),
+    ("wrap_surface", WRAP_SURFACE_FIELDS),
+    ("thread", THREAD_FIELDS),
     ("bom", BOM_FIELDS),
     ("drawing", DRAWING_FIELDS),
     ("ik", IK_FIELDS),
@@ -1977,6 +2418,12 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("listcombine", LIST_COMBINE_FIELDS),
     ("listdispatch", LIST_DISPATCH_FIELDS),
     ("vector", VECTOR_FIELDS),
+    ("convert", CONVERT_FIELDS),
+    ("time", TIME_FIELDS),
+    ("wave", WAVE_FIELDS),
+    ("keyframe", KEYFRAME_FIELDS),
+    ("sceneTransform", SCENE_TRANSFORM_FIELDS),
+    ("animjoint", ANIM_JOINT_FIELDS),
 ];
 
 /// Neutral field metadata for node types with static inspector fields.
@@ -2211,6 +2658,11 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
         "fabrication" => &["mode", "toolRadius", "fingerCount"],
         "weld" => &["leg1", "leg2", "crown"],
         "dfmcnc" => &["minToolRadius", "minWall"],
+        "time" => &["duration", "speed", "loopMode"],
+        "wave" => &["waveform", "frequency", "amplitude"],
+        "keyframe" => &["keyframes", "easing", "loopMode"],
+        "sceneTransform" => &["driveChannel", "rz", "tz"],
+        "animjoint" => &["kind", "angle", "travel"],
         _ => &[],
     }
 }
@@ -2603,6 +3055,11 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "part",
     "clearance",
     "joint",
+    "time",
+    "wave",
+    "keyframe",
+    "sceneTransform",
+    "animjoint",
     "curvepattern",
     "pointpattern",
     "offsetsolid",
@@ -2620,6 +3077,23 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "cableroute",
     "projectcurve",
     "patch",
+    "parametric_surface",
+    "network_surface",
+    "surface_extrude",
+    "surface_revolve",
+    "surface_sweep",
+    "surface_trim",
+    "surface_untrim",
+    "surface_extend",
+    "delete_face",
+    "replace_face",
+    "variable_fillet",
+    "intersection_curve",
+    "extract_curve",
+    "blend_curve",
+    "text_3d",
+    "wrap_surface",
+    "thread",
     "bom",
     "drawing",
     "spline",
@@ -2740,6 +3214,7 @@ pub fn is_data_node(node_type: &str) -> bool {
             | "listcombine"
             | "listdispatch"
             | "vector"
+            | "convert"
             | "ik"
     )
 }
@@ -2747,17 +3222,17 @@ pub fn is_data_node(node_type: &str) -> bool {
 /// Whether `node_type` opts into the 3D viewport breakpoint (eye) control.
 #[must_use]
 pub fn supports_viewer_breakpoint(node_type: &str) -> bool {
-    !is_data_node(node_type)
+    !is_data_node(node_type) && !matches!(node_type, "bom" | "drawing")
 }
 
 /// Whether `node_type` opts into the suppress / bypass (power) control.
 ///
 /// Dataflow transforms and `math` support bypass (passing their primary input
 /// through unchanged); pure data generators (`parameters`, `valuelist`, `range`,
-/// `populate`) do not.
+/// `populate`) and on-demand inspection viewers (`bom`, `drawing`) do not.
 #[must_use]
 pub fn supports_suppress(node_type: &str) -> bool {
-    !matches!(node_type, "parameters" | "valuelist" | "range" | "populate")
+    !matches!(node_type, "parameters" | "valuelist" | "range" | "populate" | "bom" | "drawing")
 }
 
 /// Parse `values[field]` (`"inputs"` or `"outputs"`) into deduplicated,
@@ -2891,6 +3366,31 @@ const SELECTION_SPECS: &[SelectionSpec] = &[
         field: "edges",
         kind: SelectionKind::Edge,
         ui: Some(EDGE_SELECTION_UI),
+    },
+    SelectionSpec {
+        node_type: "variable_fillet",
+        field: "edges",
+        kind: SelectionKind::Edge,
+        ui: Some(EDGE_SELECTION_UI),
+    },
+    SelectionSpec {
+        node_type: "surface_extend",
+        field: "edges",
+        kind: SelectionKind::Edge,
+        ui: Some(EDGE_SELECTION_UI),
+    },
+    SelectionSpec {
+        node_type: "surface_untrim",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: None,
+    },
+    SelectionSpec { node_type: "delete_face", field: "faces", kind: SelectionKind::Face, ui: None },
+    SelectionSpec {
+        node_type: "replace_face",
+        field: "faces",
+        kind: SelectionKind::Face,
+        ui: None,
     },
     SelectionSpec {
         node_type: "weld",
@@ -3046,6 +3546,24 @@ impl std::error::Error for ContractError {}
 /// Validate a node's stored field keys and incoming connection port names
 /// against the node contract, returning human-readable warnings for any
 /// unrecognized field key or undeclared input port.
+#[must_use]
+pub fn is_realtime_animation_node(node_type: &str) -> bool {
+    matches!(node_type, "time" | "wave" | "keyframe" | "sceneTransform" | "animjoint")
+}
+
+/// Returns `true` when `(node_type, input)` legitimately collects multiple
+/// incoming connections (e.g. `combine.shape`, `boolean.a`/`b`,
+/// `surfaceloft.sections`). Every other input port accepts at most one wire.
+#[must_use]
+pub fn input_port_collects_many(node_type: &str, input: &str) -> bool {
+    node_type == "combine"
+        || (matches!(node_type, "surfaceloft" | "loft") && matches!(input, "sections" | "profiles"))
+        || (node_type == "network_surface"
+            && matches!(input, "u_curves" | "v_curves" | "sections" | "guides"))
+        || (node_type == "patch" && input == "curves")
+        || (matches!(node_type, "boolean" | "fuse") && matches!(input, "a" | "b" | "shape"))
+}
+
 #[must_use]
 pub fn contract_warnings(
     node_type: &str,
@@ -3913,6 +4431,10 @@ mod capability_tests {
         assert!(is_data_node("populate"));
         assert!(!supports_viewer_breakpoint("populate"));
         assert!(!supports_suppress("populate"));
+        assert!(!supports_viewer_breakpoint("bom"));
+        assert!(!supports_suppress("bom"));
+        assert!(!supports_viewer_breakpoint("drawing"));
+        assert!(!supports_suppress("drawing"));
         assert!(descriptor("populate").is_none());
         assert!(!part_display_supported("populate"));
         assert_eq!(

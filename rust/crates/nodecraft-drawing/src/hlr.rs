@@ -29,14 +29,14 @@ const MAX_VISITS_PER_SEGMENT: usize = 50_000;
 /// Orthographic camera basis where `right × up = back` and `+back` points
 /// toward the viewer (so depth `z = dot(p, back)` grows toward the eye).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct OrthoView {
+pub struct OrthoView {
     pub right: [f64; 3],
     pub up: [f64; 3],
     pub back: [f64; 3],
 }
 
 impl OrthoView {
-    pub(crate) fn from_basis(right: [f64; 3], up: [f64; 3], back: [f64; 3]) -> Self {
+    pub fn from_basis(right: [f64; 3], up: [f64; 3], back: [f64; 3]) -> Self {
         Self { right, up, back }
     }
 
@@ -222,7 +222,7 @@ struct WeldedEdge {
 
 /// View-independent prepared body geometry (welded adjacency + filtered B-rep
 /// edges), built once per body and reused across all drawing views.
-pub(crate) struct PreparedBody {
+pub struct PreparedBody {
     positions: Vec<[f64; 3]>,
     normals: Vec<[f64; 3]>,
     triangles: Vec<[u32; 3]>,
@@ -234,7 +234,7 @@ pub(crate) struct PreparedBody {
 }
 
 /// View-independent prepared scene shared across all views of a drawing sheet.
-pub(crate) struct PreparedScene {
+pub struct PreparedScene {
     bodies: Vec<PreparedBody>,
     eps: f64,
 }
@@ -282,7 +282,7 @@ fn weld_positions(positions: &[[f64; 3]], eps: f64) -> Vec<[i64; 3]> {
 
 impl PreparedScene {
     /// Prepare all tessellated bodies once for multi-view HLR projection.
-    pub(crate) fn new(displays: &[TessDisplay]) -> Self {
+    pub fn new(displays: &[TessDisplay]) -> Self {
         let mut world_bounds = Aabb3::EMPTY;
         for d in displays {
             if !d.plan.faces.is_empty() {
@@ -308,7 +308,7 @@ impl PreparedScene {
 
     /// Project the scene into `view` and return `(visible, hidden)` 2D segments
     /// in Y-down canvas/SVG coordinates (`[u, -v]`).
-    pub(crate) fn project_view(
+    pub fn project_view(
         &self,
         view: OrthoView,
     ) -> (Vec<([f64; 2], [f64; 2])>, Vec<([f64; 2], [f64; 2])>) {

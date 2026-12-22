@@ -628,6 +628,16 @@ impl NodeCraftApp {
                     }
                 }
             }
+            (DialogAction::SaveTextFile { content, label }, FileDialogResult::Chosen(path)) => {
+                match std::fs::write(&path, content) {
+                    Ok(()) => {
+                        self.status = format!("Saved {label} to {}", path.display());
+                    }
+                    Err(err) => {
+                        self.status = format!("Failed to save {label}: {err}");
+                    }
+                }
+            }
             (_, FileDialogResult::Cancelled) => {}
         }
         ctx.request_repaint();

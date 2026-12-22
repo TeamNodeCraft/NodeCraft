@@ -1,0 +1,18 @@
+[package]
+name = "nodecraft-drawing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "2D engineering drawing HLR projection, layout, and SVG export for NodeCraft"
+
+[lib]
+name = "nodecraft_drawing"
+path = "src/lib.rs"
+
+[dependencies]
+nodecraft-data = { path = "../nodecraft-data" }
+nodecraft-layers = { path = "../nodecraft-layers" }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

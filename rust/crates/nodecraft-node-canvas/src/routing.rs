@@ -175,6 +175,8 @@ pub enum CableRouting {
     /// Horizontal/vertical runs with rounded corners.
     #[default]
     J,
+    /// Direct straight line from output port to input port.
+    Straight,
 }
 
 impl CableRouting {
@@ -182,15 +184,32 @@ impl CableRouting {
         match self {
             Self::Bezier => "bezier-routing",
             Self::J => "j-routing",
+            Self::Straight => "straight-routing",
         }
     }
 
     pub fn from_setting(value: &str) -> Self {
         match value {
             "bezier-routing" => Self::Bezier,
+            "straight-routing" => Self::Straight,
             _ => Self::J,
         }
     }
+}
+
+/// Direct straight line route between two ports.
+fn straight_route(x0: f32, y0: f32, x1: f32, y1: f32, scale: f32) -> WireRouting {
+    let scale = scale.max(0.0001);
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let distance = dx.hypot(dy).max(0.0001);
+    let length_factor = (distance / (LENGTH_SCALE * scale)).clamp(0.0, 1.0);
+    let rise_factor = if dy < 0.0 { (-dy / distance).clamp(0.0, 1.0) } else { 0.0 };
+    let a = Pos2::new(x0, y0);
+    let b = Pos2::new(x1, y1);
+    let mut segments = [WireCubic::straight(b, b); 8];
+    segments[0] = WireCubic::straight(a, b);
+    WireRouting { segments, count: 1, length_factor, rise_factor }
 }
 
 /// Original smooth bezier route: one cubic with vertical port tangents.
@@ -235,6 +254,7 @@ pub fn route_for(
     match style {
         CableRouting::Bezier => bezier_route(x0, y0, x1, y1, scale),
         CableRouting::J => route(x0, y0, x1, y1, scale),
+        CableRouting::Straight => straight_route(x0, y0, x1, y1, scale),
     }
 }
 
@@ -593,6 +613,7 @@ pub fn route_nodes_for(
     match style {
         CableRouting::Bezier => bezier_route(x0, y0, x1, y1, scale),
         CableRouting::J => route_nodes(source, target, x0, y0, x1, y1, scale),
+        CableRouting::Straight => straight_route(x0, y0, x1, y1, scale),
     }
 }
 
@@ -607,6 +628,19 @@ mod tests {
             minimum = minimum.min(routing.sample(t).1.length());
         }
         minimum
+    }
+
+    #[test]
+    fn straight_route_connects_ports_directly_and_round_trips_setting() {
+        assert_eq!(
+            CableRouting::from_setting(CableRouting::Straight.setting_id()),
+            CableRouting::Straight
+        );
+        let r = route_for(CableRouting::Straight, 10.0, 20.0, 110.0, 220.0, 1.0);
+        assert_eq!(r.count, 1);
+        let (mid, tangent) = r.sample(0.5);
+        assert!((mid.x - 60.0).abs() < 1e-4 && (mid.y - 120.0).abs() < 1e-4, "mid={mid:?}");
+        assert!(tangent.x > 0.0 && tangent.y > 0.0, "tangent={tangent:?}");
     }
 
     #[test]

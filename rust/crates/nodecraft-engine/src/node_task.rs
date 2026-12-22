@@ -484,10 +484,23 @@ fn run_script_task(
     params: &serde_json::Map<String, serde_json::Value>,
     named_inputs: Vec<(String, Vec<SolidBody>)>,
 ) -> Result<(Vec<SolidBody>, Vec<String>), String> {
-    if language != "rhai" {
-        return Err(format!("Unsupported script language {language:?}; expected \"rhai\"."));
+    match language {
+        "rhai" => crate::script_rhai::run_rhai_script_with_named_inputs(
+            kernel,
+            code,
+            params,
+            named_inputs,
+        ),
+        "partdown" => crate::script_partdown::run_partdown_script_with_named_inputs(
+            kernel,
+            code,
+            params,
+            named_inputs,
+        ),
+        other => Err(format!(
+            "Unsupported script language {other:?}; expected \"rhai\" or \"partdown\"."
+        )),
     }
-    crate::script_rhai::run_rhai_script_with_named_inputs(kernel, code, params, named_inputs)
 }
 
 impl ExactNodeTask {

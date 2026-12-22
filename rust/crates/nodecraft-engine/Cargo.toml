@@ -15,6 +15,9 @@ nodecraft-protocol = { path = "../nodecraft-protocol" }
 nodecraft-exact = { path = "../nodecraft-exact" }
 nodecraft-expr = { path = "../nodecraft-expr" }
 nodecraft-node-contract = { path = "../nodecraft-node-contract" }
+nodecraft-data = { path = "../nodecraft-data" }
+nodecraft-script = { path = "../nodecraft-script" }
+nodecraft-drawing = { path = "../nodecraft-drawing" }
 nodecraft-layers = { path = "../nodecraft-layers" }
 nodecraft-display = { path = "../nodecraft-display" }
 nodecraft-sketch = { path = "../nodecraft-sketch" }
@@ -35,8 +38,6 @@ scx-planar = { workspace = true }
 scx-profile = { workspace = true }
 scx-stitch = { workspace = true }
 scx-surface = { workspace = true }
-scx-hlr = { workspace = true }
-scx-drawing = { workspace = true }
 scx-dxf = { workspace = true }
 scx-sheetmetal = { workspace = true }
 scx-prismatic = { workspace = true }
@@ -52,7 +53,6 @@ scx-local = { workspace = true }
 scx-check = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
-rhai.workspace = true
 base64 = "0.22"
 flate2 = "1.1"
 sha2 = "0.11"

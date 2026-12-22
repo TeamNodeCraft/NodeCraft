@@ -19,6 +19,7 @@ use crate::{Part, RequestIndex};
 pub(crate) struct ScriptNode;
 
 fn build_script_params(
+    language: &str,
     values: &serde_json::Value,
     default_code: Option<&str>,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -26,7 +27,11 @@ fn build_script_params(
     if controls.is_empty()
         && let Some(code) = default_code
     {
-        controls = crate::script_rhai::describe_script_controls(code).unwrap_or_default();
+        controls = if language == "partdown" {
+            crate::script_partdown::describe_partdown_controls(code)
+        } else {
+            crate::script_rhai::describe_script_controls(code).unwrap_or_default()
+        };
     }
 
     let mut params = serde_json::Map::new();
@@ -61,9 +66,14 @@ impl BuiltinNode for ScriptNode {
             .unwrap_or(DEFAULT_SCRIPT_LANGUAGE)
             .to_owned();
         let explicit_code = node.values.get("code").and_then(serde_json::Value::as_str);
-        let code = explicit_code.unwrap_or(DEFAULT_SCRIPT_CODE).to_owned();
+        let fallback_code = if language == "partdown" {
+            crate::script_partdown::DEFAULT_PARTDOWN_CODE
+        } else {
+            DEFAULT_SCRIPT_CODE
+        };
+        let code = explicit_code.unwrap_or(fallback_code).to_owned();
         let default_code = explicit_code.is_none().then_some(code.as_str());
-        let params = build_script_params(node.values, default_code);
+        let params = build_script_params(&language, node.values, default_code);
 
         let input_ports = crate::script_rhai::resolve_script_inputs(node.values);
         let mut named_inputs = Vec::with_capacity(input_ports.len());
@@ -148,6 +158,20 @@ mod tests {
             )),
             8
         );
+    }
+
+    #[test]
+    fn partdown_default_script_evaluates_with_no_errors_through_full_engine() {
+        let request = script_request(serde_json::json!({
+            "language": "partdown",
+            "code": crate::script_partdown::DEFAULT_PARTDOWN_CODE,
+        }));
+        let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let part = output.exact_parts.get("script").expect("partdown exact part");
+        assert_eq!(part.bodies.len(), 1);
+        let vol = volume(&part.bodies[0].brep);
+        assert!(vol > 10_000.0 && vol < 30_000.0, "unexpected shelf bracket volume {vol}");
     }
 
     #[test]

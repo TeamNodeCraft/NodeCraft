@@ -324,13 +324,10 @@ impl NodeCraftApp {
                 .map(|target| target_closure(eval_document, &target))
                 .unwrap_or_default();
         let selected_eval_ids: Vec<String> = self
-            .selected_nodes
-            .iter()
+            .desired_validation_nodes(session.document())
+            .into_iter()
             .filter_map(|id| {
-                binding
-                    .as_ref()
-                    .and_then(|binding| map_body_id_to_eval(binding, id))
-                    .or_else(|| Some(id.clone()))
+                binding.as_ref().and_then(|binding| map_body_id_to_eval(binding, &id)).or(Some(id))
             })
             .collect();
         let validation_targets = validation_targets_outside(&selected_eval_ids, &viewed_closure);
@@ -1819,8 +1816,15 @@ impl NodeCraftApp {
             if let Some(cached) =
                 self.exact_results.get(&tab_id).and_then(|cache| cache.get(&key)).cloned()
             {
-                // Cached nodes cost nothing: reuse their diagnostics even when
-                // the foreground result on screen did not include this target.
+                // Cached nodes cost nothing: reuse their diagnostics and reports
+                // even when the foreground result on screen did not include this target.
+                for (node_id, report) in &cached.node_reports {
+                    let body_id = binding
+                        .as_ref()
+                        .and_then(|b| map_eval_id_to_body(b, node_id))
+                        .unwrap_or_else(|| node_id.clone());
+                    self.node_reports.insert(body_id, report.clone());
+                }
                 self.validation_results.insert(
                     body_target,
                     ValidationDiagnostics {
@@ -2254,6 +2258,13 @@ impl NodeCraftApp {
             let revision = self.session.as_ref().map(Session::revision).unwrap_or(0);
             if !pending.key.is_current(self.session_generation, revision) {
                 continue;
+            }
+            for (node_id, report) in &evaluation.node_reports {
+                let body_id = binding
+                    .as_ref()
+                    .and_then(|b| map_eval_id_to_body(b, node_id))
+                    .unwrap_or_else(|| node_id.clone());
+                self.node_reports.insert(body_id, report.clone());
             }
             self.validation_results.insert(
                 pending.body_target,

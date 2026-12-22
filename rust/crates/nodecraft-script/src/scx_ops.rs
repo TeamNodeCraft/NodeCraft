@@ -24,7 +24,7 @@ fn apart(a: &SolidBody, b: &SolidBody) -> Result<bool, SessionError> {
 }
 
 /// Boolean two solid bodies; `None` when the result is empty.
-pub(crate) fn boolean_outcome(
+pub fn boolean_outcome(
     session: &mut ScxSession,
     a: &SolidBody,
     b: &SolidBody,
@@ -51,7 +51,7 @@ pub(crate) fn boolean_outcome(
 }
 
 /// Union many solid bodies in one `scx_boolean::boolean_all` call.
-pub(crate) fn union_all(
+pub fn union_all(
     session: &mut ScxSession,
     bodies: &[SolidBody],
 ) -> Result<SolidBody, SessionError> {
@@ -79,7 +79,7 @@ pub(crate) fn union_all(
 /// Subtract many tool bodies from `target` in one `scx_boolean::boolean_all` call.
 ///
 /// Returns `Ok(None)` when the subtraction removes the entire target body.
-pub(crate) fn subtract_all(
+pub fn subtract_all(
     session: &mut ScxSession,
     target: &SolidBody,
     tools: &[SolidBody],
@@ -106,7 +106,7 @@ pub(crate) fn subtract_all(
 }
 
 /// N-ary list Boolean directly over `scx_boolean::boolean_all`.
-pub(crate) fn boolean_lists(
+pub fn boolean_lists(
     session: &mut ScxSession,
     a: &[SolidBody],
     b: &[SolidBody],
@@ -145,7 +145,7 @@ pub(crate) fn boolean_lists(
 }
 
 /// Shell a solid by `signed_thickness` (positive outward, negative inward), leaving `open` faces out.
-pub(crate) fn shell_body(
+pub fn shell_body(
     session: &mut ScxSession,
     body: &SolidBody,
     open: &[FaceId],
@@ -173,7 +173,7 @@ pub(crate) fn shell_body(
 }
 
 /// Offset a solid's faces by `distance` along their outward normals.
-pub(crate) fn offset_faces_body(
+pub fn offset_faces_body(
     session: &mut ScxSession,
     body: &SolidBody,
     faces: &[FaceId],
@@ -196,7 +196,7 @@ pub(crate) fn offset_faces_body(
 }
 
 /// Extrude one exact planar region on `frame` from `start` to `end` (mm).
-pub(crate) fn extrude_planar_region(
+pub fn extrude_planar_region(
     session: &mut ScxSession,
     frame: &Frame,
     region: &Region,
@@ -211,7 +211,7 @@ pub(crate) fn extrude_planar_region(
 }
 
 /// Loft closed planar sections placed on their own frames using `scx_make::loft::loft`.
-pub(crate) fn loft_on_planes(
+pub fn loft_on_planes(
     session: &mut ScxSession,
     sections: &[(Vec<Segment>, Frame)],
 ) -> Result<Brep, String> {
@@ -326,7 +326,7 @@ fn seg2_to_patch_sides(
 /// Sweep one 2D profile loop (`Seg2`s on XY) smoothly through placed `Affine`
 /// stations using `scx_make::loft::sweep_stations`, producing a single degree-3
 /// NURBS surface per profile edge with zero intermediate station edge rings.
-pub(crate) fn sweep_profile_stations(
+pub fn sweep_profile_stations(
     session: &mut ScxSession,
     profile_segs: &[scx_profile::Seg2],
     stations: &[nodecraft_solidcore::scx_num::math::Affine],

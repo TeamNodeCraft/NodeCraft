@@ -58,6 +58,7 @@ pub fn target_for(document: &GraphDocument, viewer_breakpoint: Option<&str>) -> 
         .rev()
         .find(|node| {
             node.node_type != "exporter"
+                && nodecraft_node_contract::supports_viewer_breakpoint(&node.node_type)
                 && !document.connections.iter().any(|link| link.from == node.id)
         })
         .or_else(|| document.nodes.last())

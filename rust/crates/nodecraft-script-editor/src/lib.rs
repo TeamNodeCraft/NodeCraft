@@ -217,6 +217,14 @@ impl ScriptEditorState {
         }
     }
 
+    /// Updates the active script language (invalidating highlight cache on change).
+    pub fn set_language(&mut self, language: &str) {
+        if self.language != language {
+            self.language = language.to_owned();
+            self.highlight_cache = HighlightCache::default();
+        }
+    }
+
     /// Returns `true` when the live buffer differs from the last committed code.
     pub fn is_dirty(&self) -> bool {
         self.code != self.committed_code
@@ -270,11 +278,12 @@ impl ScriptEditorState {
 }
 
 /// Per-frame events emitted by [`ScriptEditor::show`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptEditorOutput {
     pub code_changed: bool,
     pub apply_requested: bool,
     pub close_requested: bool,
+    pub language_changed: Option<String>,
 }
 
 /// Self-contained egui code editor widget for NodeCraft scripts.
@@ -372,15 +381,33 @@ fn show_toolbar(
                 if state.name.trim().is_empty() { "(untitled)" } else { state.name.as_str() };
             ui.label(egui::RichText::new(title).size(13.0).strong().color(theme.text));
 
-            let lang =
+            let active_lang =
                 if state.language.trim().is_empty() { "rhai" } else { state.language.as_str() };
             egui::Frame::new()
                 .fill(theme.active_line_bg)
                 .stroke(egui::Stroke::new(1.0, theme.border))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(6, 2))
+                .corner_radius(5.0)
+                .inner_margin(egui::Margin::same(2))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(lang).size(11.0).monospace().color(theme.accent));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (id, label) in [("rhai", "Rhai"), ("partdown", "PartDown")] {
+                            let selected = active_lang == id;
+                            let fill =
+                                if selected { theme.accent } else { egui::Color32::TRANSPARENT };
+                            let text_color = if selected { theme.gutter_bg } else { theme.muted };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label).size(11.0).strong().color(text_color),
+                            )
+                            .fill(fill)
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(3.0)
+                            .min_size(egui::vec2(0.0, 20.0));
+                            if ui.add(btn).clicked() && !selected {
+                                output.language_changed = Some(id.to_owned());
+                            }
+                        }
+                    });
                 });
 
             if state.is_dirty() {
@@ -485,6 +512,33 @@ fn show_code_area(
             let start_char = primary_idx.min(secondary_idx);
             let end_char = primary_idx.max(secondary_idx);
             if state.apply_range_edit(start_char, end_char, "    ").is_ok() {
+                output.code_changed = true;
+                sync_egui_caret(ui.ctx(), editor_id, state.caret.char_offset);
+            }
+        }
+
+        let enter_pressed = ui.ctx().input_mut(|input| {
+            let consumed = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            if consumed {
+                input
+                    .events
+                    .retain(|ev| !matches!(ev, egui::Event::Text(t) if t == "\n" || t == "\r"));
+            }
+            consumed
+        });
+        if enter_pressed {
+            let range = egui::TextEdit::load_state(ui.ctx(), editor_id)
+                .and_then(|s| s.cursor.char_range())
+                .unwrap_or_else(|| {
+                    egui::text::CCursorRange::one(egui::text::CCursor::new(state.caret.char_offset))
+                });
+            let primary_idx: usize = range.primary.index.into();
+            let secondary_idx: usize = range.secondary.index.into();
+            let start_char = primary_idx.min(secondary_idx);
+            let end_char = primary_idx.max(secondary_idx);
+            let indent = auto_indent_for_enter(&state.code, start_char);
+            let replacement = format!("\n{indent}");
+            if state.apply_range_edit(start_char, end_char, &replacement).is_ok() {
                 output.code_changed = true;
                 sync_egui_caret(ui.ctx(), editor_id, state.caret.char_offset);
             }
@@ -657,7 +711,7 @@ fn layout_script_galley(
         cached_layout_job(highlight_cache, text, language, diagnostics, theme, font_id, wrap_width);
     let mut galley = ui.fonts_mut(|f| f.layout_job((*job).clone()));
     let char_width = ui.fonts_mut(|f| f.glyph_width(font_id, ' '));
-    apply_hanging_indent(&mut galley, text, char_width, wrap_width);
+    apply_hanging_indent(ui, &mut galley, &job, text, char_width, wrap_width);
     galley
 }
 
@@ -673,8 +727,144 @@ fn leading_indent_columns(line: &str) -> usize {
     cols
 }
 
+/// Returns the stack of unclosed `(`, `{`, `[` delimiters and their 0-based
+/// visual columns in `slice`, skipping string literals and `//` or `#` comments.
+fn unclosed_delimiters_in_line(slice: &str) -> Vec<(char, usize)> {
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut chars = slice.chars().peekable();
+    let mut col = 0usize;
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        let width = if ch == '\t' { 4 } else { 1 };
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_string = None;
+            }
+            col += width;
+            continue;
+        }
+        if ch == '#' && chars.peek() != Some(&'{') {
+            break;
+        }
+        if ch == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            in_string = Some(ch);
+            col += width;
+            continue;
+        }
+        match ch {
+            '(' | '{' | '[' => stack.push((ch, col)),
+            ')' => {
+                if let Some(pos) = stack.iter().rposition(|&(d, _)| d == '(') {
+                    stack.truncate(pos);
+                }
+            }
+            '}' => {
+                if let Some(pos) = stack.iter().rposition(|&(d, _)| d == '{') {
+                    stack.truncate(pos);
+                }
+            }
+            ']' => {
+                if let Some(pos) = stack.iter().rposition(|&(d, _)| d == '[') {
+                    stack.truncate(pos);
+                }
+            }
+            _ => {}
+        }
+        col += width;
+    }
+    stack
+}
+
+/// Computes the hanging-indent column for wrapped continuation rows of `line`
+/// after its first wrapped row (`first_row_chars` characters).
+///
+/// If the first row leaves an opening `(` or `{` unclosed (e.g. a function call
+/// with arguments or an inline block/map), continuation rows align right after
+/// that opening delimiter (`col + 1`). Otherwise they align to the logical
+/// line's leading indentation.
+fn continuation_indent_columns(line: &str, first_row_chars: usize) -> usize {
+    let base = leading_indent_columns(line);
+    let prefix_end =
+        line.char_indices().nth(first_row_chars).map_or(line.len(), |(byte_idx, _)| byte_idx);
+    let open = unclosed_delimiters_in_line(&line[..prefix_end]);
+    if let Some(&(_, col)) = open.iter().find(|&&(d, _)| matches!(d, '(' | '{')) {
+        return (col + 1).max(base);
+    }
+    if let Some(&(_, col)) = open.first() {
+        return (col + 1).max(base);
+    }
+    base
+}
+
+fn detect_indent_unit(code: &str) -> usize {
+    for line in code.lines() {
+        let cols = leading_indent_columns(line);
+        if cols > 0 && cols <= 4 {
+            return cols;
+        }
+    }
+    2
+}
+
+/// Computes the indentation string inserted after pressing `Enter` at `caret_char`.
+fn auto_indent_for_enter(code: &str, caret_char: usize) -> String {
+    let byte_pos = char_offset_to_byte_offset(code, caret_char);
+    let line_start = code[..byte_pos].rfind('\n').map_or(0, |idx| idx + 1);
+    let before = &code[line_start..byte_pos];
+    let base = leading_indent_columns(before);
+    let open = unclosed_delimiters_in_line(before);
+    let target_cols = if before.trim_end().ends_with('{') {
+        base + detect_indent_unit(code)
+    } else if let Some(&(_, col)) = open.iter().rev().find(|&&(d, _)| d == '(') {
+        col + 1
+    } else if let Some(&(_, col)) = open.last() {
+        col + 1
+    } else {
+        base
+    };
+    " ".repeat(target_cols)
+}
+
+/// Slices `job` to byte range `start..end` with a new `max_width`.
+fn slice_layout_job(
+    job: &egui::text::LayoutJob,
+    start: usize,
+    end: usize,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut sub = job.clone();
+    sub.text = job.text[start..end].to_owned();
+    sub.sections.clear();
+    sub.wrap.max_width = max_width;
+    let start_idx = egui::text::ByteIndex(start);
+    let end_idx = egui::text::ByteIndex(end);
+    for sec in &job.sections {
+        let s = sec.byte_range.start.max(start_idx);
+        let e = sec.byte_range.end.min(end_idx);
+        if s < e {
+            sub.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: egui::text::ByteIndex(s.0 - start)..egui::text::ByteIndex(e.0 - start),
+                format: sec.format.clone(),
+            });
+        }
+    }
+    sub
+}
+
 fn apply_hanging_indent(
+    ui: &egui::Ui,
     galley: &mut Arc<egui::Galley>,
+    job: &egui::text::LayoutJob,
     text: &str,
     char_width: f32,
     wrap_width: f32,
@@ -683,30 +873,116 @@ fn apply_hanging_indent(
         return;
     }
 
-    let line_indents: Vec<usize> = text.split('\n').map(leading_indent_columns).collect();
-    let galley_mut = Arc::make_mut(galley);
-    let mut logical_line_idx = 0usize;
-    let mut prev_ended_with_newline = false;
+    // Map each logical line to its byte span in `text`.
+    let mut line_spans: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = 0usize;
+    for line in text.split('\n') {
+        let end = cursor + line.len();
+        line_spans.push((cursor, end));
+        cursor = (end + 1).min(text.len());
+    }
 
-    for (row_index, row) in galley_mut.rows.iter_mut().enumerate() {
-        if row_index > 0 && prev_ended_with_newline {
+    // Group rows by logical line.
+    let mut line_groups: Vec<(usize, usize, usize)> = Vec::new(); // (logical_line_idx, start_row, end_row_excl)
+    let mut logical_line_idx = 0usize;
+    let mut group_start = 0usize;
+    for (row_idx, row) in galley.rows.iter().enumerate() {
+        if row.ends_with_newline {
+            line_groups.push((logical_line_idx, group_start, row_idx + 1));
             logical_line_idx += 1;
+            group_start = row_idx + 1;
         }
-        if row_index > 0 && !prev_ended_with_newline {
-            let indent_cols = line_indents.get(logical_line_idx).copied().unwrap_or(0);
-            if indent_cols > 0 {
-                let indent_px = (indent_cols as f32 * char_width)
-                    .min(wrap_width * 0.45)
-                    .min((wrap_width - row.row.size.x).max(0.0));
-                let shift = indent_px.round();
-                if shift > 0.0 {
-                    row.pos.x += shift;
-                    galley_mut.rect.max.x = galley_mut.rect.max.x.max(row.pos.x + row.row.size.x);
-                }
+    }
+    if group_start < galley.rows.len() {
+        line_groups.push((logical_line_idx, group_start, galley.rows.len()));
+    }
+
+    let galley_mut = Arc::make_mut(galley);
+    let old_rows = std::mem::take(&mut galley_mut.rows);
+    let mut new_rows: Vec<egui::epaint::text::PlacedRow> = Vec::with_capacity(old_rows.len());
+    let mut y = 0.0_f32;
+    let mut max_x = 0.0_f32;
+    let mut old_iter = old_rows.into_iter();
+
+    for (line_idx, start_row, end_row) in line_groups {
+        let count = end_row - start_row;
+        let mut group: Vec<egui::epaint::text::PlacedRow> =
+            (0..count).filter_map(|_| old_iter.next()).collect();
+        if group.is_empty() {
+            continue;
+        }
+
+        if group.len() == 1 {
+            let mut row = group.remove(0);
+            row.pos.y = y;
+            y += row.row.size.y;
+            max_x = max_x.max(row.pos.x + row.row.size.x);
+            new_rows.push(row);
+            continue;
+        }
+
+        let (line_start, line_end) = line_spans.get(line_idx).copied().unwrap_or((0, 0));
+        let line_str = &text[line_start..line_end];
+        let first_row = group.remove(0);
+        let first_row_chars = first_row.row.glyphs.len();
+        let indent_cols = continuation_indent_columns(line_str, first_row_chars);
+
+        let mut first_placed = first_row;
+        first_placed.pos.y = y;
+        y += first_placed.row.size.y;
+        max_x = max_x.max(first_placed.pos.x + first_placed.row.size.x);
+        new_rows.push(first_placed);
+
+        if indent_cols == 0 {
+            for mut row in group {
+                row.pos.y = y;
+                y += row.row.size.y;
+                max_x = max_x.max(row.pos.x + row.row.size.x);
+                new_rows.push(row);
+            }
+            continue;
+        }
+
+        let desired_shift = (indent_cols as f32 * char_width).min(wrap_width * 0.45).round();
+        let needs_rewrap = group.iter().any(|r| desired_shift + r.row.size.x > wrap_width + 0.5);
+
+        if needs_rewrap {
+            let cont_start_rel = line_str
+                .char_indices()
+                .nth(first_row_chars)
+                .map_or(line_str.len(), |(byte_idx, _)| byte_idx);
+            let cont_start = line_start + cont_start_rel;
+            let ended_with_newline = group.last().is_some_and(|r| r.ends_with_newline);
+            let cont_width = (wrap_width - desired_shift).max(char_width * 10.0);
+            let sub_job = slice_layout_job(job, cont_start, line_end, cont_width);
+            let sub_galley = ui.fonts_mut(|f| f.layout_job(sub_job));
+            let sub_len = sub_galley.rows.len();
+            for (i, sub_row) in sub_galley.rows.iter().enumerate() {
+                let mut placed = sub_row.clone();
+                placed.pos.x = desired_shift;
+                placed.pos.y = y;
+                placed.ends_with_newline = ended_with_newline && i + 1 == sub_len;
+                y += placed.row.size.y;
+                max_x = max_x.max(placed.pos.x + placed.row.size.x);
+                new_rows.push(placed);
+            }
+        } else {
+            for mut row in group {
+                let shift = desired_shift.min((wrap_width - row.row.size.x).max(0.0)).round();
+                row.pos.x += shift;
+                row.pos.y = y;
+                y += row.row.size.y;
+                max_x = max_x.max(row.pos.x + row.row.size.x);
+                new_rows.push(row);
             }
         }
-        prev_ended_with_newline = row.ends_with_newline;
     }
+
+    galley_mut.rows = new_rows;
+    galley_mut.rect.max.x = galley_mut.rect.max.x.max(max_x);
+    galley_mut.rect.max.y = y;
+    galley_mut.mesh_bounds.max.x = galley_mut.mesh_bounds.max.x.max(max_x);
+    galley_mut.mesh_bounds.max.y = galley_mut.mesh_bounds.max.y.max(y);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -960,8 +1236,9 @@ fn cached_layout_job(
         return Arc::clone(job);
     }
 
-    let job = Arc::new(highlight::build_layout_job(
+    let job = Arc::new(highlight::build_layout_job_for_language(
         code,
+        language,
         diagnostics,
         theme,
         font_id.clone(),
@@ -1359,5 +1636,80 @@ mod tests {
         for (pos_x, _) in unindented_continuations {
             assert_eq!(pos_x, 0.0, "unindented continuation row should have pos.x == 0.0");
         }
+    }
+
+    #[test]
+    fn wrapped_function_call_indents_continuations_to_opening_paren_for_partdown_and_rhai() {
+        let ctx = egui::Context::default();
+        let theme = EditorTheme::dark();
+        let font_id = egui::FontId::monospace(13.0);
+        let wrap_width = 440.0;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(500.0, 320.0));
+        let base_raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+
+        for (lang, line) in [
+            (
+                "partdown",
+                "  foot_screws = hole(foot.top, at: row(from: [-width / 4, -depth * 0.7], to: [width / 4, -depth * 0.7], count: 2), d: screw_d)",
+            ),
+            (
+                "rhai",
+                "    let part = scx.fillet(base, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], fillet_radius + 1.5);",
+            ),
+        ] {
+            let mut cache = HighlightCache::default();
+            let mut measured_char_width = 0.0_f32;
+            let mut measured_galley: Option<Arc<egui::Galley>> = None;
+
+            let mut frame = ctx.run_ui(base_raw.clone(), |ui| {
+                measured_char_width = ui.fonts_mut(|f| f.glyph_width(&font_id, ' '));
+                measured_galley = Some(layout_script_galley(
+                    ui,
+                    &mut cache,
+                    line,
+                    lang,
+                    &[],
+                    &theme,
+                    &font_id,
+                    wrap_width,
+                ));
+            });
+            frame.textures_delta.clear();
+
+            let galley = measured_galley.expect("galley");
+            assert!(galley.rows.len() >= 2, "{lang}: expected wrapped rows");
+            let paren_col = line.find('(').expect("opening paren");
+            let expected_x =
+                (((paren_col + 1) as f32) * measured_char_width).min(wrap_width * 0.45).round();
+            for cont in &galley.rows[1..] {
+                assert!(
+                    (cont.pos.x - expected_x).abs() < 1e-3,
+                    "{lang}: expected continuation x={expected_x}, got {}",
+                    cont.pos.x
+                );
+                assert!(
+                    cont.pos.x + cont.row.size.x <= wrap_width + measured_char_width,
+                    "{lang}: continuation overflowed wrap_width"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enter_auto_indent_aligns_function_args_and_blocks() {
+        let partdown = "part \"Shelf\" {\n  foot_screws = hole(foot.top, at: [0, 0],";
+        assert_eq!(
+            auto_indent_for_enter(partdown, partdown.chars().count()).len(),
+            "  foot_screws = hole(".len()
+        );
+
+        let block = "part \"Shelf\" {\n  sketch foot_plan on xy {";
+        assert_eq!(auto_indent_for_enter(block, block.chars().count()), "    ");
+
+        let rhai = "fn controls() {\n    let b = scx.box(10,";
+        assert_eq!(
+            auto_indent_for_enter(rhai, rhai.chars().count()).len(),
+            "    let b = scx.box(".len()
+        );
     }
 }

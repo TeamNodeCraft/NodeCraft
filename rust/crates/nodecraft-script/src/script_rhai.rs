@@ -14,7 +14,7 @@ use nodecraft_node_contract::{
 use nodecraft_solidcore::{SolidBody, cancel};
 use sha2::{Digest, Sha256};
 
-use crate::kernel_pool::Kernel;
+use crate::Kernel;
 use crate::scx_host::{BodyHandle, OwnedScxHost};
 
 const AST_CACHE_LIMIT: usize = 256;
@@ -646,16 +646,44 @@ pub fn lint_rhai_script(code: &str) -> Vec<ScriptLintDiagnostic> {
     diagnostics
 }
 
+/// Single source of truth for linting a `script` node's code across supported
+/// script languages (`"rhai"` and `"partdown"`).
+#[must_use]
+pub fn lint_script(language: &str, code: &str) -> Vec<ScriptLintDiagnostic> {
+    if language == "partdown" {
+        return nodecraft_partdown::lint_partdown(code)
+            .into_iter()
+            .map(|diag| ScriptLintDiagnostic {
+                line: diag.line,
+                column: diag.column,
+                end_column: diag.end_column,
+                severity: match diag.severity {
+                    nodecraft_partdown::DiagnosticSeverity::Error => ScriptLintSeverity::Error,
+                    nodecraft_partdown::DiagnosticSeverity::Warning => ScriptLintSeverity::Warning,
+                },
+                message: diag.message,
+            })
+            .collect();
+    }
+    lint_rhai_script(code)
+}
+
 /// Single source of truth for resolving a `script` node's dynamic controls:
-/// prefers `fn controls()` from `values["code"]` when present and non-empty,
-/// otherwise falls back to stored `values["controls"]`.
+/// prefers `param` declarations (PartDown) or `fn controls()` (Rhai) from
+/// `values["code"]` when present and non-empty, otherwise falls back to stored
+/// `values["controls"]`.
 #[must_use]
 pub fn resolve_script_controls(values: &serde_json::Value) -> Vec<ScriptControl> {
-    if let Some(code) = values.get("code").and_then(serde_json::Value::as_str)
-        && let Ok(controls) = describe_script_controls(code)
-        && !controls.is_empty()
-    {
-        return controls;
+    let language = values.get("language").and_then(serde_json::Value::as_str).unwrap_or("rhai");
+    if let Some(code) = values.get("code").and_then(serde_json::Value::as_str) {
+        let controls = if language == "partdown" {
+            nodecraft_partdown::describe_partdown_controls(code)
+        } else {
+            describe_script_controls(code).unwrap_or_default()
+        };
+        if !controls.is_empty() {
+            return controls;
+        }
     }
     nodecraft_node_contract::parse_script_controls(values)
 }
@@ -665,7 +693,9 @@ fn resolve_script_ports(
     field: &str,
     describe: fn(&str) -> Result<Option<Vec<String>>, String>,
 ) -> Vec<String> {
-    if let Some(code) = values.get("code").and_then(serde_json::Value::as_str)
+    let language = values.get("language").and_then(serde_json::Value::as_str).unwrap_or("rhai");
+    if language == "rhai"
+        && let Some(code) = values.get("code").and_then(serde_json::Value::as_str)
         && let Ok(Some(ports)) = describe(code)
     {
         return ports;
@@ -1394,22 +1424,25 @@ fn extract_param_map(
     Ok(None)
 }
 
-/// Output from a pure-data Rhai script (one that does not call `scx`).
-pub(crate) enum ScriptDataOutput {
-    Single(crate::data_eval::DataValue),
-    Map(Vec<(String, crate::data_eval::DataValue)>),
-}
+pub use nodecraft_data::ScriptDataOutput;
 
 /// Evaluate a pure-data Rhai script (no `scx` calls) with optional wired
 /// `DataValue` inputs overlaid on its controls/values. Returns `Ok(None)` for
 /// geometry scripts that reference `scx` or return `()`.
-pub(crate) fn evaluate_script_data(
+pub fn evaluate_script_data(
     code: &str,
     values: &serde_json::Value,
-    wired: &std::collections::HashMap<&str, crate::data_eval::DataValue>,
+    wired: &std::collections::HashMap<&str, nodecraft_data::DataValue>,
 ) -> Result<Option<ScriptDataOutput>, String> {
     if cancel::current_stop().is_set() {
         return Err("cancelled".to_owned());
+    }
+    if values
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|lang| !lang.trim().is_empty() && lang != "rhai")
+    {
+        return Ok(None);
     }
     if code.trim().is_empty() || mentions_identifier(code, "scx") {
         return Ok(None);
@@ -1441,14 +1474,14 @@ pub(crate) fn evaluate_script_data(
         let mut entries = Vec::with_capacity(map.len());
         for (k, v) in map {
             let json = dynamic_to_data_json(&v)?;
-            if let Some(dv) = crate::data_eval::DataValue::from_json(&json) {
+            if let Some(dv) = nodecraft_data::DataValue::from_json(&json) {
                 entries.push((k.to_string(), dv));
             }
         }
         return Ok(Some(ScriptDataOutput::Map(entries)));
     }
     let json = dynamic_to_data_json(&output)?;
-    Ok(crate::data_eval::DataValue::from_json(&json).map(ScriptDataOutput::Single))
+    Ok(nodecraft_data::DataValue::from_json(&json).map(ScriptDataOutput::Single))
 }
 
 fn collect_param_script_inputs(
@@ -1476,12 +1509,19 @@ fn collect_param_script_inputs(
 /// and return its named scalar parameters (`rhai::Map`), or a single scalar
 /// stored under `"value"`. Returns `Ok(None)` for geometry scripts that
 /// reference `scx` or return non-parameter values.
-pub(crate) fn evaluate_script_params(
+pub fn evaluate_script_params(
     code: &str,
     values: &serde_json::Value,
 ) -> Result<Option<BTreeMap<String, serde_json::Value>>, String> {
     if cancel::current_stop().is_set() {
         return Err("cancelled".to_owned());
+    }
+    if values
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|lang| !lang.trim().is_empty() && lang != "rhai")
+    {
+        return Ok(None);
     }
     if code.trim().is_empty() || mentions_identifier(code, "scx") {
         return Ok(None);
@@ -1507,7 +1547,7 @@ pub(crate) fn evaluate_script_params(
 /// Evaluate a Rhai parameter expression (for example `"hub_r + 1.0"` or
 /// `"height * 0.5"`) in the sandbox with every entry of `scope` bound as a
 /// variable, returning a scalar JSON value (finite number, bool, or string).
-pub(crate) fn eval_param_expression(
+pub fn eval_param_expression(
     expr: &str,
     scope: &BTreeMap<String, serde_json::Value>,
 ) -> Result<serde_json::Value, String> {

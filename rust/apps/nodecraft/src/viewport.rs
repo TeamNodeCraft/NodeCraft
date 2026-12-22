@@ -152,6 +152,16 @@ pub enum ClipAxis {
     Z,
 }
 
+/// Real-time GPU surface inspection mode for the 3D viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SurfaceAnalysisMode {
+    #[default]
+    None,
+    Zebra,
+    Curvature,
+    DraftAngle,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ViewSettings {
@@ -179,8 +189,18 @@ pub struct ViewSettings {
     pub normals: bool,
     /// Tint each display face from a stable palette.
     pub face_colours: bool,
-    /// Zebra-stripe reflection analysis for checking surface continuity.
+    /// Zebra-stripe reflection analysis for checking surface continuity (legacy flag,
+    /// kept in sync with [`Self::surface_analysis`]).
     pub zebra: bool,
+    /// Real-time GPU surface inspection mode (Zebra stripes, Curvature map, Draft angle).
+    #[serde(default)]
+    pub surface_analysis: SurfaceAnalysisMode,
+    /// Stripe density for Zebra surface analysis (`6..=32`).
+    #[serde(default = "default_zebra_stripes")]
+    pub zebra_stripes: f32,
+    /// Minimum draft-angle threshold in degrees for Draft Angle analysis (`0.5..=10.0`).
+    #[serde(default = "default_draft_angle_deg")]
+    pub draft_angle_deg: f32,
     /// PBR material roughness.
     pub roughness: f32,
     /// PBR material metallic fraction.
@@ -237,6 +257,18 @@ pub struct ViewSettings {
     /// Fill the cross-section opening with a solid cap.
     #[serde(default = "default_clip_cap")]
     pub clip_cap: bool,
+}
+
+/// Default stripe density for Zebra surface analysis.
+#[must_use]
+pub fn default_zebra_stripes() -> f32 {
+    14.0
+}
+
+/// Default draft-angle threshold in degrees for Draft Angle surface analysis.
+#[must_use]
+pub fn default_draft_angle_deg() -> f32 {
+    2.0
 }
 
 /// Default multiplier for direct and ambient/IBL lighting intensity.
@@ -321,6 +353,8 @@ impl OffscreenViewOverrides {
         }
         if let Some(v) = self.zebra {
             view.zebra = v;
+            view.surface_analysis =
+                if v { SurfaceAnalysisMode::Zebra } else { SurfaceAnalysisMode::None };
         }
         if let Some(v) = self.clip_enabled {
             view.clip_enabled = v;
@@ -375,6 +409,9 @@ impl Default for ViewSettings {
             normals: false,
             face_colours: false,
             zebra: false,
+            surface_analysis: SurfaceAnalysisMode::None,
+            zebra_stripes: default_zebra_stripes(),
+            draft_angle_deg: default_draft_angle_deg(),
             roughness: 0.42,
             metallic: 0.0,
             override_material: false,
@@ -404,6 +441,28 @@ pub(crate) fn draws_grid(view: &ViewSettings) -> bool {
 }
 
 impl ViewSettings {
+    /// Single shared source of truth for the active surface analysis mode,
+    /// honoring the legacy `zebra` flag when `surface_analysis` is `None`.
+    #[must_use]
+    pub const fn effective_surface_analysis(self) -> SurfaceAnalysisMode {
+        match self.surface_analysis {
+            SurfaceAnalysisMode::None if self.zebra => SurfaceAnalysisMode::Zebra,
+            mode => mode,
+        }
+    }
+
+    /// Uniform encoding `(analysis_mode, analysis_param)` uploaded to the GPU
+    /// PBR fragment shader (`0 = None`, `1 = Zebra`, `2 = Curvature`, `3 = DraftAngle`).
+    #[must_use]
+    pub fn surface_analysis_uniforms(self) -> (u32, f32) {
+        match self.effective_surface_analysis() {
+            SurfaceAnalysisMode::None => (0, 0.0),
+            SurfaceAnalysisMode::Zebra => (1, self.zebra_stripes.clamp(6.0, 32.0)),
+            SurfaceAnalysisMode::Curvature => (2, 0.0),
+            SurfaceAnalysisMode::DraftAngle => (3, self.draft_angle_deg.clamp(0.5, 10.0)),
+        }
+    }
+
     fn any_extra(self) -> bool {
         self.translucent
             || !self.shadows
@@ -414,7 +473,7 @@ impl ViewSettings {
             || self.triangles
             || self.normals
             || self.face_colours
-            || self.zebra
+            || self.effective_surface_analysis() != SurfaceAnalysisMode::None
             || self.ignore_look_colors
             || self.override_material
             || self.show_seam_edges
@@ -997,6 +1056,10 @@ pub struct Viewport {
     /// ids the node stores, so the highlight and the picked value cannot
     /// disagree after a re-evaluation.
     selected_faces: std::collections::BTreeSet<String>,
+    /// Whole-body indices (0-based into `self.plans`) currently selected in the
+    /// 3D viewport (e.g. from the BOM viewer). Rendered with depth-tested PBR
+    /// accent tinting and full-body selected B-rep edge ribbons.
+    selected_bodies: std::collections::BTreeSet<usize>,
     dock_rect: Option<egui::Rect>,
     transform_gizmo: Option<Gizmo>,
     gizmo_state: GizmoState,
@@ -1311,6 +1374,7 @@ impl Default for Viewport {
             pending_provenance_quick_actions: Vec::new(),
             selected_edges: std::collections::BTreeSet::new(),
             selected_faces: std::collections::BTreeSet::new(),
+            selected_bodies: std::collections::BTreeSet::new(),
             dock_rect: None,
             transform_gizmo: None,
             gizmo_state: GizmoState::default(),
@@ -1528,6 +1592,23 @@ impl Viewport {
         {
             None
         }
+    }
+
+    pub fn plans(&self) -> &[nodecraft_display::PlanInstance] {
+        &self.plans
+    }
+
+    pub fn set_animation_overrides(
+        &mut self,
+        overrides: std::collections::HashMap<u64, [[f32; 4]; 4]>,
+    ) {
+        #[cfg(feature = "gpu-viewport")]
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.set_animation_overrides(overrides);
+        }
+        #[cfg(not(feature = "gpu-viewport"))]
+        let _ = overrides;
+        self.dirty = true;
     }
 
     pub fn set_plans(&mut self, plans: Vec<nodecraft_display::PlanInstance>) {
@@ -2024,7 +2105,7 @@ impl Viewport {
                 || self.view.face_colours
                 || self.view.triangles
                 || self.view.normals
-                || self.view.zebra
+                || self.view.effective_surface_analysis() != SurfaceAnalysisMode::None
             {
                 0
             } else {
@@ -2172,14 +2253,18 @@ impl Viewport {
         self.dirty = true;
     }
 
-    /// Clear any 3D edge/face selection set by normal-navigation provenance clicks.
+    /// Clear any 3D edge/face/body selection set by normal-navigation clicks.
     pub fn clear_provenance_selection(&mut self) {
         if self.selection_mode != SelectionMode::Object {
             return;
         }
-        if !self.selected_edges.is_empty() || !self.selected_faces.is_empty() {
+        if !self.selected_edges.is_empty()
+            || !self.selected_faces.is_empty()
+            || !self.selected_bodies.is_empty()
+        {
             self.selected_edges.clear();
             self.selected_faces.clear();
+            self.selected_bodies.clear();
             self.dirty = true;
         }
     }
@@ -2253,6 +2338,7 @@ impl Viewport {
         if mode != self.selection_mode {
             self.selected_edges.clear();
             self.selected_faces.clear();
+            self.selected_bodies.clear();
             self.hovered_edge = None;
             self.hovered_face = None;
             self.hovered_provenance_node = None;
@@ -2273,6 +2359,23 @@ impl Viewport {
         let ids: std::collections::BTreeSet<String> = ids.into_iter().collect();
         if ids != self.selected_faces {
             self.selected_faces = ids;
+            self.dirty = true;
+        }
+    }
+
+    /// Select whole bodies by 0-based plan index in the 3D viewport.
+    pub fn set_selected_bodies(&mut self, bodies: impl IntoIterator<Item = usize>) {
+        let bodies: std::collections::BTreeSet<usize> = bodies.into_iter().collect();
+        if bodies != self.selected_bodies {
+            self.selected_bodies = bodies;
+            self.dirty = true;
+        }
+    }
+
+    /// Clear any whole-body 3D viewport selection.
+    pub fn clear_selected_bodies(&mut self) {
+        if !self.selected_bodies.is_empty() {
+            self.selected_bodies.clear();
             self.dirty = true;
         }
     }
@@ -3385,6 +3488,7 @@ impl Viewport {
         #[cfg(feature = "gpu-viewport")]
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.set_edge_selection(&self.selected_edges, self.hovered_edge.as_deref());
+            gpu.set_selected_bodies(&self.selected_bodies);
             let pixels_per_point = ui.ctx().pixels_per_point();
             let bounds = *gpu.bounds();
             let frame = gpu.frame(
@@ -6076,13 +6180,17 @@ impl Viewport {
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.add_space(Self::SETTINGS_LABEL_INSET);
-            ui.label(egui::RichText::new(label).size(12.0));
+            let control_width = if label.is_empty() {
+                (ui.available_width() - 4.0).max(160.0)
+            } else {
+                ui.label(egui::RichText::new(label).size(12.0));
+                160.0
+            };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                const CONTROL_WIDTH: f32 = 160.0;
                 const GAP: f32 = 3.0;
                 const HEIGHT: f32 = 20.0;
                 let count = options.len().max(1) as f32;
-                let pill_width = (CONTROL_WIDTH - GAP * (count - 1.0)) / count;
+                let pill_width = (control_width - GAP * (count - 1.0)) / count;
                 ui.spacing_mut().item_spacing.x = GAP;
                 for &(option, text) in options.iter().rev() {
                     let selected = *value == option;
@@ -6174,7 +6282,6 @@ impl Viewport {
                 changed |= crate::theme::menu_toggle(ui, &mut edited.triangles, "Triangles");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.normals, "Face normals");
                 changed |= crate::theme::menu_toggle(ui, &mut edited.face_colours, "Face colours");
-                changed |= crate::theme::menu_toggle(ui, &mut edited.zebra, "Zebra analysis");
                 changed |= crate::theme::menu_toggle(
                     ui,
                     &mut edited.ignore_look_colors,
@@ -6187,6 +6294,45 @@ impl Viewport {
                     0.0..=1.0,
                     2,
                 );
+
+                Self::settings_section(ui, "Surface Analysis");
+                let mut analysis_mode = edited.effective_surface_analysis();
+                if Self::settings_segmented(
+                    ui,
+                    "",
+                    &mut analysis_mode,
+                    &[
+                        (SurfaceAnalysisMode::None, "Off"),
+                        (SurfaceAnalysisMode::Zebra, "Zebra"),
+                        (SurfaceAnalysisMode::Curvature, "Curvature"),
+                        (SurfaceAnalysisMode::DraftAngle, "Draft"),
+                    ],
+                ) {
+                    edited.surface_analysis = analysis_mode;
+                    edited.zebra = matches!(analysis_mode, SurfaceAnalysisMode::Zebra);
+                    changed = true;
+                }
+                match analysis_mode {
+                    SurfaceAnalysisMode::Zebra => {
+                        changed |= Self::settings_slider(
+                            ui,
+                            "Stripe density",
+                            &mut edited.zebra_stripes,
+                            6.0..=32.0,
+                            0,
+                        );
+                    }
+                    SurfaceAnalysisMode::DraftAngle => {
+                        changed |= Self::settings_slider(
+                            ui,
+                            "Draft angle (°)",
+                            &mut edited.draft_angle_deg,
+                            0.5..=10.0,
+                            1,
+                        );
+                    }
+                    SurfaceAnalysisMode::None | SurfaceAnalysisMode::Curvature => {}
+                }
 
                 Self::settings_section(ui, "Lighting");
                 changed |= Self::settings_slider(
@@ -7410,6 +7556,38 @@ mod tests {
         assert!(!view.any_extra());
         view.zebra = true;
         assert!(view.any_extra());
+        assert_eq!(view.effective_surface_analysis(), SurfaceAnalysisMode::Zebra);
+    }
+
+    #[test]
+    fn surface_analysis_modes_and_uniform_encoding() {
+        let mut view = ViewSettings::default();
+        assert_eq!(view.surface_analysis, SurfaceAnalysisMode::None);
+        assert_eq!(view.zebra_stripes, 14.0);
+        assert_eq!(view.draft_angle_deg, 2.0);
+        assert_eq!(view.surface_analysis_uniforms(), (0, 0.0));
+        assert!(!view.any_extra());
+
+        view.surface_analysis = SurfaceAnalysisMode::Zebra;
+        view.zebra_stripes = 22.0;
+        assert!(view.any_extra());
+        assert_eq!(view.surface_analysis_uniforms(), (1, 22.0));
+
+        view.surface_analysis = SurfaceAnalysisMode::Curvature;
+        assert!(view.any_extra());
+        assert_eq!(view.surface_analysis_uniforms(), (2, 0.0));
+
+        view.surface_analysis = SurfaceAnalysisMode::DraftAngle;
+        view.draft_angle_deg = 3.5;
+        assert!(view.any_extra());
+        assert_eq!(view.surface_analysis_uniforms(), (3, 3.5));
+
+        // Legacy serialized settings without the new fields keep their defaults.
+        let legacy: ViewSettings =
+            serde_json::from_str(r#"{"edges":true}"#).expect("legacy settings parse");
+        assert_eq!(legacy.surface_analysis, SurfaceAnalysisMode::None);
+        assert_eq!(legacy.zebra_stripes, 14.0);
+        assert_eq!(legacy.draft_angle_deg, 2.0);
     }
 
     #[test]
