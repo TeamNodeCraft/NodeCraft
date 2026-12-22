@@ -16,6 +16,7 @@ use scx_boolean::BooleanOp;
 pub(crate) enum NodeOutput {
     Shape(SolidBody),
     Shapes(Vec<SolidBody>),
+    Script { bodies: Vec<SolidBody>, paths: Vec<nodecraft_script::ScriptPath> },
     Part(std::sync::Arc<crate::Part>),
     Sketch(std::sync::Arc<crate::SketchOutput>),
     Mesh(std::sync::Arc<nodecraft_protocol::Mesh>),
@@ -34,6 +35,14 @@ impl NodeOutput {
     pub(crate) fn into_shapes(self) -> Option<Vec<SolidBody>> {
         match self {
             Self::Shapes(shapes) => Some(shapes),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_script(self) -> Option<(Vec<SolidBody>, Vec<nodecraft_script::ScriptPath>)> {
+        match self {
+            Self::Script { bodies, paths } => Some((bodies, paths)),
+            Self::Shapes(bodies) => Some((bodies, Vec::new())),
             _ => None,
         }
     }
@@ -64,6 +73,7 @@ impl NodeOutput {
         match self {
             Self::Shape(_) => "shape",
             Self::Shapes(_) => "shapes",
+            Self::Script { .. } => "script",
             Self::Part(_) => "part",
             Self::Sketch(_) => "sketch",
             Self::Mesh(_) => "mesh",
@@ -344,9 +354,8 @@ impl ExactNodeTask {
                 boolean_shape(kernel, results)
             }
             Self::Script { language, code, params, named_inputs } => {
-                let (bodies, _warnings) =
-                    run_script_task(kernel, &language, &code, &params, named_inputs)?;
-                Ok(NodeOutput::Shapes(bodies))
+                let out = run_script_task(kernel, &language, &code, &params, named_inputs)?;
+                Ok(NodeOutput::Script { bodies: out.bodies, paths: out.paths })
             }
             Self::Custom(task) => task(kernel).map(|result| result.output),
         }
@@ -483,15 +492,15 @@ fn run_script_task(
     code: &str,
     params: &serde_json::Map<String, serde_json::Value>,
     named_inputs: Vec<(String, Vec<SolidBody>)>,
-) -> Result<(Vec<SolidBody>, Vec<String>), String> {
+) -> Result<nodecraft_script::ScriptOutput, String> {
     match language {
-        "rhai" => crate::script_rhai::run_rhai_script_with_named_inputs(
+        "rhai" => crate::script_rhai::run_rhai_script_output_with_named_inputs(
             kernel,
             code,
             params,
             named_inputs,
         ),
-        "partdown" => crate::script_partdown::run_partdown_script_with_named_inputs(
+        "partdown" => crate::script_partdown::run_partdown_script_output_with_named_inputs(
             kernel,
             code,
             params,
@@ -529,9 +538,11 @@ impl ExactNodeTask {
                 Ok(TaskResult { output, warnings })
             }
             Self::Script { language, code, params, named_inputs } => {
-                let (bodies, warnings) =
-                    run_script_task(kernel, &language, &code, &params, named_inputs)?;
-                Ok(TaskResult { output: NodeOutput::Shapes(bodies), warnings })
+                let out = run_script_task(kernel, &language, &code, &params, named_inputs)?;
+                Ok(TaskResult {
+                    output: NodeOutput::Script { bodies: out.bodies, paths: out.paths },
+                    warnings: out.warnings,
+                })
             }
             Self::Custom(task) => task(kernel),
             other => other.run(kernel).map(TaskResult::from),

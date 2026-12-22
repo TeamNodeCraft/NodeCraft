@@ -44,21 +44,67 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows x64
+    name: Windows x64 portable
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build
+      - name: Build portable executable (static CRT)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release --locked --manifest-path rust/Cargo.toml -p nodecraft
-      - name: Package
+      - name: Verify static CRT (no VCRUNTIME140 / MSVCP140 dependency)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item rust/target/release/nodecraft.exe dist/NodeCraft.exe
-          Compress-Archive -Path dist/NodeCraft.exe -DestinationPath NodeCraft-windows-x64.zip -Force
+          $exe = "rust/target/release/nodecraft.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = & $dumpbin /dependents $exe | Out-String
+          Write-Host $deps
+          if ($deps -match '(?i)(VCRUNTIME140|MSVCP140|CONCRT140)') {
+            throw "nodecraft.exe dynamically depends on MSVC runtime DLLs; expected static CRT."
+          }
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $stage = "dist/NodeCraft"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item rust/target/release/nodecraft.exe "$stage/NodeCraft.exe"
+          Set-Content -Path "$stage/portable.txt" -Value "NodeCraft stores settings in ./config/settings.json when this file is present."
+          if (Test-Path examples) {
+            Copy-Item -Recurse -Force examples "$stage/examples"
+          }
+          Compress-Archive -Path $stage -DestinationPath NodeCraft-windows-x64-portable.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: NodeCraft-windows-x64
-          path: NodeCraft-windows-x64.zip
+          name: NodeCraft-windows-x64-portable
+          path: NodeCraft-windows-x64-portable.zip
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [macos, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 \
+            || gh release create "$TAG" --title "NodeCraft $TAG" --generate-notes
+          gh release upload "$TAG" \
+            artifacts/NodeCraft-macos-universal/NodeCraft-macos-universal.zip \
+            artifacts/NodeCraft-windows-x64-portable/NodeCraft-windows-x64-portable.zip \
+            --clobber

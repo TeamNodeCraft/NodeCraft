@@ -28,12 +28,53 @@ impl<'a, 'k> PdEnv<'a, 'k> {
             "revolve" => self.eval_revolve(name, args),
             "loft" => self.eval_loft(name, args),
             "tube" => self.eval_tube(name, args),
+            "path" => self.eval_path_feature(name, args, false),
+            "curve" => self.eval_path_feature(name, args, true),
             "shell" => self.eval_shell(name, args),
             "mirror" => self.eval_mirror_feature(name, args),
             "repeat" => self.eval_repeat_feature(name, args),
             "spin" => self.eval_spin_feature(name, args),
             other => Err(format!("feature `{other}(...)` is not yet implemented")),
         }
+    }
+
+    fn eval_path_feature(
+        &mut self,
+        _name: &str,
+        args: &[CallArg],
+        default_smooth: bool,
+    ) -> Result<(), String> {
+        let along = if let Some(v) = self.eval_named_opt(args, "along")? {
+            v
+        } else {
+            self.eval_pos_arg(args, 0)?
+        };
+        let raw_pts = match along {
+            PdValue::List(items) => {
+                items.iter().map(PdValue::as_point3).collect::<Result<Vec<_>, _>>()?
+            }
+            _ => return Err("path/curve expects a list of 3D points (`along: [...]`)".into()),
+        };
+        let smooth =
+            self.eval_named_opt(args, "smooth")?.map(|v| v.as_bool()).unwrap_or(default_smooth);
+        let closed = self.eval_named_opt(args, "closed")?.is_some_and(|v| v.as_bool());
+        let samples = self
+            .eval_named_opt(args, "samples")?
+            .and_then(|v| v.as_f64().ok())
+            .map(|n| n.round().clamp(2.0, 64.0) as usize)
+            .unwrap_or(12);
+
+        let (points, fit) = if smooth {
+            let sampled = crate::sample_catmull_rom_3d(&raw_pts, samples, closed);
+            (sampled, Some(raw_pts))
+        } else {
+            let mut pts = raw_pts;
+            if closed && pts.len() >= 2 && pts.first() != pts.last() {
+                pts.push(pts[0]);
+            }
+            (pts, None)
+        };
+        self.host.emit_path(points, fit)
     }
 
     fn eval_extrude(&mut self, name: &str, args: &[CallArg]) -> Result<(), String> {

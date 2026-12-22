@@ -3,10 +3,14 @@
 
 use std::borrow::Cow;
 
+use nodecraft_solidcore::scx_make;
+use nodecraft_solidcore::scx_num::units::Length;
+use nodecraft_solidcore::scx_num::vector2d::Point2;
+use nodecraft_solidcore::scx_nurbs_surface::{Net, ParamAxis, fit};
+use nodecraft_solidcore::scx_surface::Surface;
 use nodecraft_solidcore::{Brep, SolidBody};
 use scx_brep::EdgeId;
 use scx_local::Continuation;
-use scx_num::units::Length;
 
 use super::{BuiltinNode, NodeView, PartEval};
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
@@ -73,6 +77,78 @@ fn resolve_boundary_edges(
         return Err("Surface Extend: sheet body has no open boundary edges to extend".into());
     }
     Ok(open)
+}
+
+/// When `scx_local::extend_sheet` extends an untrimmed NURBS sheet, the
+/// resulting knot vector / extrapolated margins can become overly dense or
+/// ill-conditioned for downstream `scx_offset::thicken` (causing 200x+
+/// slowdowns). Re-fitting a single untrimmed 4-edge NURBS face onto a clean
+/// uniform `[0, 1] x [0, 1]` degree-3x3 surface preserves the extended
+/// geometry while keeping downstream thickening and trimming sub-second.
+fn try_refit_clean_extended_nurbs(
+    brep: &Brep,
+    kernel: &mut crate::kernel_pool::Kernel,
+) -> Option<Brep> {
+    let mut faces = brep.faces();
+    let face = faces.next()?;
+    if faces.next().is_some() {
+        return None;
+    }
+    if face.loops().count() != 1 || scx_stitch::open_edges(brep.inner()).len() != 4 {
+        return None;
+    }
+    let Surface::Nurbs(nurbs) = face.surface() else {
+        return None;
+    };
+    let uk = nurbs.knots(ParamAxis::U);
+    let vk = nurbs.knots(ParamAxis::V);
+    let (&u0, &u1, &v0, &v1) = (uk.first()?, uk.last()?, vk.first()?, vk.last()?);
+    if !(u1 > u0 + 1.0e-9 && v1 > v0 + 1.0e-9) {
+        return None;
+    }
+
+    // Verify the natural domain corners lie on the extended face's bounding box
+    // (skip refit if the face is trimmed to a strict sub-region of its UV domain).
+    let (lo, hi) = brep.bounds()?;
+    let diag = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2) + (hi[2] - lo[2]).powi(2))
+        .sqrt()
+        .max(1.0);
+    let corner_tol = diag * 0.02 + 0.5;
+    for &(u, v) in &[(u0, v0), (u1, v0), (u1, v1), (u0, v1)] {
+        let p = face.surface().point(Point2::new(u, v));
+        if p.x < lo[0] - corner_tol
+            || p.x > hi[0] + corner_tol
+            || p.y < lo[1] - corner_tol
+            || p.y > hi[1] + corner_tol
+            || p.z < lo[2] - corner_tol
+            || p.z > hi[2] + corner_tol
+        {
+            return None;
+        }
+    }
+
+    let u_count = nurbs.points().nrows().clamp(8, 20);
+    let v_count = nurbs.points().ncols().clamp(8, 20);
+    let mut grid = Vec::with_capacity(u_count * v_count);
+    for iu in 0..u_count {
+        let su = iu as f64 / (u_count - 1) as f64;
+        let u = u0 + (u1 - u0) * su;
+        for iv in 0..v_count {
+            let sv = iv as f64 / (v_count - 1) as f64;
+            let v = v0 + (v1 - v0) * sv;
+            let p = face.surface().point(Point2::new(u, v));
+            grid.push([p.x, p.y, p.z]);
+        }
+    }
+
+    let net = Net::new(u_count, v_count, grid).ok()?;
+    let u_params: Vec<f64> = (0..u_count).map(|i| i as f64 / (u_count - 1) as f64).collect();
+    let v_params: Vec<f64> = (0..v_count).map(|i| i as f64 / (v_count - 1) as f64).collect();
+    let deg_u = (u_count - 1).min(3);
+    let deg_v = (v_count - 1).min(3);
+    let surface = fit::interpolate(&net, &u_params, &v_params, (deg_u, deg_v)).ok()?;
+    let made = kernel.with_cx(|cx| scx_make::nurbs_sheet(surface, None, cx)).ok()?;
+    Some(Brep::new(made.body))
 }
 
 impl BuiltinNode for SurfaceExtendNode {
@@ -150,6 +226,9 @@ impl BuiltinNode for SurfaceExtendNode {
                     }
                     Err(err) => return Err(format!("Surface Extend failed: {err}")),
                 };
+
+                let extended_brep =
+                    try_refit_clean_extended_nurbs(&extended_brep, kernel).unwrap_or(extended_brep);
 
                 Ok(TaskResult {
                     output: NodeOutput::Shape(SolidBody::new(extended_brep)),

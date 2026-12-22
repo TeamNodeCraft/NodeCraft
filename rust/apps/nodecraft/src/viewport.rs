@@ -201,6 +201,9 @@ pub struct ViewSettings {
     /// Minimum draft-angle threshold in degrees for Draft Angle analysis (`0.5..=10.0`).
     #[serde(default = "default_draft_angle_deg")]
     pub draft_angle_deg: f32,
+    /// Sensitivity multiplier for Signed Mean Curvature analysis (`10..=500`).
+    #[serde(default = "default_curvature_scale")]
+    pub curvature_scale: f32,
     /// PBR material roughness.
     pub roughness: f32,
     /// PBR material metallic fraction.
@@ -269,6 +272,11 @@ pub fn default_zebra_stripes() -> f32 {
 #[must_use]
 pub fn default_draft_angle_deg() -> f32 {
     2.0
+}
+
+#[must_use]
+pub fn default_curvature_scale() -> f32 {
+    120.0
 }
 
 /// Default multiplier for direct and ambient/IBL lighting intensity.
@@ -412,6 +420,7 @@ impl Default for ViewSettings {
             surface_analysis: SurfaceAnalysisMode::None,
             zebra_stripes: default_zebra_stripes(),
             draft_angle_deg: default_draft_angle_deg(),
+            curvature_scale: default_curvature_scale(),
             roughness: 0.42,
             metallic: 0.0,
             override_material: false,
@@ -458,7 +467,7 @@ impl ViewSettings {
         match self.effective_surface_analysis() {
             SurfaceAnalysisMode::None => (0, 0.0),
             SurfaceAnalysisMode::Zebra => (1, self.zebra_stripes.clamp(6.0, 32.0)),
-            SurfaceAnalysisMode::Curvature => (2, 0.0),
+            SurfaceAnalysisMode::Curvature => (2, self.curvature_scale.clamp(10.0, 500.0)),
             SurfaceAnalysisMode::DraftAngle => (3, self.draft_angle_deg.clamp(0.5, 10.0)),
         }
     }
@@ -729,6 +738,41 @@ fn related_parameter_keys(info: &ProvenanceNodeInfo, trail: &[String]) -> Vec<St
 pub enum ProvenanceQuickAction {
     SetValue { node_id: String, field: String, value: serde_json::Value },
     ToggleSuppressed { node_id: String },
+}
+
+/// Short settle window after the most recent camera orbit/pan/zoom delta so
+/// 60 Hz trackpad events on 120 Hz displays do not flicker 3D hover selection
+/// on intermediate frames.
+const CAMERA_NAV_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+fn step_camera_nav_active(
+    last_nav_at: &mut Option<std::time::Instant>,
+    nav_now_active: bool,
+    now: std::time::Instant,
+) -> bool {
+    if nav_now_active {
+        *last_nav_at = Some(now);
+        return true;
+    }
+    if let Some(last) = *last_nav_at {
+        if now.saturating_duration_since(last) < CAMERA_NAV_SETTLE {
+            return true;
+        }
+        *last_nav_at = None;
+    }
+    false
+}
+
+/// Expand a provenance menu row's hit-test rectangle vertically by half the
+/// vertical `item_spacing` on both sides so adjacent rows meet edge-to-edge
+/// with no dead gap between them, while keeping the visual row rectangle
+/// untouched.
+fn provenance_row_hit_rect(row_rect: egui::Rect, item_spacing_y: f32) -> egui::Rect {
+    let half_gap = (item_spacing_y * 0.5).max(0.0);
+    egui::Rect::from_min_max(
+        egui::pos2(row_rect.min.x, row_rect.min.y - half_gap),
+        egui::pos2(row_rect.max.x, row_rect.max.y + half_gap),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1024,6 +1068,10 @@ pub struct Viewport {
     /// owned it from its press. Every viewport consumer of the pointer reads
     /// this one decision instead of re-testing the hover position.
     chrome_pointer: Option<ChromePointer>,
+    /// Timestamp of the most recent camera orbit/pan/zoom navigation input so
+    /// 3D hover/selection stays disabled across inter-frame trackpad gaps until
+    /// rotation settles.
+    last_camera_nav_at: Option<std::time::Instant>,
     hovered_edge: Option<String>,
     hovered_face: Option<String>,
     /// Primary provenance node currently hovered in normal navigation.
@@ -1358,6 +1406,7 @@ impl Default for Viewport {
             chrome_blockers: Vec::new(),
             navigator_drag: crate::view_navigator::Drag::default(),
             chrome_pointer: None,
+            last_camera_nav_at: None,
             hovered_edge: None,
             hovered_face: None,
             hovered_provenance_node: None,
@@ -3404,7 +3453,9 @@ impl Viewport {
         } else {
             middle || secondary
         };
-        if (orbit_drag || pan_drag) && !chrome_owned {
+        let now_nav = std::time::Instant::now();
+        let active_mouse_nav = (orbit_drag || pan_drag) && !chrome_owned;
+        if active_mouse_nav {
             let delta = response.drag_delta();
             if orbit_drag {
                 self.camera.orbit(
@@ -3435,7 +3486,9 @@ impl Viewport {
         let pointer_button_blocked =
             pointer_over_overlay || chrome_owned || self.chrome_contains_pointer(ui, rect);
         let navigation_blocked = pointer_over_overlay;
-        if response.hovered() && !navigation_blocked && gesture.has_navigation() {
+        let active_gesture_nav =
+            response.hovered() && !navigation_blocked && gesture.has_navigation();
+        if active_gesture_nav {
             if (gesture.zoom - 1.0).abs() > f32::EPSILON {
                 // egui's zoom_delta grows when pinching out; camera distance shrinks.
                 self.camera.zoom_at(f64::from(1.0 / gesture.zoom), None);
@@ -3468,6 +3521,32 @@ impl Viewport {
         }
         if !gesture.has_navigation() {
             self.trackpad_orbit = None;
+        }
+        let nav_now_active = active_mouse_nav
+            || active_gesture_nav
+            || (!chrome_owned
+                && ui.ctx().input(|input| {
+                    input.pointer.middle_down()
+                        || (input.pointer.secondary_down()
+                            && self.secondary_click.max_distance_px >= RIGHT_CLICK_MAX_DRAG_PX)
+                }));
+        let camera_navigating =
+            step_camera_nav_active(&mut self.last_camera_nav_at, nav_now_active, now_nav);
+        if camera_navigating {
+            // Disable 3D hover/selection immediately before GPU upload so rotating
+            // never flashes stale or inter-frame hover highlights.
+            self.hovered_edge = None;
+            self.hovered_face = None;
+            self.hovered_provenance_node = None;
+            self.latest_hover_pick = None;
+            self.hover_pick_in_flight = None;
+            if !nav_now_active
+                && let Some(last) = self.last_camera_nav_at
+                && let Some(remaining) =
+                    CAMERA_NAV_SETTLE.checked_sub(now_nav.saturating_duration_since(last))
+            {
+                ui.ctx().request_repaint_after(remaining);
+            }
         }
 
         self.update_display_lod();
@@ -3537,7 +3616,7 @@ impl Viewport {
                     response.clicked(),
                     secondary_click,
                     pointer_button_blocked,
-                    orbit_drag || pan_drag || gesture.has_navigation(),
+                    camera_navigating,
                 );
                 self.draw_face_selection(ui, rect);
                 self.draw_face_hover(ui, rect);
@@ -3581,7 +3660,7 @@ impl Viewport {
                 response.clicked(),
                 secondary_click,
                 pointer_button_blocked,
-                orbit_drag || pan_drag || gesture.has_navigation(),
+                camera_navigating,
             );
             self.draw_face_selection(ui, rect);
             self.draw_face_hover(ui, rect);
@@ -3670,12 +3749,17 @@ impl Viewport {
             SelectionMode::Face => {
                 self.hovered_edge = None;
                 self.hovered_provenance_node = None;
-                self.pick_face(ui, viewport, clicked, blocked);
+                self.pick_face(ui, viewport, clicked && !navigating, blocked || navigating);
             }
             SelectionMode::Edge => {
                 self.hovered_face = None;
                 self.hovered_provenance_node = None;
-                self.update_edge_selection(ui, viewport, clicked, blocked);
+                self.update_edge_selection(
+                    ui,
+                    viewport,
+                    clicked && !navigating,
+                    blocked || navigating,
+                );
             }
             SelectionMode::Object => {
                 self.update_provenance_pick(
@@ -3739,6 +3823,9 @@ impl Viewport {
 
         if !allow_hover {
             self.hover_pick_in_flight = None;
+            if navigating {
+                self.latest_hover_pick = None;
+            }
         }
 
         if !allow_hover
@@ -4195,6 +4282,12 @@ impl Viewport {
                             egui::vec2(menu_width, 26.0),
                             egui::Sense::hover(),
                         );
+                        // Expand hit-testing vertically by half the vertical item spacing so
+                        // adjacent rows meet seamlessly with zero dead gap (preventing hover
+                        // preview fallback to the main node when moving between items), while
+                        // keeping `row_rect` unchanged for visual layout and highlight pills.
+                        let hit_rect =
+                            provenance_row_hit_rect(row_rect, ui.spacing().item_spacing.y);
                         let (label_rect, chevron_rect) = if split {
                             if submenu_on_left {
                                 (
@@ -4231,12 +4324,22 @@ impl Viewport {
                         } else {
                             (row_rect, None)
                         };
+                        let label_hit_rect = egui::Rect::from_min_max(
+                            egui::pos2(label_rect.min.x, hit_rect.min.y),
+                            egui::pos2(label_rect.max.x, hit_rect.max.y),
+                        );
+                        let chevron_hit_rect = chevron_rect.map(|rect| {
+                            egui::Rect::from_min_max(
+                                egui::pos2(rect.min.x, hit_rect.min.y),
+                                egui::pos2(rect.max.x, hit_rect.max.y),
+                            )
+                        });
                         let label_resp = ui.interact(
-                            label_rect,
+                            label_hit_rect,
                             egui::Id::new(("provenance-row-label", *node_id)),
                             egui::Sense::click(),
                         );
-                        let chevron_resp = chevron_rect.map(|rect| {
+                        let chevron_resp = chevron_hit_rect.map(|rect| {
                             ui.interact(
                                 rect,
                                 egui::Id::new(("provenance-row-chevron", *node_id)),
@@ -6331,7 +6434,16 @@ impl Viewport {
                             1,
                         );
                     }
-                    SurfaceAnalysisMode::None | SurfaceAnalysisMode::Curvature => {}
+                    SurfaceAnalysisMode::Curvature => {
+                        changed |= Self::settings_slider(
+                            ui,
+                            "Sensitivity",
+                            &mut edited.curvature_scale,
+                            10.0..=500.0,
+                            0,
+                        );
+                    }
+                    SurfaceAnalysisMode::None => {}
                 }
 
                 Self::settings_section(ui, "Lighting");
@@ -7575,7 +7687,9 @@ mod tests {
 
         view.surface_analysis = SurfaceAnalysisMode::Curvature;
         assert!(view.any_extra());
-        assert_eq!(view.surface_analysis_uniforms(), (2, 0.0));
+        assert_eq!(view.surface_analysis_uniforms(), (2, 120.0));
+        view.curvature_scale = 250.0;
+        assert_eq!(view.surface_analysis_uniforms(), (2, 250.0));
 
         view.surface_analysis = SurfaceAnalysisMode::DraftAngle;
         view.draft_angle_deg = 3.5;
@@ -8392,5 +8506,43 @@ mod tests {
         ];
         let related = related_parameter_keys(&info, &trail);
         assert_eq!(related, vec!["booster_h", "core_r", "interstage_h"]);
+    }
+
+    #[test]
+    fn provenance_row_hit_rects_have_no_vertical_gap_between_adjacent_items() {
+        let gap = 4.0;
+        let row_a = egui::Rect::from_min_size(egui::pos2(10.0, 40.0), egui::vec2(220.0, 26.0));
+        let row_b =
+            egui::Rect::from_min_size(egui::pos2(10.0, row_a.max.y + gap), egui::vec2(220.0, 26.0));
+        let hit_a = provenance_row_hit_rect(row_a, gap);
+        let hit_b = provenance_row_hit_rect(row_b, gap);
+        assert_eq!(hit_a.min.x, row_a.min.x);
+        assert_eq!(hit_a.max.x, row_a.max.x);
+        assert_eq!(hit_a.max.y, hit_b.min.y);
+        // Every point in the visual gap between row_a and row_b hits one of the two rows.
+        for step in 0..=8 {
+            let y = row_a.max.y + gap * (step as f32 / 8.0);
+            let p = egui::pos2(100.0, y);
+            assert!(
+                hit_a.contains(p) || hit_b.contains(p),
+                "pointer at y={y} fell into a dead gap between provenance rows"
+            );
+        }
+    }
+
+    #[test]
+    fn camera_navigation_suppresses_selection_across_inter_frame_gaps() {
+        let mut last_nav = None;
+        let t0 = std::time::Instant::now();
+        assert!(!step_camera_nav_active(&mut last_nav, false, t0));
+        // Frame 0: orbit delta arrives -> navigation active immediately.
+        assert!(step_camera_nav_active(&mut last_nav, true, t0));
+        // Frame 1 (16 ms later, no delta on 120 Hz intermediate frame) -> still suppressed.
+        let t1 = t0 + std::time::Duration::from_millis(16);
+        assert!(step_camera_nav_active(&mut last_nav, false, t1));
+        // Once rotation stops past the settle window -> selection cleanly re-enables.
+        let t2 = t0 + CAMERA_NAV_SETTLE + std::time::Duration::from_millis(5);
+        assert!(!step_camera_nav_active(&mut last_nav, false, t2));
+        assert!(last_nav.is_none());
     }
 }

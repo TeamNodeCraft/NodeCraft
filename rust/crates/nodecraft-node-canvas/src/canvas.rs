@@ -1716,6 +1716,15 @@ impl NodeEditor {
                 if let Some(drag) = &mut self.wire_drag {
                     if let Some(pointer) = ui.ctx().pointer_latest_pos() {
                         drag.current = pointer;
+                        if ui.ctx().input(|input| input.pointer.primary_down()) {
+                            let autoscroll = drag_autoscroll(canvas, pointer);
+                            if autoscroll != Vec2::ZERO {
+                                self.view_animation = None;
+                                self.pan_animation = None;
+                                self.pan -= autoscroll;
+                                ui.ctx().request_repaint();
+                            }
+                        }
                     }
                     if !ui.ctx().input(|input| input.pointer.primary_down()) {
                         let target = ui.ctx().pointer_latest_pos().and_then(|pointer| {
@@ -1737,12 +1746,16 @@ impl NodeEditor {
                                     drag.origin.port.to_owned(),
                                 )
                             };
-                            if port_compatible(document, &drag.origin, &target) {
-                                actions.push(NodeEditorAction::Connect { from, to, input, out });
-                            } else if let Some(insert) =
-                                auto_insert_spec(document, &drag.origin, &target)
-                            {
-                                match insert {
+                            match wire_drop_outcome(document, &drag.origin, &target) {
+                                WireDropOutcome::Direct => {
+                                    actions.push(NodeEditorAction::Connect {
+                                        from,
+                                        to,
+                                        input,
+                                        out,
+                                    });
+                                }
+                                WireDropOutcome::AutoInsert(insert) => match insert {
                                     AutoInsertSpec::Convert { target_type, swizzle } => {
                                         actions.push(NodeEditorAction::ConnectWithConvert {
                                             from,
@@ -1761,7 +1774,8 @@ impl NodeEditor {
                                             out,
                                         });
                                     }
-                                }
+                                },
+                                WireDropOutcome::Invalid => {}
                             }
                         }
                         self.wire_drag = None;
@@ -3051,15 +3065,16 @@ impl NodeEditor {
                     .and_then(|pointer| port_at(document, canvas, draw_pan, self.zoom, pointer))
                     .and_then(|active_port| match &self.wire_drag {
                         Some(drag) => {
-                            if active_port.node_id == drag.origin.node_id
-                                || active_port.is_input == drag.origin.is_input
-                            {
+                            let same_port = active_port.node_id == drag.origin.node_id
+                                && active_port.is_input == drag.origin.is_input
+                                && active_port.port == drag.origin.port;
+                            if same_port {
                                 None
                             } else {
-                                let invalid =
-                                    !port_compatible(document, &drag.origin, &active_port)
-                                        && auto_insert_spec(document, &drag.origin, &active_port)
-                                            .is_none();
+                                let invalid = matches!(
+                                    wire_drop_outcome(document, &drag.origin, &active_port),
+                                    WireDropOutcome::Invalid
+                                );
                                 Some((active_port, invalid))
                             }
                         }
@@ -3102,19 +3117,21 @@ impl NodeEditor {
                         .pointer_latest_pos()
                         .and_then(|pointer| port_at(document, canvas, draw_pan, self.zoom, pointer))
                     {
-                        if target.node_id != drag.origin.node_id
-                            && target.is_input != drag.origin.is_input
-                        {
+                        let same_port = target.node_id == drag.origin.node_id
+                            && target.is_input == drag.origin.is_input
+                            && target.port == drag.origin.port;
+                        if !same_port {
                             end = target.position;
-                            invalid_snap = !port_compatible(document, &drag.origin, &target)
-                                && auto_insert_spec(document, &drag.origin, &target).is_none();
+                            invalid_snap = matches!(
+                                wire_drop_outcome(document, &drag.origin, &target),
+                                WireDropOutcome::Invalid
+                            );
                         }
                     }
-                    let (wire_start, wire_end) = if drag.origin.is_input {
-                        (end, drag.origin.position)
-                    } else {
-                        (drag.origin.position, end)
-                    };
+                    let origin_pos =
+                        port_screen_position(document, &drag.origin, canvas, draw_pan, self.zoom);
+                    let (wire_start, wire_end) =
+                        if drag.origin.is_input { (end, origin_pos) } else { (origin_pos, end) };
                     if invalid_snap {
                         dashed_curve_with_colour(
                             &painter,
@@ -4194,6 +4211,31 @@ fn port_x(rect: Rect, index: usize, count: usize, scale: f32) -> f32 {
     left + span * index as f32 / (count - 1) as f32
 }
 
+/// Live screen-space position of a port derived from the shared `node_rect` +
+/// `port_x` transform, so a dragged wire's anchor always moves in lockstep with
+/// its node when the canvas pans, autoscrolls, or zooms.
+fn port_screen_position(
+    document: &GraphDocument,
+    port: &WirePort,
+    canvas: Rect,
+    pan: Vec2,
+    zoom: f32,
+) -> Pos2 {
+    let Some(node) = document.nodes.iter().find(|n| n.id == port.node_id) else {
+        return port.position;
+    };
+    let rect = node_rect(node, canvas, pan, zoom);
+    if port.is_input {
+        let inputs = node_inputs(node);
+        let index = port_index(&inputs, &port.port);
+        Pos2::new(port_x(rect, index, inputs.len(), zoom), rect.min.y)
+    } else {
+        let outputs = node_outputs(node);
+        let index = port_index(&outputs, &port.port);
+        Pos2::new(port_x(rect, index, outputs.len(), zoom), rect.max.y)
+    }
+}
+
 fn port_at(
     document: &GraphDocument,
     canvas: Rect,
@@ -4244,11 +4286,68 @@ fn port_at(
     best.map(|(_, port)| port)
 }
 
+/// Returns `true` if adding a directed connection `from -> to` would introduce
+/// a cycle in `document.connections` (including self-loops `from == to`).
+fn would_create_cycle(document: &GraphDocument, from: &str, to: &str) -> bool {
+    if from == to {
+        return true;
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![to];
+    while let Some(current) = stack.pop() {
+        if current == from {
+            return true;
+        }
+        if !visited.insert(current) {
+            continue;
+        }
+        for conn in &document.connections {
+            if conn.from == current {
+                stack.push(conn.to.as_str());
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireDropOutcome {
+    Direct,
+    AutoInsert(AutoInsertSpec),
+    Invalid,
+}
+
+/// Single shared validity invariant for wire dragging, snapping, red `INVALID`
+/// feedback, compatible-port highlights, and drop execution.
+fn wire_drop_outcome(
+    document: &GraphDocument,
+    origin: &WirePort,
+    target: &WirePort,
+) -> WireDropOutcome {
+    if origin.node_id == target.node_id || origin.is_input == target.is_input {
+        return WireDropOutcome::Invalid;
+    }
+    let (out_port, in_port) = if origin.is_input { (target, origin) } else { (origin, target) };
+    if would_create_cycle(document, &out_port.node_id, &in_port.node_id) {
+        return WireDropOutcome::Invalid;
+    }
+    if port_compatible(document, origin, target) {
+        WireDropOutcome::Direct
+    } else if let Some(spec) = auto_insert_spec(document, origin, target) {
+        WireDropOutcome::AutoInsert(spec)
+    } else {
+        WireDropOutcome::Invalid
+    }
+}
+
 fn port_compatible(document: &GraphDocument, origin: &WirePort, target: &WirePort) -> bool {
     if origin.node_id == target.node_id || origin.is_input == target.is_input {
         return false;
     }
     let (out_port, in_port) = if origin.is_input { (target, origin) } else { (origin, target) };
+    if would_create_cycle(document, &out_port.node_id, &in_port.node_id) {
+        return false;
+    }
     let Some(out_node) = document.nodes.iter().find(|n| n.id == out_port.node_id) else {
         return false;
     };
@@ -4298,10 +4397,13 @@ fn auto_insert_spec(
     if origin.node_id == target.node_id || origin.is_input == target.is_input {
         return None;
     }
+    let (out_port, in_port) = if origin.is_input { (target, origin) } else { (origin, target) };
+    if would_create_cycle(document, &out_port.node_id, &in_port.node_id) {
+        return None;
+    }
     if port_compatible(document, origin, target) {
         return None;
     }
-    let (out_port, in_port) = if origin.is_input { (target, origin) } else { (origin, target) };
     let out_node = document.nodes.iter().find(|n| n.id == out_port.node_id)?;
     let in_node = document.nodes.iter().find(|n| n.id == in_port.node_id)?;
     let out_type = port_type_badge(out_node, &out_port.port, false);
@@ -9089,5 +9191,121 @@ mod tests {
             moved.is_some(),
             "MoveNodes must NOT be cleared by pointer_blockers while a node drag is active"
         );
+    }
+
+    #[test]
+    fn unconnectable_wire_targets_flag_invalid_for_same_direction_self_and_cycles() {
+        let mut doc = GraphDocument::new("wire-validity");
+        doc.nodes.push(nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "a".to_owned(),
+            node_type: "primitive".to_owned(),
+            values: serde_json::json!({"primitiveType": "box"}),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        doc.nodes.push(nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "b".to_owned(),
+            node_type: "translate".to_owned(),
+            values: serde_json::json!({}),
+            suppressed: false,
+            x: 0.0,
+            y: 200.0,
+        });
+        doc.nodes.push(nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "c".to_owned(),
+            node_type: "translate".to_owned(),
+            values: serde_json::json!({}),
+            suppressed: false,
+            x: 0.0,
+            y: 400.0,
+        });
+        doc.connections.push(nodecraft_session::GraphConnection {
+            from: "a".to_owned(),
+            to: "b".to_owned(),
+            out: "shape".to_owned(),
+            input: "shape".to_owned(),
+        });
+        doc.connections.push(nodecraft_session::GraphConnection {
+            from: "b".to_owned(),
+            to: "c".to_owned(),
+            out: "shape".to_owned(),
+            input: "shape".to_owned(),
+        });
+
+        let a_out = WirePort {
+            node_id: "a".into(),
+            port: "shape".into(),
+            is_input: false,
+            position: Pos2::ZERO,
+        };
+        let b_in = WirePort {
+            node_id: "b".into(),
+            port: "shape".into(),
+            is_input: true,
+            position: Pos2::ZERO,
+        };
+        let b_out = WirePort {
+            node_id: "b".into(),
+            port: "shape".into(),
+            is_input: false,
+            position: Pos2::ZERO,
+        };
+        let c_out = WirePort {
+            node_id: "c".into(),
+            port: "shape".into(),
+            is_input: false,
+            position: Pos2::ZERO,
+        };
+
+        // Output -> output (same direction) must flag Invalid.
+        assert_eq!(wire_drop_outcome(&doc, &a_out, &b_out), WireDropOutcome::Invalid);
+        // Self-loop (same node) must flag Invalid.
+        assert_eq!(wire_drop_outcome(&doc, &b_out, &b_in), WireDropOutcome::Invalid);
+        // Cycle (downstream c.out -> upstream b.in) must flag Invalid.
+        assert_eq!(wire_drop_outcome(&doc, &c_out, &b_in), WireDropOutcome::Invalid);
+        // Forward valid connection (a.out -> c.in) must succeed.
+        let c_in = WirePort {
+            node_id: "c".into(),
+            port: "shape".into(),
+            is_input: true,
+            position: Pos2::ZERO,
+        };
+        assert_eq!(wire_drop_outcome(&doc, &a_out, &c_in), WireDropOutcome::Direct);
+    }
+
+    #[test]
+    fn dragged_wire_origin_tracks_canvas_pan_and_zoom() {
+        let mut doc = GraphDocument::new("wire-pan");
+        doc.nodes.push(nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: "n1".to_owned(),
+            node_type: "primitive".to_owned(),
+            values: serde_json::json!({"primitiveType": "box"}),
+            suppressed: false,
+            x: 120.0,
+            y: 80.0,
+        });
+        let canvas = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(1000.0, 700.0));
+        let pan0 = Vec2::new(10.0, 20.0);
+        let zoom0 = 1.0;
+
+        let rect0 = node_rect(&doc.nodes[0], canvas, pan0, zoom0);
+        let out_pos0 = Pos2::new(port_x(rect0, 0, 1, zoom0), rect0.max.y);
+        let origin = port_at(&doc, canvas, pan0, zoom0, out_pos0).expect("origin port");
+        assert_eq!(port_screen_position(&doc, &origin, canvas, pan0, zoom0), out_pos0);
+
+        // Pan and zoom the canvas while holding the wire drag: origin must track the
+        // live port position, not the stale drag-start snapshot in `origin.position`.
+        let pan1 = Vec2::new(-180.0, 95.0);
+        let zoom1 = 1.5;
+        let live_pos = port_screen_position(&doc, &origin, canvas, pan1, zoom1);
+        let rect1 = node_rect(&doc.nodes[0], canvas, pan1, zoom1);
+        let expected1 = Pos2::new(port_x(rect1, 0, 1, zoom1), rect1.max.y);
+        assert_eq!(live_pos, expected1);
+        assert_ne!(live_pos, origin.position);
     }
 }

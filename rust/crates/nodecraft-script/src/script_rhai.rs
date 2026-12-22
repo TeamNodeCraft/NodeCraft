@@ -1012,30 +1012,66 @@ impl RhaiScx {
         self.with_host(|host| host.loft_circles(&parsed).map(|h| h as i64))
     }
 
+    fn parse_points_3d(
+        points: rhai::Array,
+        label: &str,
+    ) -> Result<Vec<[f64; 3]>, Box<rhai::EvalAltResult>> {
+        let mut pts = Vec::with_capacity(points.len());
+        for (i, item) in points.into_iter().enumerate() {
+            let row = item
+                .into_array()
+                .map_err(|_| rhai_err(format!("{label} point {i} must be [x, y, z]")))?;
+            if row.len() == 2 {
+                pts.push([as_f64(row[0].clone(), "x")?, as_f64(row[1].clone(), "y")?, 0.0]);
+            } else if row.len() == 3 {
+                pts.push([
+                    as_f64(row[0].clone(), "x")?,
+                    as_f64(row[1].clone(), "y")?,
+                    as_f64(row[2].clone(), "z")?,
+                ]);
+            } else {
+                return Err(rhai_err(format!(
+                    "{label} point {i} expected 2 or 3 numbers, got {}",
+                    row.len()
+                )));
+            }
+        }
+        Ok(pts)
+    }
+
     fn pipe(
         &mut self,
         points: rhai::Array,
         radius: rhai::Dynamic,
     ) -> Result<i64, Box<rhai::EvalAltResult>> {
-        let mut pts = Vec::with_capacity(points.len());
-        for (i, item) in points.into_iter().enumerate() {
-            let row = item
-                .into_array()
-                .map_err(|_| rhai_err(format!("pipe point {i} must be [x, y, z]")))?;
-            if row.len() != 3 {
-                return Err(rhai_err(format!(
-                    "pipe point {i} expected 3 numbers, got {}",
-                    row.len()
-                )));
-            }
-            pts.push([
-                as_f64(row[0].clone(), "x")?,
-                as_f64(row[1].clone(), "y")?,
-                as_f64(row[2].clone(), "z")?,
-            ]);
-        }
+        let pts = Self::parse_points_3d(points, "pipe")?;
         let r = as_f64(radius, "radius")?;
         self.with_host(|host| host.pipe(&pts, r).map(|h| h as i64))
+    }
+
+    fn emit_path_open(&mut self, points: rhai::Array) -> Result<(), Box<rhai::EvalAltResult>> {
+        let pts = Self::parse_points_3d(points, "path")?;
+        self.with_host(|host| host.emit_path(pts, None))
+    }
+
+    fn emit_path_closed(&mut self, points: rhai::Array) -> Result<(), Box<rhai::EvalAltResult>> {
+        let mut pts = Self::parse_points_3d(points, "path_closed")?;
+        if pts.len() >= 2 && pts.first() != pts.last() {
+            pts.push(pts[0]);
+        }
+        self.with_host(|host| host.emit_path(pts, None))
+    }
+
+    fn emit_spline_open(&mut self, points: rhai::Array) -> Result<(), Box<rhai::EvalAltResult>> {
+        let pts = Self::parse_points_3d(points, "spline")?;
+        let sampled = crate::sample_catmull_rom_3d(&pts, 12, false);
+        self.with_host(|host| host.emit_path(sampled, Some(pts)))
+    }
+
+    fn emit_spline_closed(&mut self, points: rhai::Array) -> Result<(), Box<rhai::EvalAltResult>> {
+        let pts = Self::parse_points_3d(points, "spline_closed")?;
+        let sampled = crate::sample_catmull_rom_3d(&pts, 12, true);
+        self.with_host(|host| host.emit_path(sampled, Some(pts)))
     }
 
     fn mirror(
@@ -1303,6 +1339,11 @@ fn register_scx(engine: &mut rhai::Engine) {
     engine.register_fn("revolve_spline", RhaiScx::revolve_spline_full);
     engine.register_fn("loft_circles", RhaiScx::loft_circles);
     engine.register_fn("pipe", RhaiScx::pipe);
+    engine.register_fn("path", RhaiScx::emit_path_open);
+    engine.register_fn("path_closed", RhaiScx::emit_path_closed);
+    engine.register_fn("spline", RhaiScx::emit_spline_open);
+    engine.register_fn("spline_closed", RhaiScx::emit_spline_closed);
+    engine.register_fn("curve", RhaiScx::emit_spline_open);
     engine.register_fn("mirror", RhaiScx::mirror);
     engine.register_fn("place_on_normal", RhaiScx::place_on_normal);
     engine.register_fn("place_on_normal", RhaiScx::place_on_normal_map);
@@ -1572,7 +1613,11 @@ pub fn eval_param_expression(
     dynamic_to_scalar_json(&output)
 }
 
-fn extract_output_handles(value: rhai::Dynamic, uses_scx: bool) -> Result<Vec<BodyHandle>, String> {
+fn extract_output_handles(
+    value: rhai::Dynamic,
+    uses_scx: bool,
+    has_paths: bool,
+) -> Result<Vec<BodyHandle>, String> {
     if value.is_map() {
         let _ = extract_param_map(&value)?;
         return Ok(Vec::new());
@@ -1597,6 +1642,9 @@ fn extract_output_handles(value: rhai::Dynamic, uses_scx: bool) -> Result<Vec<Bo
         return as_usize_vec(arr, "script output handle").map_err(|e| e.to_string());
     }
     if value.is_unit() {
+        if has_paths {
+            return Ok(Vec::new());
+        }
         return Err(
             "script returned `()` instead of a body handle (omit trailing `;` on the final expression)"
                 .to_owned(),
@@ -1624,16 +1672,14 @@ pub fn run_rhai_script(
     run_rhai_script_with_named_inputs(kernel, code, params, named_inputs)
 }
 
-/// Evaluate a Rhai CAD script against `kernel` with `params` and `named_inputs`.
-///
-/// The worker's persistent [`Kernel`] is moved temporarily into an [`OwnedScxHost`]
-/// and restored via a drop guard on every exit path (including errors and panics).
-pub fn run_rhai_script_with_named_inputs(
+/// Evaluate a Rhai CAD script against `kernel` with `params` and `named_inputs`,
+/// returning both 3D solid bodies and any live 3D paths emitted via `scx.path` / `scx.spline`.
+pub fn run_rhai_script_output_with_named_inputs(
     kernel: &mut Kernel,
     code: &str,
     params: &serde_json::Map<String, serde_json::Value>,
     named_inputs: Vec<(String, Vec<SolidBody>)>,
-) -> Result<(Vec<SolidBody>, Vec<String>), String> {
+) -> Result<crate::ScriptOutput, String> {
     if cancel::current_stop().is_set() {
         return Err("cancelled".to_owned());
     }
@@ -1664,13 +1710,28 @@ pub fn run_rhai_script_with_named_inputs(
 
     let output =
         engine.eval_ast_with_scope::<rhai::Dynamic>(&mut scope, &ast).map_err(format_rhai_error)?;
-    let handles = extract_output_handles(output, uses_scx)?;
 
     let mut guard = shared.lock().map_err(|_| "script host mutex poisoned".to_owned())?;
     let host = guard.as_mut().ok_or_else(|| "script host is no longer active".to_owned())?;
-    let bodies = host.take_outputs(&handles)?;
+    let handles = extract_output_handles(output, uses_scx, host.has_paths())?;
+    let bodies = if handles.is_empty() { Vec::new() } else { host.take_outputs(&handles)? };
+    let paths = host.take_paths();
     let warnings = host.take_warnings();
-    Ok((bodies, warnings))
+    Ok(crate::ScriptOutput { bodies, paths, warnings })
+}
+
+/// Evaluate a Rhai CAD script against `kernel` with `params` and `named_inputs`.
+///
+/// The worker's persistent [`Kernel`] is moved temporarily into an [`OwnedScxHost`]
+/// and restored via a drop guard on every exit path (including errors and panics).
+pub fn run_rhai_script_with_named_inputs(
+    kernel: &mut Kernel,
+    code: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+    named_inputs: Vec<(String, Vec<SolidBody>)>,
+) -> Result<(Vec<SolidBody>, Vec<String>), String> {
+    let out = run_rhai_script_output_with_named_inputs(kernel, code, params, named_inputs)?;
+    Ok((out.bodies, out.warnings))
 }
 
 #[cfg(test)]

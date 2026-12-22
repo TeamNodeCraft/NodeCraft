@@ -7,13 +7,15 @@
 //! provide upstream solid bodies accessible by port name (`scx.input("name")`,
 //! `scx.inputs("name")`, `scx.has_input("name")`) or flat index (`scx.input(0)`).
 
+use std::sync::Arc;
+
 use nodecraft_node_contract::{
     DEFAULT_SCRIPT_CODE, DEFAULT_SCRIPT_LANGUAGE, is_reserved_script_field,
 };
 
 use super::{BuiltinNode, InputState, NodeView, PartEval};
 use crate::node_task::ExactNodeTask;
-use crate::{Part, RequestIndex};
+use crate::{Part, RequestIndex, SketchInstance, SketchOutput};
 
 /// Registered for the `script` contract id.
 pub(crate) struct ScriptNode;
@@ -100,9 +102,29 @@ impl BuiltinNode for ScriptNode {
             ctx.execute_warned(ExactNodeTask::Script { language, code, params, named_inputs })?;
         let crate::node_task::TaskResult { output, warnings } = result;
         ctx.warn(warnings);
-        let shapes =
-            output.into_shapes().ok_or_else(|| "Script task returned no shapes".to_owned())?;
-        Ok(Part::from_bodies(shapes).with_provenance(merged_provenance))
+        let (shapes, paths) =
+            output.into_script().ok_or_else(|| "Script task returned no output".to_owned())?;
+        let mut part = Part::from_bodies(shapes).with_provenance(merged_provenance);
+        if !paths.is_empty() {
+            let sketches: Vec<Arc<SketchOutput>> = paths
+                .into_iter()
+                .map(|path| Arc::new(SketchOutput::from_spline_3d(path.points, path.fit_points)))
+                .collect();
+            ctx.publish_sketch(node, sketches[0].clone());
+            part.sketches = sketches
+                .into_iter()
+                .map(|output| SketchInstance {
+                    placement: nodecraft_exact::Placement::from_matrix(
+                        nodecraft_exact::Affine3::from_linear_translation(
+                            output.rotation,
+                            output.offset,
+                        ),
+                    ),
+                    output,
+                })
+                .collect();
+        }
+        Ok(part)
     }
 
     fn export_terminal(&self) -> bool {
@@ -428,5 +450,64 @@ mod tests {
         assert_eq!(part.bodies.len(), 1);
         let vol = volume(&part.bodies[0].brep);
         assert!((vol - 120.0).abs() < 1.0e-3, "expected 120.0, got {vol}");
+    }
+
+    #[test]
+    fn rhai_and_partdown_script_paths_drive_downstream_pipe_node() {
+        for (lang, code) in [
+            (
+                "rhai",
+                r#"
+                    scx.spline([[0.0, 0.0, 0.0], [20.0, 0.0, 10.0], [40.0, 0.0, 0.0]]);
+                "#,
+            ),
+            (
+                "partdown",
+                r#"
+                    spine = curve(along: [[0, 0, 0], [20, 0, 10], [40, 0, 0]], samples: 8)
+                "#,
+            ),
+        ] {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "requestId": 1,
+                "targets": ["pipe"],
+                "meshTargets": [],
+                "binaryMesh": false,
+                "nodes": [
+                    {
+                        "id": "script",
+                        "type": "script",
+                        "cache": {"key": format!("script-{lang}")},
+                        "values": {
+                            "language": lang,
+                            "code": code
+                        }
+                    },
+                    {
+                        "id": "pipe",
+                        "type": "pipe",
+                        "cache": {"key": format!("pipe-{lang}")},
+                        "values": {
+                            "diameter": 4.0
+                        }
+                    }
+                ],
+                "connections": [
+                    {"from": "script", "to": "pipe", "in": "path", "out": "shape"}
+                ]
+            }))
+            .expect("script->pipe request");
+
+            let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+            assert!(
+                output.response.node_errors.is_empty(),
+                "{lang} script->pipe errors: {:?}",
+                output.response.node_errors
+            );
+            let part = output.exact_parts.get("pipe").expect("pipe exact part");
+            assert_eq!(part.bodies.len(), 1, "{lang} pipe should produce 1 solid body");
+            let vol = volume(&part.bodies[0].brep);
+            assert!(vol > 300.0, "{lang} pipe volume should be positive, got {vol}");
+        }
     }
 }

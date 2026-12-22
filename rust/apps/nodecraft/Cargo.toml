@@ -65,6 +65,9 @@ glam = { version = "0.30", features = ["bytemuck"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 nodecraft-macos = { path = "../../crates/nodecraft-macos" }
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 pollster = "1"
 nodecraft-solidcore = { path = "../../crates/nodecraft-solidcore" }

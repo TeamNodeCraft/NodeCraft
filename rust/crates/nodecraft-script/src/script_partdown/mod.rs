@@ -21,13 +21,14 @@ use crate::scx_host::{BodyHandle, ScxHost};
 use helpers::collect_idents;
 use types::{FaceSelection, FeatureRecord, PdFrame, PdSketch, PdValue, Shape2D};
 
-/// Evaluate a PartDown 2 script on the shared `scx` / SolidCore kernel pool.
-pub fn run_partdown_script_with_named_inputs(
+/// Evaluate a PartDown 2 script on the shared `scx` / SolidCore kernel pool,
+/// returning both 3D bodies and any live 3D paths emitted via `path(...)` / `curve(...)`.
+pub fn run_partdown_script_output_with_named_inputs(
     kernel: &mut Kernel,
     code: &str,
     params: &serde_json::Map<String, serde_json::Value>,
     named_inputs: Vec<(String, Vec<SolidBody>)>,
-) -> Result<(Vec<SolidBody>, Vec<String>), String> {
+) -> Result<crate::ScriptOutput, String> {
     let doc = parse_partdown(code).map_err(|diags| {
         diags
             .into_iter()
@@ -46,13 +47,25 @@ pub fn run_partdown_script_with_named_inputs(
         handles.push(h);
     }
     handles.extend(extra);
-    if handles.is_empty() {
-        return Err("PartDown script produced no solid geometry".into());
+    let paths = host.take_paths();
+    if handles.is_empty() && paths.is_empty() {
+        return Err("PartDown script produced no solid geometry or paths".into());
     }
-    let bodies = host.take_outputs(&handles)?;
+    let bodies = if handles.is_empty() { Vec::new() } else { host.take_outputs(&handles)? };
     let mut all_warnings = host.take_warnings();
     all_warnings.extend(warnings);
-    Ok((bodies, all_warnings))
+    Ok(crate::ScriptOutput { bodies, paths, warnings: all_warnings })
+}
+
+/// Evaluate a PartDown 2 script on the shared `scx` / SolidCore kernel pool.
+pub fn run_partdown_script_with_named_inputs(
+    kernel: &mut Kernel,
+    code: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+    named_inputs: Vec<(String, Vec<SolidBody>)>,
+) -> Result<(Vec<SolidBody>, Vec<String>), String> {
+    let out = run_partdown_script_output_with_named_inputs(kernel, code, params, named_inputs)?;
+    Ok((out.bodies, out.warnings))
 }
 
 struct PdEnv<'a, 'k> {
@@ -292,5 +305,25 @@ mod tests {
         let vol = bodies[0].volume().expect("volume");
         // Foot (40*60*5 = 12,000) + wall (40*50*5 = 10,000) - overlap (40*5*5 = 1,000) - 3 holes (~238) + fillet (~340) ≈ 21,000 mm^3
         assert!(vol > 18_000.0 && vol < 24_000.0, "unexpected bracket volume: {vol}");
+    }
+
+    #[test]
+    fn partdown_path_and_curve_emit_live_3d_paths() {
+        let mut kernel = Kernel::new();
+        let code = r#"
+spine = curve(along: [[0, 0, 0], [20, 5, 12], [40, 0, 4]], samples: 8)
+rail = path(along: [[0, -10, 0], [40, -10, 0]])
+"#;
+        let out = run_partdown_script_output_with_named_inputs(
+            &mut kernel,
+            code,
+            &serde_json::Map::new(),
+            Vec::new(),
+        )
+        .expect("PartDown path/curve script should evaluate");
+        assert!(out.bodies.is_empty());
+        assert_eq!(out.paths.len(), 2);
+        assert!(out.paths[0].points.len() > 10, "smooth curve should be interpolated");
+        assert_eq!(out.paths[1].points.len(), 2, "polyline path should preserve vertices");
     }
 }

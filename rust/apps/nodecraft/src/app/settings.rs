@@ -58,9 +58,26 @@ pub(super) fn current_config_platform() -> ConfigPlatform {
     }
 }
 
+/// Portable config detection: if a `portable.txt` marker file or a `config/`
+/// directory sits alongside the executable, store settings in `<exe_dir>/config`
+/// instead of the user's system profile directory.
+pub(super) fn portable_config_dir_for(exe_dir: &std::path::Path) -> Option<PathBuf> {
+    let config_dir = exe_dir.join("config");
+    if exe_dir.join("portable.txt").is_file() || config_dir.is_dir() {
+        Some(config_dir)
+    } else {
+        None
+    }
+}
+
 pub(super) fn settings_file() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("NODECRAFT_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join("settings.json"));
+    }
+    if let Some(dir) =
+        std::env::current_exe().ok().and_then(|exe| exe.parent().and_then(portable_config_dir_for))
+    {
+        return Some(dir.join("settings.json"));
     }
     let home = std::env::var_os("HOME");
     let appdata = std::env::var_os("APPDATA");
@@ -233,5 +250,32 @@ pub(super) fn apply_saved_theme(id: Option<&str>) {
             path: None,
         };
         let _ = crate::theme::load_preset(&default);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_config_dir_detects_marker_file_and_config_directory() {
+        let base =
+            std::env::temp_dir().join(format!("nodecraft-portable-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        // Neither portable.txt nor config/ -> not portable.
+        assert_eq!(portable_config_dir_for(&base), None);
+
+        // Creating portable.txt activates sibling config/.
+        std::fs::write(base.join("portable.txt"), "").expect("write marker");
+        assert_eq!(portable_config_dir_for(&base), Some(base.join("config")));
+
+        // Removing portable.txt and creating config/ also activates portable mode.
+        std::fs::remove_file(base.join("portable.txt")).expect("remove marker");
+        std::fs::create_dir_all(base.join("config")).expect("create config dir");
+        assert_eq!(portable_config_dir_for(&base), Some(base.join("config")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

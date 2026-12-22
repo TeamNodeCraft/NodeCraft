@@ -8,6 +8,84 @@ pub mod topo;
 
 pub use nodecraft_solidcore::ScxSession as Kernel;
 
+/// A live 3D curve or polyline emitted by a Rhai or PartDown script so a
+/// `script` node can drive downstream surfacing, sweep, pipe, trim, or
+/// curve-pattern nodes directly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptPath {
+    pub points: Vec<[f64; 3]>,
+    pub fit_points: Option<Vec<[f64; 3]>>,
+}
+
+/// Combined exact output of a Rhai or PartDown script: 3D bodies and/or live 3D paths.
+#[derive(Debug)]
+pub struct ScriptOutput {
+    pub bodies: Vec<nodecraft_solidcore::SolidBody>,
+    pub paths: Vec<ScriptPath>,
+    pub warnings: Vec<String>,
+}
+
+/// Smoothly interpolate a 3D point sequence via centripetal Catmull-Rom splines
+/// (open or closed). Returns the original polyline when fewer than 3 points are given.
+#[must_use]
+pub fn sample_catmull_rom_3d(
+    pts: &[[f64; 3]],
+    samples_per_seg: usize,
+    closed: bool,
+) -> Vec<[f64; 3]> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    if pts.len() == 2 {
+        let mut out = pts.to_vec();
+        if closed {
+            out.push(pts[0]);
+        }
+        return out;
+    }
+    let steps = samples_per_seg.clamp(2, 64);
+    let n = pts.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(seg_count * steps + 1);
+    let get = |idx: isize| -> [f64; 3] {
+        if closed {
+            pts[idx.rem_euclid(n as isize) as usize]
+        } else if idx < 0 {
+            [2.0 * pts[0][0] - pts[1][0], 2.0 * pts[0][1] - pts[1][1], 2.0 * pts[0][2] - pts[1][2]]
+        } else if idx >= n as isize {
+            [
+                2.0 * pts[n - 1][0] - pts[n - 2][0],
+                2.0 * pts[n - 1][1] - pts[n - 2][1],
+                2.0 * pts[n - 1][2] - pts[n - 2][2],
+            ]
+        } else {
+            pts[idx as usize]
+        }
+    };
+    for i in 0..seg_count {
+        let p0 = get(i as isize - 1);
+        let p1 = get(i as isize);
+        let p2 = get(i as isize + 1);
+        let p3 = get(i as isize + 2);
+        let start_s = if i == 0 { 0 } else { 1 };
+        for s in start_s..=steps {
+            let t = s as f64 / steps as f64;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let mut pt = [0.0; 3];
+            for k in 0..3 {
+                pt[k] = 0.5
+                    * ((2.0 * p1[k])
+                        + (-p0[k] + p2[k]) * t
+                        + (2.0 * p0[k] - 5.0 * p1[k] + 4.0 * p2[k] - p3[k]) * t2
+                        + (-p0[k] + 3.0 * p1[k] - 3.0 * p2[k] + p3[k]) * t3);
+            }
+            out.push(pt);
+        }
+    }
+    out
+}
+
 /// Small deterministic SplitMix64 generator for surface sampling.
 pub struct ScatterRng(u64);
 

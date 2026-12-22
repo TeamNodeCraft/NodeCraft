@@ -1060,16 +1060,24 @@ fn fs(in: Out) -> @location(0) vec4<f32> {
         let tone = mix(0.03, 0.98, stripe) * mix(1.0, 0.82, fresnel) + 0.06 * fresnel;
         return vec4<f32>(encode(vec3<f32>(tone)), u.params.x * in.alpha);
     } else if (u.analysis_mode == 2u) {
-        // Mode 2 — Curvature Map: real-time differential mean curvature from
-        // screen-space derivatives mapped through a 5-stop scientific colour ramp.
-        let dn = length(dpdx(n)) + length(dpdy(n));
-        let dp = max(length(dpdx(in.world)) + length(dpdy(in.world)), 1.0e-5);
-        let k = dn / dp;
-        let t = clamp(log2(1.0 + k * 25.0) / 5.0, 0.0, 1.0);
+        // Mode 2 — Signed Mean Curvature Map: real-time Weingarten trace from
+        // screen-space derivatives mapped through a 5-stop rainbow ramp centered
+        // at flat = green (0.5): concave -> blue/cyan, flat -> green, convex -> yellow/red.
+        let dpdx_w = dpdx(in.world);
+        let dpdy_w = dpdy(in.world);
+        let dndx = dpdx(n);
+        let dndy = dpdy(n);
+        let kx = dot(dndx, dpdx_w) / max(dot(dpdx_w, dpdx_w), 1.0e-8);
+        let ky = dot(dndy, dpdy_w) / max(dot(dpdy_w, dpdy_w), 1.0e-8);
+        let mean_k = 0.5 * (kx + ky);
+        let scale = max(u.analysis_param, 10.0);
+        let mag = log2(1.0 + abs(mean_k) * scale) / 3.2;
+        let signed = clamp(select(-mag, mag, mean_k >= 0.0), -1.0, 1.0);
+        let t = 0.5 + 0.5 * signed;
         let ramp = curvature_ramp(t);
         let key_dir = normalize(u.key_light.xyz);
-        let lambert = 0.62 + 0.38 * max(dot(n, key_dir), 0.0);
-        let rim = 0.08 * pow(1.0 - max(dot(n, v), 0.0), 2.5);
+        let lambert = 0.78 + 0.22 * max(dot(n, key_dir), 0.0);
+        let rim = 0.06 * pow(1.0 - max(dot(n, v), 0.0), 2.5);
         return vec4<f32>(encode(ramp * lambert + vec3<f32>(rim)), u.params.x * in.alpha);
     } else if (u.analysis_mode == 3u) {
         // Mode 3 — Draft Angle Map (pull direction +Z):

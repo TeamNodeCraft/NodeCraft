@@ -30,4 +30,19 @@ fn main() {
         }
     }
     println!("cargo:rustc-env=SOLIDCORE_GIT_HASH={solidcore}");
+
+    #[cfg(windows)]
+    {
+        let icon = format!("{manifest}/../../../windows/nodecraft.ico");
+        println!("cargo:rerun-if-changed={icon}");
+        let mut res = winresource::WindowsResource::new();
+        res.set("ProductName", "NodeCraft");
+        res.set("FileDescription", "NodeCraft — Procedural CAD");
+        if std::path::Path::new(&icon).is_file() {
+            res.set_icon(&icon);
+        }
+        if let Err(err) = res.compile() {
+            panic!("failed to compile Windows icon/version resource: {err}");
+        }
+    }
 }

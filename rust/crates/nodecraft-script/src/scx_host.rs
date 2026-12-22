@@ -71,6 +71,7 @@ impl KernelSlot<'_> {
 pub struct ScxHost<'a> {
     kernel: KernelSlot<'a>,
     bodies: Vec<SolidBody>,
+    paths: Vec<crate::ScriptPath>,
     inputs: Vec<BodyHandle>,
     named_inputs: BTreeMap<String, Vec<BodyHandle>>,
     warnings: Vec<String>,
@@ -138,7 +139,33 @@ impl<'a> ScxHost<'a> {
                 entry.push(handle);
             }
         }
-        Self { kernel, bodies, inputs, named_inputs, warnings: Vec::new() }
+        Self { kernel, bodies, paths: Vec::new(), inputs, named_inputs, warnings: Vec::new() }
+    }
+
+    /// Emit a live 3D curve/path from a script so downstream surfacing, sweep,
+    /// pipe, trim, or curve-pattern nodes can consume it directly.
+    pub fn emit_path(
+        &mut self,
+        points: Vec<[f64; 3]>,
+        fit_points: Option<Vec<[f64; 3]>>,
+    ) -> Result<(), String> {
+        if points.len() < 2 {
+            return Err("script path requires at least 2 3D points".into());
+        }
+        if points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite()) {
+            return Err("script path points must be finite numbers".into());
+        }
+        self.paths.push(crate::ScriptPath { points, fit_points });
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn has_paths(&self) -> bool {
+        !self.paths.is_empty()
+    }
+
+    pub fn take_paths(&mut self) -> Vec<crate::ScriptPath> {
+        std::mem::take(&mut self.paths)
     }
 
     fn from_slot(kernel: KernelSlot<'a>, input_bodies: Vec<SolidBody>) -> Self {

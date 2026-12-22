@@ -42,6 +42,26 @@ jobs:
           cargo test --manifest-path rust/Cargo.toml
           -p nodecraft -p nodecraft-node-canvas -p nodecraft-session
           -p nodecraft-layers
+      - name: Verify Windows portable static-CRT build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --manifest-path rust/Cargo.toml -p nodecraft
+          $exe = "rust/target/debug/nodecraft.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = & $dumpbin /dependents $exe | Out-String
+          Write-Host $deps
+          if ($deps -match '(?i)(VCRUNTIME140|MSVCP140|CONCRT140)') {
+            throw "nodecraft.exe dynamically depends on MSVC runtime DLLs; expected static CRT."
+          }
       # GitHub only shows job logs to signed-in users. When the tests fail on a
       # push, run them again (already built, so this is quick) with the output
       # captured, and attach it to the public `ci-logs` release so anyone can
