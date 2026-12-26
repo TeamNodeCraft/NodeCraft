@@ -37,6 +37,10 @@ mod gpu_ssao;
 #[cfg(feature = "gpu-viewport")]
 mod gpu_viewport;
 mod hover;
+mod keyframe_editor;
+mod motion_plan_editor;
+mod optics_sim;
+mod physics_sim;
 mod plan_math;
 mod rich_tooltip;
 mod sketch_gui;
@@ -248,19 +252,12 @@ fn layout_document(path: Option<PathBuf>, mode: &str) -> eframe::Result {
                 .collect()
         })
         .unwrap_or_default();
-    nodecraft_node_canvas::canvas::separate_overlapping_frames(&document, &mut positions);
+    let note_positions =
+        nodecraft_node_canvas::canvas::separate_overlapping_frames(&document, &mut positions);
 
-    let target_nodes = if let Some(root_nodes) = raw
-        .get_mut("root")
-        .and_then(|r| r.get_mut("nodes"))
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        Some(root_nodes)
-    } else {
-        raw.get_mut("nodes").and_then(serde_json::Value::as_array_mut)
-    };
-    if let Some(arr) = target_nodes {
-        for item in arr.iter_mut() {
+    for (list, positions) in [("nodes", &positions), ("notes", &note_positions)] {
+        let items = raw.pointer_mut(&format!("/root/{list}")).and_then(|v| v.as_array_mut());
+        for item in items.into_iter().flatten() {
             if let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
                 && let Some(&(x, y)) = positions.get(id)
             {
@@ -363,7 +360,7 @@ fn check(path: Option<PathBuf>) -> eframe::Result {
     for (node_id, report) in &evaluation.node_reports {
         let summary: Vec<String> = report
             .iter()
-            .filter(|(k, _)| k.as_str() != "table")
+            .filter(|(k, _)| k.as_str() != "table" && !k.starts_with('_'))
             .map(|(k, v)| format!("{k}={v}"))
             .collect();
         println!("  report {node_id}: {}", summary.join(" "));

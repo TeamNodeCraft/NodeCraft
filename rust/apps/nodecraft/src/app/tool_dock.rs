@@ -2,7 +2,28 @@
 
 use super::*;
 use nodecraft_dock::{DockItem, DockMetrics, DockStyle, paint_background};
-use nodecraft_node_contract::{DockSection, NodeMetadata, PrimitiveMetadata};
+use nodecraft_node_contract::{DockMode, DockSection, NodeMetadata, PrimitiveMetadata};
+
+const MODE_BADGE_HEIGHT: f32 = 44.0;
+
+fn mode_icon(mode: DockMode) -> (&'static str, &'static [u8]) {
+    match mode {
+        DockMode::Cad => {
+            ("mode-cad", include_bytes!("../../../../../vendor/iconify-design/nodes/box.svg"))
+        }
+        DockMode::Surfacing => {
+            ("mode-surf", include_bytes!("../../../../../vendor/iconify-design/nodes/patch.svg"))
+        }
+        DockMode::Fabrication => (
+            "mode-fab",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/fabrication.svg"),
+        ),
+        DockMode::Motion => {
+            ("mode-mot", include_bytes!("../../../../../vendor/iconify-design/animate.svg"))
+        }
+    }
+}
+
 use std::sync::OnceLock;
 
 const TOOL_METRICS: DockMetrics = DockMetrics::DEFAULT;
@@ -42,30 +63,54 @@ fn shortcut_pressed(ctx: &egui::Context, text: &str) -> bool {
         .is_some_and(|shortcut| ctx.input_mut(|input| input.consume_shortcut(&shortcut)))
 }
 
-pub(super) fn tool_dock_height() -> f32 {
-    // One place for the dock's vertical metrics: search, separator, every
-    // category row, the grip, and the gaps between them.
-    let mut height = TOOL_METRICS.padding;
-    height += TOOL_METRICS.row_size(); // search
-    height += TOOL_METRICS.gap;
-    height += TOOL_METRICS.search_separator;
-    height += TOOL_METRICS.gap;
-    for index in 0..ToolSection::ALL.len() {
-        height += TOOL_METRICS.row_size();
-        if index + 1 < ToolSection::ALL.len() {
-            height += TOOL_METRICS.gap;
-        }
-    }
-    height += TOOL_METRICS.gap;
-    height += TOOL_METRICS.grip_height;
-    height += TOOL_METRICS.padding;
-    height
+pub(super) fn tool_dock_height(mode: DockMode) -> f32 {
+    // One place for the dock's vertical metrics: search, the shared rows, the
+    // mode's rows, the mode badge and the grip, with a divider between each
+    // block and a gap between rows.
+    let rows = |count: usize| {
+        count as f32 * TOOL_METRICS.row_size() + count.saturating_sub(1) as f32 * TOOL_METRICS.gap
+    };
+    TOOL_METRICS.padding
+        + TOOL_METRICS.row_size() // search
+        + TOOL_METRICS.search_separator
+        + rows(DockSection::SHARED.len())
+        + TOOL_METRICS.search_separator
+        + rows(mode.own_sections().len())
+        + TOOL_METRICS.search_separator
+        + MODE_BADGE_HEIGHT
+        + TOOL_METRICS.gap
+        + TOOL_METRICS.grip_height
+        + TOOL_METRICS.padding
+}
+
+/// The tallest mode's height. The dock is placed as if it always had this
+/// height, so its top edge, and with it every shared button, stays put when the
+/// mode changes.
+fn tool_dock_slot_height() -> f32 {
+    DockMode::ALL.into_iter().map(tool_dock_height).fold(0.0, f32::max)
+}
+
+fn dock_divider(ui: &mut egui::Ui, theme: &crate::theme::Theme) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::Vec2::new(TOOL_METRICS.width, TOOL_METRICS.search_separator),
+        egui::Sense::hover(),
+    );
+    let centre = rect.center();
+    ui.painter().line_segment(
+        [egui::Pos2::new(centre.x - 12.0, centre.y), egui::Pos2::new(centre.x + 12.0, centre.y)],
+        egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
+    );
 }
 
 pub(super) fn tool_dock_rect(panel: egui::Rect, offset_y: f32, height: f32) -> egui::Rect {
+    dock_rect_in_slot(panel, offset_y, tool_dock_slot_height(), height)
+}
+
+/// Centre a `slot`-tall space in the panel and place the dock at its top.
+fn dock_rect_in_slot(panel: egui::Rect, offset_y: f32, slot: f32, height: f32) -> egui::Rect {
     let offset = TOOL_METRICS.edge_offset;
-    let top = (panel.center().y - height * 0.5 + offset_y)
-        .clamp(panel.top() + offset, (panel.bottom() - height - offset).max(panel.top() + offset));
+    let top = (panel.center().y - slot * 0.5 + offset_y)
+        .clamp(panel.top() + offset, (panel.bottom() - slot - offset).max(panel.top() + offset));
     egui::Rect::from_min_size(
         egui::Pos2::new(panel.min.x + offset, top),
         egui::Vec2::new(TOOL_METRICS.width, height),
@@ -82,18 +127,19 @@ pub(super) struct ToolItem {
     /// A split item's secondary menu. The primary click adds this item; the
     /// chevron opens the listed variants.
     pub(super) submenu: Option<&'static [ToolItem]>,
+    /// The contract submenu that holds this item, if any.
+    in_submenu: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolDockFocus {
     Search,
     Root { index: usize },
-    Menu { section: ToolSection },
+    Menu { section: DockSection },
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct ToolGroup {
-    heading: Option<&'static str>,
     tools: &'static [ToolItem],
 }
 
@@ -207,124 +253,292 @@ fn paint_menu_row_icon(
         .paint_at(ui, icon_rect);
 }
 
+/// Where a search result lives: its button in the current dock, or the mode
+/// that has it when the current dock does not.
+fn search_origin(current: DockMode, section: DockSection) -> &'static str {
+    if current.shows(section) {
+        return section.label();
+    }
+    DockMode::first_showing(section).map_or(section.label(), DockMode::label)
+}
+
 #[derive(Clone)]
 enum MenuAction {
     Tool(ToolItem),
     Script(DocumentScript),
 }
 
+const SAVED_SCRIPTS: &str = "Saved Scripts";
+
+const MENU_ROW_HEIGHT: f32 = 28.0;
+const MENU_ROW_SPACING: f32 = 2.0;
+/// Vertical distance from one menu row to the next.
+const MENU_ROW_PITCH: f32 = MENU_ROW_HEIGHT + MENU_ROW_SPACING;
+/// Height a divider between two groups adds to a menu.
+const MENU_DIVIDER_PITCH: f32 = 11.0;
+const MENU_MARGIN: i8 = 8;
+const MENU_TITLE_HEIGHT: f32 = 18.0;
+/// Everything in a menu that is not a row or a divider.
+const MENU_CHROME_HEIGHT: f32 = MENU_MARGIN as f32 * 2.0 + 2.0 + MENU_TITLE_HEIGHT;
+const MENU_CHEVRON_WIDTH: f32 = 22.0;
+
+/// One menu row. A row with an action and a submenu is a split button: the row
+/// runs the action and its chevron opens the submenu. A row without an action
+/// only opens its submenu.
 #[derive(Clone)]
 struct MenuItem {
     label: String,
     hover: String,
-    submenu: Option<&'static [ToolItem]>,
-    action: MenuAction,
+    icon: (&'static str, &'static [u8]),
+    submenu: Option<Submenu>,
+    action: Option<MenuAction>,
 }
 
-struct MenuGroup {
-    heading: Option<&'static str>,
+#[derive(Clone)]
+struct Submenu {
+    title: &'static str,
     items: Vec<MenuItem>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ToolSection {
-    Create,
-    Axis,
-    Modify,
-    Boolean,
-    Pattern,
-    Organise,
-    Animate,
-    Io,
-    Maths,
-    Scripts,
+/// The open submenu, and its keyboard selection once the keyboard has moved
+/// into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OpenSubmenu {
+    title: &'static str,
+    index: Option<usize>,
 }
 
-impl ToolSection {
-    const ALL: [Self; 10] = [
-        Self::Create,
-        Self::Axis,
-        Self::Modify,
-        Self::Boolean,
-        Self::Pattern,
-        Self::Organise,
-        Self::Animate,
-        Self::Io,
-        Self::Maths,
-        Self::Scripts,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Create => "Create",
-            Self::Axis => "Axis",
-            Self::Modify => "Modify",
-            Self::Boolean => "Boolean",
-            Self::Pattern => "Pattern",
-            Self::Organise => "Organise",
-            Self::Animate => "Animate",
-            Self::Io => "Input / Output",
-            Self::Maths => "Maths & List",
-            Self::Scripts => "Scripts",
+/// Turn a group's tools into menu rows. Tools that share a contract submenu
+/// collapse into one row, at the first one's place.
+fn menu_items(tools: &[ToolItem]) -> Vec<MenuItem> {
+    fn leaf(tool: ToolItem) -> MenuItem {
+        let action = MenuAction::Tool(tool);
+        MenuItem {
+            label: tool.label.to_owned(),
+            hover: tool_tooltip(tool),
+            icon: menu_action_icon(&action),
+            submenu: tool.submenu.map(|variants| Submenu {
+                title: tool.label,
+                items: variants.iter().copied().map(leaf).collect(),
+            }),
+            action: Some(action),
         }
     }
-
-    fn icon(self) -> (&'static str, &'static [u8]) {
-        match self {
-            Self::Create => (
-                "iconify-create",
-                include_bytes!("../../../../../vendor/iconify-design/create.svg"),
-            ),
-            Self::Axis => {
-                ("iconify-axis", include_bytes!("../../../../../vendor/iconify-design/axis.svg"))
-            }
-            Self::Modify => (
-                "iconify-modify",
-                include_bytes!("../../../../../vendor/iconify-design/modify.svg"),
-            ),
-            Self::Boolean => (
-                "iconify-boolean",
-                include_bytes!("../../../../../vendor/iconify-design/boolean.svg"),
-            ),
-            Self::Pattern => (
-                "iconify-pattern",
-                include_bytes!("../../../../../vendor/iconify-design/pattern.svg"),
-            ),
-            Self::Organise => (
-                "iconify-organise",
-                include_bytes!("../../../../../vendor/iconify-design/organise.svg"),
-            ),
-            Self::Animate => (
-                "iconify-animate",
-                include_bytes!("../../../../../vendor/iconify-design/animate.svg"),
-            ),
-            Self::Io => {
-                ("iconify-io", include_bytes!("../../../../../vendor/iconify-design/io.svg"))
-            }
-            Self::Maths => {
-                ("iconify-maths", include_bytes!("../../../../../vendor/iconify-design/maths.svg"))
-            }
-            Self::Scripts => (
-                "iconify-scripts",
-                include_bytes!("../../../../../vendor/iconify-design/scripts.svg"),
-            ),
-        }
-    }
-
-    fn groups(self) -> &'static [ToolGroup] {
-        let section = match self {
-            Self::Create => DockSection::Create,
-            Self::Axis => DockSection::Axis,
-            Self::Modify => DockSection::Modify,
-            Self::Boolean => DockSection::Boolean,
-            Self::Pattern => DockSection::Pattern,
-            Self::Organise => DockSection::Organise,
-            Self::Animate => DockSection::Animate,
-            Self::Io => DockSection::Io,
-            Self::Maths => DockSection::Maths,
-            Self::Scripts => DockSection::Scripts,
+    let mut rows: Vec<MenuItem> = Vec::new();
+    for tool in tools {
+        let item = leaf(*tool);
+        let Some(title) = tool.in_submenu else {
+            rows.push(item);
+            continue;
         };
-        section_groups(section)
+        let existing = rows
+            .iter_mut()
+            .filter(|row| row.action.is_none())
+            .filter_map(|row| row.submenu.as_mut())
+            .find(|submenu| submenu.title == title);
+        if let Some(submenu) = existing {
+            submenu.items.push(item);
+        } else {
+            rows.push(MenuItem {
+                label: title.to_owned(),
+                hover: String::new(),
+                icon: item.icon,
+                submenu: Some(Submenu { title, items: vec![item] }),
+                action: None,
+            });
+        }
+    }
+    rows
+}
+
+fn menu_font() -> egui::FontId {
+    egui::FontId::proportional(13.0)
+}
+
+fn menu_label_width(ctx: &egui::Context, text: &str) -> f32 {
+    ctx.fonts_mut(|fonts| {
+        fonts.layout_no_wrap(text.to_owned(), menu_font(), egui::Color32::WHITE).size().x
+    })
+}
+
+fn menu_width<'a>(ctx: &egui::Context, items: impl Iterator<Item = &'a MenuItem>) -> f32 {
+    let longest = items
+        .map(|item| {
+            let chevron = if item.submenu.is_some() { MENU_CHEVRON_WIDTH } else { 0.0 };
+            menu_label_width(ctx, &item.label) + chevron
+        })
+        .fold(0.0_f32, f32::max);
+    (longest + 22.0 + MENU_ICON_SLOT).clamp(164.0, 288.0)
+}
+
+fn menu_frame(theme: &crate::theme::Theme) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme.color(theme.popup))
+        .stroke(egui::Stroke::new(1.0, theme.color(theme.border_strong)))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(MENU_MARGIN))
+}
+
+/// Draw a menu's title and set the row spacing for the rest of the menu.
+fn menu_title(ui: &mut egui::Ui, theme: &crate::theme::Theme, width: f32, title: &str) {
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing.y = MENU_ROW_SPACING;
+    let (rect, _) =
+        ui.allocate_exact_size(egui::Vec2::new(width, MENU_TITLE_HEIGHT), egui::Sense::hover());
+    ui.painter().text(
+        rect.left_top(),
+        egui::Align2::LEFT_TOP,
+        title.to_uppercase(),
+        egui::FontId::proportional(10.0),
+        theme.color(theme.muted),
+    );
+}
+
+struct MenuRow {
+    rect: egui::Rect,
+    hovered: bool,
+    clicked: bool,
+    chevron_clicked: bool,
+}
+
+fn menu_row(
+    ui: &mut egui::Ui,
+    theme: &crate::theme::Theme,
+    width: f32,
+    item: &MenuItem,
+    selected: bool,
+) -> MenuRow {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::Vec2::new(width, MENU_ROW_HEIGHT), egui::Sense::click());
+    let chevron_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(rect.right() - MENU_CHEVRON_WIDTH, rect.top()),
+        rect.max,
+    );
+    // Only a split row has a separate chevron target.
+    let split = item.submenu.is_some() && item.action.is_some();
+    let chevron =
+        split.then(|| ui.interact(chevron_rect, response.id.with("chevron"), egui::Sense::click()));
+    let hovered = response.hovered() || chevron.as_ref().is_some_and(egui::Response::hovered);
+    if hovered || selected {
+        let fill = if selected {
+            theme.with_alpha(theme.accent, 170)
+        } else {
+            theme.with_alpha(theme.control, 190)
+        };
+        ui_shape::fill(ui.painter(), rect, fill);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    paint_menu_row_icon(ui, rect, 8.0, item.icon.0, item.icon.1, theme.text);
+    let text_left = rect.min.x + 8.0 + MENU_ICON_SLOT;
+    let right_reserve = if item.submenu.is_some() { MENU_CHEVRON_WIDTH + 8.0 } else { 10.0 };
+    let max_label_width = (rect.right() - right_reserve - text_left).max(20.0);
+    let mut label = item.label.clone();
+    let mut cut = item.label.as_str();
+    while !cut.is_empty() && menu_label_width(ui.ctx(), &label) > max_label_width {
+        cut = &cut[..cut.char_indices().next_back().map_or(0, |(index, _)| index)];
+        label = format!("{cut}…");
+    }
+    ui.painter().text(
+        egui::Pos2::new(text_left, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        menu_font(),
+        theme.color(theme.text),
+    );
+    if split {
+        // The row adds its node; the chevron offers variants of it.
+        ui.painter().line_segment(
+            [
+                egui::Pos2::new(chevron_rect.left(), rect.top() + 5.0),
+                egui::Pos2::new(chevron_rect.left(), rect.bottom() - 5.0),
+            ],
+            egui::Stroke::new(1.0, theme.with_alpha(theme.border, 170)),
+        );
+        ui.painter().text(
+            chevron_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "›",
+            egui::FontId::proportional(18.0),
+            theme.color(theme.text),
+        );
+    } else if item.submenu.is_some() {
+        // "…" marks a row that only opens a submenu. Painted as dots because the
+        // glyph sits on the baseline, below the row's centre.
+        for column in [-1.0, 0.0, 1.0] {
+            ui.painter().circle_filled(
+                chevron_rect.center() + egui::vec2(column * 4.5, 0.0),
+                1.3,
+                theme.color(theme.text),
+            );
+        }
+    }
+    let response = if item.hover.is_empty() {
+        response
+    } else {
+        crate::rich_tooltip::attach(response, &item.hover)
+    };
+    let chevron_clicked = chevron.is_some_and(|chevron| chevron.clicked());
+    MenuRow { rect, hovered, clicked: response.clicked() && !chevron_clicked, chevron_clicked }
+}
+
+fn section_icon(section: DockSection) -> (&'static str, &'static [u8]) {
+    match section {
+        DockSection::Create => {
+            ("iconify-create", include_bytes!("../../../../../vendor/iconify-design/create.svg"))
+        }
+        DockSection::Modify => {
+            ("iconify-modify", include_bytes!("../../../../../vendor/iconify-design/modify.svg"))
+        }
+        DockSection::BooleanPattern => {
+            ("iconify-boolean", include_bytes!("../../../../../vendor/iconify-design/boolean.svg"))
+        }
+        DockSection::Assemble => (
+            "iconify-assemble",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/joint.svg"),
+        ),
+        DockSection::Analyse => (
+            "iconify-analyse",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/measure.svg"),
+        ),
+        DockSection::Logic => {
+            ("iconify-logic", include_bytes!("../../../../../vendor/iconify-design/maths.svg"))
+        }
+        DockSection::Io => {
+            ("iconify-io", include_bytes!("../../../../../vendor/iconify-design/io.svg"))
+        }
+        DockSection::HolesRibs => {
+            ("iconify-holes", include_bytes!("../../../../../vendor/iconify-design/nodes/hole.svg"))
+        }
+        DockSection::Curves => (
+            "iconify-curves",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/spline.svg"),
+        ),
+        DockSection::Surfaces => (
+            "iconify-surfaces",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/surface.svg"),
+        ),
+        DockSection::SurfaceEdit => (
+            "iconify-surface-edit",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/thicken.svg"),
+        ),
+        DockSection::SheetWeld => (
+            "iconify-sheet",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/sheetmetal.svg"),
+        ),
+        DockSection::Hardware => (
+            "iconify-hardware",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/gear.svg"),
+        ),
+        DockSection::Drivers => (
+            "iconify-drivers",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/wave.svg"),
+        ),
+        DockSection::Animate => (
+            "iconify-animate",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/scenetransform.svg"),
+        ),
     }
 }
 
@@ -344,19 +558,7 @@ fn section_groups(section: DockSection) -> &'static [ToolGroup] {
 }
 
 fn build_sections() -> Vec<BuiltSection> {
-    const SECTIONS: [DockSection; 10] = [
-        DockSection::Create,
-        DockSection::Axis,
-        DockSection::Modify,
-        DockSection::Boolean,
-        DockSection::Pattern,
-        DockSection::Organise,
-        DockSection::Animate,
-        DockSection::Io,
-        DockSection::Maths,
-        DockSection::Scripts,
-    ];
-    SECTIONS
+    DockSection::ALL
         .into_iter()
         .map(|section| {
             let mut groups: Vec<(u16, &'static str, Vec<&'static NodeMetadata>)> = Vec::new();
@@ -365,7 +567,7 @@ fn build_sections() -> Vec<BuiltSection> {
                 if dock.section != section {
                     continue;
                 }
-                match groups.iter_mut().find(|(_, heading, _)| *heading == dock.group) {
+                match groups.iter_mut().find(|(_, name, _)| *name == dock.group) {
                     Some((order, _, rows)) => {
                         *order = (*order).min(dock.order);
                         rows.push(metadata);
@@ -376,34 +578,16 @@ fn build_sections() -> Vec<BuiltSection> {
             groups.sort_by_key(|(order, _, _)| *order);
             let groups: Vec<ToolGroup> = groups
                 .into_iter()
-                .map(|(_, heading, mut rows)| {
+                .map(|(_, _, mut rows)| {
                     rows.sort_by_key(|metadata| metadata.dock.map_or(0, |dock| dock.order));
-                    let tools: Vec<ToolItem> = rows
-                        .into_iter()
-                        .flat_map(|metadata| {
-                            let dock =
-                                metadata.dock.expect("tool_item is called for dock rows only");
-                            if section == DockSection::Axis
-                                && !dock.split
-                                && let Some(variants) = mode_variants(metadata.node_type)
-                            {
-                                variants.to_vec()
-                            } else {
-                                vec![tool_item(metadata)]
-                            }
-                        })
-                        .collect();
+                    let tools: Vec<ToolItem> = rows.into_iter().map(tool_item).collect();
                     let tools: &'static [ToolItem] = Box::leak(tools.into_boxed_slice());
-                    ToolGroup { heading: (!heading.is_empty()).then_some(heading), tools }
+                    ToolGroup { tools }
                 })
                 .collect();
             BuiltSection {
                 section,
-                groups: if groups.is_empty() {
-                    vec![ToolGroup { heading: None, tools: &[] }]
-                } else {
-                    groups
-                },
+                groups: if groups.is_empty() { vec![ToolGroup { tools: &[] }] } else { groups },
             }
         })
         .collect()
@@ -426,6 +610,7 @@ fn tool_item(metadata: &'static NodeMetadata) -> ToolItem {
         primitive: dock.primitive,
         mode: None,
         submenu,
+        in_submenu: dock.submenu,
     }
 }
 
@@ -442,6 +627,7 @@ fn mode_variants(node_type: &'static str) -> Option<&'static [ToolItem]> {
             primitive: None,
             mode: Some(mode),
             submenu: None,
+            in_submenu: None,
         })
         .collect();
     Some(Box::leak(variants.into_boxed_slice()))
@@ -461,6 +647,7 @@ fn solid_variants() -> &'static [ToolItem] {
                 primitive: Some(primitive.kind),
                 mode: None,
                 submenu: None,
+                in_submenu: None,
             })
             .collect();
         Box::leak(variants.into_boxed_slice())
@@ -559,27 +746,29 @@ fn tool_tooltip(tool: ToolItem) -> String {
 }
 
 impl NodeCraftApp {
-    pub(super) fn active_tool_menu(&self) -> Option<ToolSection> {
+    pub(super) fn active_tool_menu(&self) -> Option<DockSection> {
         match self.tool_dock_focus {
             Some(ToolDockFocus::Menu { section }) => Some(section),
             _ => None,
         }
     }
 
-    pub(super) fn tool_section_index(section: ToolSection) -> usize {
-        ToolSection::ALL.iter().position(|candidate| *candidate == section).unwrap_or(0)
+    fn tool_section_index(&self, section: DockSection) -> usize {
+        self.tool_dock_mode.sections().position(|candidate| candidate == section).unwrap_or(0)
     }
 
-    pub(super) fn open_tool_menu(&mut self, section: ToolSection, select_first: bool) {
+    pub(super) fn open_tool_menu(&mut self, section: DockSection, select_first: bool) {
         self.tool_dock_focus = Some(ToolDockFocus::Menu { section });
         self.tool_menu_index = select_first.then_some(0);
-        self.tool_solid_submenu_open = false;
+        self.tool_submenu = None;
+        self.tool_mode_menu_open = false;
     }
 
     pub(super) fn close_tool_dock(&mut self) {
         self.tool_dock_focus = None;
         self.tool_menu_index = None;
-        self.tool_solid_submenu_open = false;
+        self.tool_submenu = None;
+        self.tool_mode_menu_open = false;
         self.tool_search_result_index = None;
         self.tool_dock_keyboard_active = false;
     }
@@ -608,13 +797,13 @@ impl NodeCraftApp {
         // 4 tools + separator + 3 actions + grip
         let mut height = TOOL_METRICS.padding * 2.0
             + TOOL_METRICS.row_size() * 7.0
-            + TOOL_METRICS.gap * 8.0
+            + TOOL_METRICS.gap * 6.0
             + TOOL_METRICS.search_separator
             + TOOL_METRICS.grip_height;
         if self.tool_dock_measured_height > 0.0 && self.tool_dock_measured_height < height * 1.4 {
             height = self.tool_dock_measured_height;
         }
-        let dock = tool_dock_rect(panel, self.tool_dock_offset_y, height);
+        let dock = dock_rect_in_slot(panel, self.tool_dock_offset_y, height, height);
 
         let mut selected_tool: Option<DrawingTool> = None;
         let mut toggle_frames = false;
@@ -652,7 +841,6 @@ impl NodeCraftApp {
                     ),
                 ];
 
-                let mut last_tool_rect = None;
                 for (index, &(tool, icon_name, icon_bytes)) in tools.iter().enumerate() {
                     let response = nodecraft_dock::icon_button(
                         ui,
@@ -664,18 +852,12 @@ impl NodeCraftApp {
                     if response.clicked_by(egui::PointerButton::Primary) {
                         selected_tool = Some(tool);
                     }
-                    last_tool_rect = Some(response.rect);
                     if index + 1 < tools.len() {
                         ui.add_space(TOOL_METRICS.gap);
                     }
                 }
 
-                ui.add_space(TOOL_METRICS.gap);
-                let (sep_rect, _) = ui.allocate_exact_size(
-                    egui::Vec2::new(TOOL_METRICS.width, TOOL_METRICS.search_separator),
-                    egui::Sense::hover(),
-                );
-                ui.add_space(TOOL_METRICS.gap);
+                dock_divider(ui, &theme);
 
                 let frames_resp = nodecraft_dock::icon_button(
                     ui,
@@ -757,16 +939,6 @@ impl NodeCraftApp {
                         ui.painter().circle_filled(centre, 1.4, dot);
                     }
                 }
-                if let Some(last_rect) = last_tool_rect {
-                    let centre = egui::Pos2::new(last_rect.center().x, sep_rect.center().y);
-                    ui.painter().line_segment(
-                        [
-                            egui::Pos2::new(centre.x - 12.0, centre.y),
-                            egui::Pos2::new(centre.x + 12.0, centre.y),
-                        ],
-                        egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
-                    );
-                }
             });
 
         let content = dock_content.response.rect;
@@ -805,7 +977,7 @@ impl NodeCraftApp {
         let measured_height = if self.tool_dock_measured_height > 0.0 {
             self.tool_dock_measured_height
         } else {
-            tool_dock_height()
+            tool_dock_height(self.tool_dock_mode)
         };
         let mut dock = tool_dock_rect(panel, self.tool_dock_offset_y, measured_height);
 
@@ -816,7 +988,8 @@ impl NodeCraftApp {
         // immediately undoes an arrow-key category change.
         let pointer_moved = ctx.input(|input| input.pointer.delta().length_sq() > 0.0);
         let mut section_rects = Vec::new();
-        let mut first_section_rect = None;
+        let mut mode_badge_rect = None;
+        let mut mode_badge_clicked = false;
         let dock_content = egui::Area::new(egui::Id::new("node-tool-dock"))
             .order(super::POPUP_MENU_LAYER_ORDER)
             .fixed_pos(dock.min + TOOL_METRICS.content_offset())
@@ -836,27 +1009,24 @@ impl NodeCraftApp {
                     )
                     .active(search_active),
                 );
-                let search_rect = search_response.rect;
                 if search_response.clicked_by(egui::PointerButton::Primary) {
                     self.tool_search_open = !self.tool_search_open;
                     self.tool_search_result_index = None;
                     self.close_tool_dock();
                 }
-                ui.add_space(TOOL_METRICS.gap);
-                ui.allocate_exact_size(
-                    egui::Vec2::new(TOOL_METRICS.width, TOOL_METRICS.search_separator),
-                    egui::Sense::hover(),
-                );
-                ui.add_space(TOOL_METRICS.gap);
-                for section in ToolSection::ALL {
+                dock_divider(ui, &theme);
+                for (index, section) in self.tool_dock_mode.sections().enumerate() {
+                    if index == DockSection::SHARED.len() {
+                        dock_divider(ui, &theme);
+                    } else if index > 0 {
+                        ui.add_space(TOOL_METRICS.gap);
+                    }
                     let active = match self.tool_dock_focus {
                         Some(ToolDockFocus::Menu { section: active }) => active == section,
-                        Some(ToolDockFocus::Root { index }) => {
-                            ToolSection::ALL.get(index) == Some(&section)
-                        }
+                        Some(ToolDockFocus::Root { index: focused }) => focused == index,
                         Some(ToolDockFocus::Search) | None => false,
                     };
-                    let (name, source) = section.icon();
+                    let (name, source) = section_icon(section);
                     let response = nodecraft_dock::icon_button(
                         ui,
                         TOOL_METRICS,
@@ -872,14 +1042,69 @@ impl NodeCraftApp {
                     {
                         hovered_section = Some(section);
                     }
-                    if first_section_rect.is_none() {
-                        first_section_rect = Some(rect);
-                    }
                     section_rects.push((section, rect));
-                    if section != ToolSection::ALL[ToolSection::ALL.len() - 1] {
-                        ui.add_space(TOOL_METRICS.gap);
-                    }
                 }
+                dock_divider(ui, &theme);
+                let (badge_rect, badge_response) = ui.allocate_exact_size(
+                    egui::Vec2::new(TOOL_METRICS.width, MODE_BADGE_HEIGHT),
+                    egui::Sense::click(),
+                );
+                let mode = self.tool_dock_mode;
+                let badge_active = self.tool_mode_menu_open;
+                let pill_rect = badge_rect.shrink2(egui::vec2(2.0, 1.0));
+                let pill_fill = if badge_active {
+                    theme.color(theme.accent)
+                } else if badge_response.hovered() {
+                    theme.with_alpha(theme.control, 210)
+                } else {
+                    theme.with_alpha(theme.control, 120)
+                };
+                let pill_stroke = if badge_active {
+                    egui::Stroke::new(1.0, theme.with_alpha(theme.accent, 220))
+                } else {
+                    egui::Stroke::new(1.0, theme.with_alpha(theme.border, 140))
+                };
+                let pill_fg_rgba = if badge_active { [255, 255, 255, 255] } else { theme.text };
+                let pill_fg = theme.color(pill_fg_rgba);
+                ui.painter().rect(
+                    pill_rect,
+                    egui::CornerRadius::same(7),
+                    pill_fill,
+                    pill_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                let (p_icon_name, p_icon_bytes) = mode_icon(mode);
+                let p_icon_uri = format!(
+                    "bytes://tool-{p_icon_name}-{:02x}{:02x}{:02x}{:02x}.svg",
+                    pill_fg_rgba[0], pill_fg_rgba[1], pill_fg_rgba[2], pill_fg_rgba[3]
+                );
+                let p_tinted =
+                    nodecraft_node_canvas::canvas::colorized_icon_svg(p_icon_bytes, pill_fg_rgba)
+                        .into_bytes();
+                let icon_size = TOOL_METRICS.icon_size;
+                let p_icon_rect = egui::Rect::from_center_size(
+                    egui::Pos2::new(pill_rect.center().x, pill_rect.min.y + 5.0 + icon_size * 0.5),
+                    egui::Vec2::splat(icon_size),
+                );
+                egui::Image::from_bytes(p_icon_uri, p_tinted)
+                    .fit_to_exact_size(egui::Vec2::splat(icon_size))
+                    .paint_at(ui, p_icon_rect);
+                ui.painter().text(
+                    egui::Pos2::new(pill_rect.center().x, pill_rect.max.y - 7.5),
+                    egui::Align2::CENTER_CENTER,
+                    mode.badge(),
+                    egui::FontId::monospace(8.5),
+                    pill_fg,
+                );
+                if badge_response.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let badge_tip = format!("Dock mode: {}", mode.label());
+                let badge_response = crate::rich_tooltip::attach(badge_response, &badge_tip);
+                if badge_response.clicked_by(egui::PointerButton::Primary) {
+                    mode_badge_clicked = true;
+                }
+                mode_badge_rect = Some(badge_rect);
                 ui.add_space(TOOL_METRICS.gap);
                 let (grip_rect, grip_response) = ui.allocate_exact_size(
                     egui::Vec2::new(TOOL_METRICS.width, TOOL_METRICS.grip_height),
@@ -897,7 +1122,7 @@ impl NodeCraftApp {
                 if grip_response.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                     let max_offset =
-                        ((panel.height() - self.tool_dock_measured_height) * 0.5 - 12.0).max(0.0);
+                        ((panel.height() - tool_dock_slot_height()) * 0.5 - 12.0).max(0.0);
                     self.tool_dock_offset_y = (self.tool_dock_offset_y
                         + grip_response.drag_delta().y)
                         .clamp(-max_offset, max_offset);
@@ -913,19 +1138,6 @@ impl NodeCraftApp {
                         ui.painter().circle_filled(centre, 1.4, dot);
                     }
                 }
-                if let Some(first) = first_section_rect {
-                    let centre = egui::Pos2::new(
-                        search_rect.center().x,
-                        (search_rect.center().y + first.center().y) * 0.5,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            egui::Pos2::new(centre.x - 12.0, centre.y),
-                            egui::Pos2::new(centre.x + 12.0, centre.y),
-                        ],
-                        egui::Stroke::new(1.0, theme.with_alpha(theme.border, 160)),
-                    );
-                }
             });
 
         // The background is derived from the rows actually rendered, so its
@@ -939,7 +1151,14 @@ impl NodeCraftApp {
         paint_background(&background, dock, TOOL_METRICS, tool_dock_style(&theme));
         self.tool_dock_measured_height = dock.height();
 
-        let category_clicked = clicked_section.is_some();
+        if mode_badge_clicked {
+            let next = !self.tool_mode_menu_open;
+            self.close_tool_dock();
+            self.tool_search_open = false;
+            self.tool_mode_menu_open = next;
+        }
+
+        let category_clicked = clicked_section.is_some() || mode_badge_clicked;
         if let Some(section) = clicked_section {
             self.tool_search_open = false;
             if self.active_tool_menu() == Some(section) {
@@ -968,6 +1187,7 @@ impl NodeCraftApp {
         // below never runs while it is active. Any click that is not a
         // category activation should clear it.
         if self.active_tool_menu().is_none()
+            && !self.tool_mode_menu_open
             && !category_clicked
             && ctx.input(|input| input.pointer.any_click())
         {
@@ -1058,11 +1278,13 @@ impl NodeCraftApp {
                                 return;
                             }
                             ui.add_space(4.0);
-                            let mut found: Vec<(usize, ToolSection, ToolItem)> = Vec::new();
+                            let mut found: Vec<(usize, DockSection, ToolItem)> = Vec::new();
                             let pattern = format!("*{needle}*");
                             let threshold = (needle.chars().count() / 3).max(1);
-                            for section in ToolSection::ALL {
-                                for group in section.groups() {
+                            // Search spans every mode, so a tool is always
+                            // reachable without leaving the current dock.
+                            for section in DockSection::ALL {
+                                for group in section_groups(section) {
                                     for tool in group.tools {
                                         let variants = std::iter::once(tool)
                                             .chain(tool.submenu.unwrap_or(&[]).iter());
@@ -1195,7 +1417,7 @@ impl NodeCraftApp {
                                 ui.painter().text(
                                     egui::Pos2::new(rect.max.x - 8.0, rect.center().y),
                                     egui::Align2::RIGHT_CENTER,
-                                    section.label(),
+                                    search_origin(self.tool_dock_mode, *section),
                                     egui::FontId::proportional(10.0),
                                     theme.color(theme.muted),
                                 );
@@ -1226,12 +1448,102 @@ impl NodeCraftApp {
             return;
         }
 
+        if self.tool_mode_menu_open {
+            let anchor_y = mode_badge_rect.map_or(dock.max.y - 24.0, |rect| rect.center().y);
+            let menu_w = 216.0;
+            let est_h = 46.0 + 28.0 * DockMode::ALL.len() as f32;
+            let y = (anchor_y - est_h + 24.0).clamp(
+                workspace.top() + 12.0,
+                (workspace.bottom() - 12.0 - est_h).max(workspace.top() + 12.0),
+            );
+            let menu_pos = egui::Pos2::new(dock.max.x + TOOL_DOCK_GAP, y);
+            let mut changed = false;
+            let mode_resp = egui::Area::new(egui::Id::new("node-tool-dock-mode-menu"))
+                .order(super::POPUP_MENU_LAYER_ORDER)
+                .fixed_pos(menu_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme.color(theme.popup))
+                        .stroke(egui::Stroke::new(1.0, theme.color(theme.border_strong)))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(menu_w);
+                            ui.label(
+                                egui::RichText::new("DOCK MODE")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(theme.color(theme.muted)),
+                            );
+                            ui.add_space(6.0);
+                            for mode in DockMode::ALL {
+                                let selected = self.tool_dock_mode == mode;
+                                let (row_rect, response) = ui.allocate_exact_size(
+                                    egui::Vec2::new(menu_w, 28.0),
+                                    egui::Sense::click(),
+                                );
+                                if selected || response.hovered() {
+                                    let fill = if selected {
+                                        theme.color(theme.accent)
+                                    } else {
+                                        theme.with_alpha(theme.control, 190)
+                                    };
+                                    ui_shape::fill(&ui.painter(), row_rect, fill);
+                                }
+                                if response.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let (p_icon_name, p_icon_bytes) = mode_icon(mode);
+                                paint_menu_row_icon(
+                                    ui,
+                                    row_rect,
+                                    6.0,
+                                    p_icon_name,
+                                    p_icon_bytes,
+                                    if selected { [255, 255, 255, 255] } else { theme.text },
+                                );
+                                ui.painter().text(
+                                    egui::Pos2::new(
+                                        row_rect.min.x + 6.0 + MENU_ICON_SLOT,
+                                        row_rect.center().y,
+                                    ),
+                                    egui::Align2::LEFT_CENTER,
+                                    mode.label(),
+                                    egui::FontId::proportional(12.5),
+                                    if selected {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        theme.color(theme.text)
+                                    },
+                                );
+                                if response.clicked() {
+                                    self.tool_dock_mode = mode;
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            if changed {
+                self.view_save_due = Some(Instant::now() + std::time::Duration::from_millis(500));
+            }
+            let menu_rect = mode_resp.response.rect;
+            self.tool_menu_rect = Some(menu_rect);
+            let clicked_outside = !mode_badge_clicked
+                && ctx.input(|input| input.pointer.any_click())
+                && ctx.pointer_latest_pos().is_none_or(|pointer| !menu_rect.contains(pointer));
+            if clicked_outside {
+                self.tool_mode_menu_open = false;
+                self.tool_menu_rect = None;
+            }
+            return;
+        }
+
         if self.active_tool_menu().is_none() {
             if !self.tool_dock_keyboard_active {
                 self.tool_menu_rect = None;
                 return;
             }
-            let keyboard_row_count = ToolSection::ALL.len() + 1;
+            let keyboard_row_count = self.tool_dock_mode.sections().count() + 1;
             let focused = match self.tool_dock_focus {
                 Some(ToolDockFocus::Search) => Some(0),
                 Some(ToolDockFocus::Root { index }) => Some(index + 1),
@@ -1265,7 +1577,9 @@ impl NodeCraftApp {
                         return;
                     }
                     Some(ToolDockFocus::Root { index }) => {
-                        self.open_tool_menu(ToolSection::ALL[index], true);
+                        if let Some(section) = self.tool_dock_mode.sections().nth(index) {
+                            self.open_tool_menu(section, true);
+                        }
                     }
                     _ => self.focus_tool_search(),
                 }
@@ -1282,105 +1596,99 @@ impl NodeCraftApp {
         if self.tool_dock_keyboard_active
             && ctx.input(|input| input.key_pressed(egui::Key::ArrowLeft))
         {
-            if self.tool_solid_submenu_open {
-                self.tool_solid_submenu_open = false;
+            if self.tool_submenu.take().is_some() {
                 return;
             }
-            self.focus_tool_root(Self::tool_section_index(section));
+            self.focus_tool_root(self.tool_section_index(section));
             self.tool_menu_rect = None;
             return;
         }
-        let mut menu_groups: Vec<MenuGroup> = section
-            .groups()
-            .iter()
-            .map(|group| MenuGroup {
-                heading: group.heading,
-                items: group
-                    .tools
-                    .iter()
-                    .map(|tool| MenuItem {
-                        label: tool.label.to_owned(),
-                        hover: tool_tooltip(*tool),
-                        submenu: tool.submenu,
-                        action: MenuAction::Tool(*tool),
-                    })
-                    .collect(),
-            })
-            .collect();
-        if section == ToolSection::Scripts
+        let mut menu_groups: Vec<Vec<MenuItem>> =
+            section_groups(section).iter().map(|group| menu_items(group.tools)).collect();
+        if section == DockSection::Logic
             && let Some(session) = &self.session
         {
-            let scripts = document_scripts(session.document());
-            if !scripts.is_empty() {
-                menu_groups.push(MenuGroup {
-                    heading: Some("Saved Scripts"),
-                    items: scripts
-                        .into_iter()
-                        .map(|script| {
-                            let hover = format!("Add script {}", script.label);
-                            MenuItem {
-                                label: script.label.clone(),
-                                hover,
-                                submenu: None,
-                                action: MenuAction::Script(script),
-                            }
-                        })
-                        .collect(),
-                });
+            let scripts: Vec<MenuItem> = document_scripts(session.document())
+                .into_iter()
+                .map(|script| MenuItem {
+                    label: script.label.clone(),
+                    hover: format!("Add script {}", script.label),
+                    icon: menu_action_icon(&MenuAction::Script(script.clone())),
+                    submenu: None,
+                    action: Some(MenuAction::Script(script)),
+                })
+                .collect();
+            if let Some(first) = scripts.first() {
+                let row = MenuItem {
+                    label: SAVED_SCRIPTS.to_owned(),
+                    hover: String::new(),
+                    icon: first.icon,
+                    submenu: Some(Submenu { title: SAVED_SCRIPTS, items: scripts }),
+                    action: None,
+                };
+                match menu_groups.last_mut() {
+                    Some(group) => group.push(row),
+                    None => menu_groups.push(vec![row]),
+                }
             }
         }
-        let items: Vec<&MenuItem> =
-            menu_groups.iter().flat_map(|group| group.items.iter()).collect();
-        if !items.is_empty() {
-            if let Some(index) = self.tool_menu_index.as_mut() {
-                *index = (*index).min(items.len() - 1);
-            }
-            if self.tool_dock_keyboard_active
-                && ctx.input(|input| input.key_pressed(egui::Key::ArrowDown))
+        let items: Vec<&MenuItem> = menu_groups.iter().flatten().collect();
+        let mut chosen: Option<MenuAction> = None;
+        if self.tool_dock_keyboard_active && !items.is_empty() {
+            let (up, down, right, enter) = ctx.input(|input| {
+                (
+                    input.key_pressed(egui::Key::ArrowUp),
+                    input.key_pressed(egui::Key::ArrowDown),
+                    input.key_pressed(egui::Key::ArrowRight),
+                    input.key_pressed(egui::Key::Enter),
+                )
+            });
+            let step = |index: Option<usize>, len: usize| match index {
+                Some(index) if down => Some((index + 1).min(len - 1)),
+                Some(index) if up => Some(index.saturating_sub(1)),
+                None if down => Some(0),
+                None if up => Some(len - 1),
+                other => other.map(|index| index.min(len - 1)),
+            };
+            // The arrows drive the submenu while it has the keyboard, and the
+            // main menu otherwise.
+            let open_items = self.tool_submenu.and_then(|open| {
+                items
+                    .iter()
+                    .filter_map(|item| item.submenu.as_ref())
+                    .find(|submenu| submenu.title == open.title)
+                    .map(|submenu| submenu.items.as_slice())
+            });
+            if let Some(open) = self.tool_submenu.as_mut()
+                && open.index.is_some()
+                && let Some(open_items) = open_items
             {
-                self.tool_menu_index = Some(match self.tool_menu_index {
-                    Some(index) => (index + 1).min(items.len() - 1),
-                    None => 0,
-                });
-            }
-            if self.tool_dock_keyboard_active
-                && ctx.input(|input| input.key_pressed(egui::Key::ArrowUp))
-            {
-                self.tool_menu_index = Some(match self.tool_menu_index {
-                    Some(index) => index.saturating_sub(1),
-                    None => items.len() - 1,
-                });
-            }
-            if self.tool_dock_keyboard_active
-                && ctx.input(|input| input.key_pressed(egui::Key::ArrowRight))
-                && self
-                    .tool_menu_index
-                    .and_then(|index| items.get(index))
-                    .is_some_and(|item| item.submenu.is_some())
-            {
-                self.tool_solid_submenu_open = true;
+                open.index = step(open.index, open_items.len());
+                if enter {
+                    chosen = open
+                        .index
+                        .and_then(|index| open_items.get(index))
+                        .and_then(|item| item.action.clone());
+                }
+            } else {
+                self.tool_menu_index = step(self.tool_menu_index, items.len());
+                if let Some(item) = self.tool_menu_index.and_then(|index| items.get(index)) {
+                    if enter {
+                        chosen = item.action.clone();
+                    }
+                    if (right || (enter && item.action.is_none()))
+                        && let Some(submenu) = &item.submenu
+                    {
+                        self.tool_submenu =
+                            Some(OpenSubmenu { title: submenu.title, index: Some(0) });
+                    }
+                }
             }
         }
-        let heading_count = menu_groups.iter().filter(|group| group.heading.is_some()).count();
-        let divider_count = menu_groups.len().saturating_sub(1);
-        let menu_height = 40.0
-            + items.len() as f32 * 30.0
-            + heading_count as f32 * 20.0
-            + divider_count as f32 * 9.0
-            + if items.is_empty() { 24.0 } else { 0.0 };
-        let label_font = egui::FontId::proportional(13.0);
-        let label_width = |text: &str| {
-            ctx.fonts_mut(|fonts| {
-                fonts
-                    .layout_no_wrap(text.to_owned(), label_font.clone(), theme.color(theme.text))
-                    .size()
-                    .x
-            })
-        };
-        let longest = items.iter().map(|item| label_width(&item.label)).fold(0.0_f32, f32::max);
-        // Leave room for the row's leading icon and text padding without
-        // letting the flyout grow across the canvas.
-        let row_width = (longest + 20.0 + MENU_ICON_SLOT).clamp(164.0, 288.0);
+        let menu_width = menu_width(ctx, items.iter().copied());
+        let menu_height = MENU_CHROME_HEIGHT
+            + items.len() as f32 * MENU_ROW_PITCH
+            + menu_groups.len().saturating_sub(1) as f32 * MENU_DIVIDER_PITCH;
         let anchor_y = section_rects
             .iter()
             .find(|(candidate, _)| *candidate == section)
@@ -1391,246 +1699,100 @@ impl NodeCraftApp {
             (workspace.bottom() - 12.0 - menu_height).max(workspace.top() + 12.0),
         );
         let menu_pos = egui::Pos2::new(dock.max.x + TOOL_DOCK_GAP, y);
-        let keyboard_choice = if self.tool_dock_keyboard_active
-            && ctx.input(|input| input.key_pressed(egui::Key::Enter))
-        {
-            self.tool_menu_index.and_then(|index| items.get(index)).map(|item| item.action.clone())
-        } else {
-            None
-        };
-        let mut chosen = keyboard_choice;
-        let mut solid_split_rect = None;
-        let mut solid_submenu: Option<&'static [ToolItem]> = None;
+        let mut open_submenu: Option<(egui::Rect, &Submenu)> = None;
         let menu_response = egui::Area::new(egui::Id::new("node-tool-dock-menu"))
             .order(super::POPUP_MENU_LAYER_ORDER)
             .fixed_pos(menu_pos)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme.color(theme.popup))
-                    .stroke(egui::Stroke::new(1.0, theme.color(theme.border_strong)))
-                    .corner_radius(egui::CornerRadius::same(12))
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(row_width);
-                        ui.label(
-                            egui::RichText::new(section.label().to_uppercase())
-                                .size(10.0)
-                                .color(theme.color(theme.muted)),
-                        );
-                        ui.add_space(3.0);
-                        if items.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No animation nodes yet")
-                                    .size(11.0)
-                                    .color(theme.color(theme.muted)),
+                menu_frame(&theme).show(ui, |ui| {
+                    menu_title(ui, &theme, menu_width, section.label());
+                    let mut item_index = 0;
+                    for (group_index, group) in menu_groups.iter().enumerate() {
+                        if group_index > 0 {
+                            let (line, _) = ui.allocate_exact_size(
+                                egui::Vec2::new(menu_width, MENU_DIVIDER_PITCH - MENU_ROW_SPACING),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [line.left_center(), line.right_center()],
+                                egui::Stroke::new(1.0, theme.with_alpha(theme.border, 140)),
                             );
                         }
-                        let mut item_index = 0;
-                        for (group_index, group) in menu_groups.iter().enumerate() {
-                            if group_index > 0 {
-                                ui.add_space(4.0);
-                                let (line, _) = ui.allocate_exact_size(
-                                    egui::Vec2::new(row_width, 1.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().line_segment(
-                                    [line.left_center(), line.right_center()],
-                                    egui::Stroke::new(1.0, theme.with_alpha(theme.border, 140)),
-                                );
-                                ui.add_space(4.0);
-                            }
-                            if let Some(heading) = group.heading {
-                                ui.add_space(2.0);
-                                ui.label(
-                                    egui::RichText::new(heading.to_uppercase())
-                                        .size(9.0)
-                                        .strong()
-                                        .color(theme.with_alpha(theme.muted, 220)),
-                                );
-                                ui.add_space(2.0);
-                            }
-                            for item in &group.items {
-                                let selected = self.tool_menu_index == Some(item_index);
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::Vec2::new(row_width, 28.0),
-                                    egui::Sense::click(),
-                                );
-                                let split = item.submenu.is_some();
-                                let chevron_width = 22.0;
-                                let chevron_rect = egui::Rect::from_min_max(
-                                    egui::Pos2::new(rect.right() - chevron_width, rect.top()),
-                                    rect.max,
-                                );
-                                let chevron = split.then(|| {
-                                    ui.interact(
-                                        chevron_rect,
-                                        egui::Id::new((
-                                            "tool-split-chevron",
-                                            section.label(),
-                                            item_index,
-                                        )),
-                                        egui::Sense::click(),
-                                    )
-                                });
-                                let row_hovered = response.hovered()
-                                    || chevron.as_ref().is_some_and(|response| response.hovered());
-                                if row_hovered || selected {
-                                    let fill = if selected {
-                                        theme.with_alpha(theme.accent, 170)
-                                    } else {
-                                        theme.with_alpha(theme.control, 190)
-                                    };
-                                    ui_shape::fill(&ui.painter(), rect, fill);
-                                    if row_hovered {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    }
+                        for item in group {
+                            let selected = self.tool_menu_index == Some(item_index);
+                            let row = menu_row(ui, &theme, menu_width, item, selected);
+                            if let Some(submenu) = &item.submenu {
+                                let is_open = self
+                                    .tool_submenu
+                                    .is_some_and(|open| open.title == submenu.title);
+                                if row.chevron_clicked && is_open {
+                                    self.tool_submenu = None;
+                                } else if !is_open
+                                    && (row.chevron_clicked
+                                        // A row that only holds a submenu opens it
+                                        // on hover, like a native menu.
+                                        || (item.action.is_none()
+                                            && (row.clicked || (row.hovered && pointer_moved))))
+                                {
+                                    self.tool_submenu =
+                                        Some(OpenSubmenu { title: submenu.title, index: None });
                                 }
-                                let (icon_name, icon_bytes) = menu_action_icon(&item.action);
-                                paint_menu_row_icon(
-                                    ui, rect, 8.0, icon_name, icon_bytes, theme.text,
-                                );
-                                let text_left = rect.min.x + 8.0 + MENU_ICON_SLOT;
-                                let right_reserve = if split { chevron_width + 8.0 } else { 10.0 };
-                                let max_label_width =
-                                    (rect.right() - right_reserve - text_left).max(20.0);
-                                let text_width = label_width(&item.label);
-                                let label = if text_width <= max_label_width {
-                                    item.label.clone()
-                                } else {
-                                    let ellipsis = "…";
-                                    let mut cut = item.label.as_str();
-                                    while !cut.is_empty()
-                                        && label_width(&format!("{cut}{ellipsis}"))
-                                            > max_label_width
-                                    {
-                                        let next = cut
-                                            .char_indices()
-                                            .next_back()
-                                            .map_or(0, |(idx, _)| idx);
-                                        cut = &cut[..next];
-                                    }
-                                    format!("{cut}{ellipsis}")
-                                };
-                                ui.painter().text(
-                                    egui::Pos2::new(text_left, rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    label,
-                                    label_font.clone(),
-                                    theme.color(theme.text),
-                                );
-                                if split {
-                                    let separator_x = rect.right() - chevron_width;
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::Pos2::new(separator_x, rect.top() + 5.0),
-                                            egui::Pos2::new(separator_x, rect.bottom() - 5.0),
-                                        ],
-                                        egui::Stroke::new(1.0, theme.with_alpha(theme.border, 170)),
-                                    );
-                                    ui.painter().text(
-                                        egui::Pos2::new(
-                                            rect.right() - chevron_width * 0.5,
-                                            rect.center().y,
-                                        ),
-                                        egui::Align2::CENTER_CENTER,
-                                        "›",
-                                        egui::FontId::proportional(18.0),
-                                        theme.color(theme.text),
-                                    );
-                                    solid_split_rect = Some(rect);
-                                    solid_submenu = item.submenu;
+                                if self.tool_submenu.is_some_and(|open| open.title == submenu.title)
+                                {
+                                    open_submenu = Some((row.rect, submenu));
                                 }
-                                let response = crate::rich_tooltip::attach(response, &item.hover);
-                                if chevron.as_ref().is_some_and(|response| response.clicked()) {
-                                    self.tool_solid_submenu_open = !self.tool_solid_submenu_open;
-                                    solid_submenu = item.submenu;
-                                    solid_split_rect = Some(rect);
-                                } else if response.clicked() {
-                                    chosen = Some(item.action.clone());
-                                }
-                                item_index += 1;
                             }
+                            if row.clicked && item.action.is_some() {
+                                chosen = item.action.clone();
+                            }
+                            item_index += 1;
                         }
-                    });
+                    }
+                });
             });
-        // The Solid split item's chevron opens the primitive list beside the
-        // main flyout. It is a second Area so it can line up with the split row
-        // and extend the click-away/blocking region.
-        let mut solid_submenu_rect = None;
-        if self.tool_solid_submenu_open
-            && let (Some(anchor), Some(tools)) = (solid_split_rect, solid_submenu)
-        {
-            let submenu_font = egui::FontId::proportional(13.0);
-            let longest = tools.iter().map(|tool| label_width(tool.label)).fold(0.0_f32, f32::max);
-            let submenu_width = (longest + 20.0 + MENU_ICON_SLOT).clamp(164.0, 288.0);
-            let submenu_height = 32.0 + tools.len() as f32 * 28.0;
-            let x = menu_response.response.rect.right() + 4.0;
+        // The open submenu sits beside its row and extends the click-away and
+        // canvas-blocking region.
+        let mut menu_rect = menu_response.response.rect;
+        if let Some((anchor, submenu)) = open_submenu {
+            let submenu_width = self::menu_width(ctx, submenu.items.iter());
+            let submenu_height = MENU_CHROME_HEIGHT + submenu.items.len() as f32 * MENU_ROW_PITCH;
             let y = anchor.top().clamp(
                 workspace.top() + 12.0,
                 (workspace.bottom() - 12.0 - submenu_height).max(workspace.top() + 12.0),
             );
-            let submenu = egui::Area::new(egui::Id::new("node-tool-dock-solid-menu"))
+            let selected = self.tool_submenu.and_then(|open| open.index);
+            let response = egui::Area::new(egui::Id::new("node-tool-dock-submenu"))
                 .order(super::POPUP_MENU_LAYER_ORDER)
-                .fixed_pos(egui::Pos2::new(x, y))
+                .fixed_pos(egui::Pos2::new(menu_rect.right() + 4.0, y))
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(theme.color(theme.popup))
-                        .stroke(egui::Stroke::new(1.0, theme.color(theme.border_strong)))
-                        .corner_radius(egui::CornerRadius::same(12))
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(submenu_width);
-                            ui.label(
-                                egui::RichText::new("SOLID")
-                                    .size(10.0)
-                                    .color(theme.color(theme.muted)),
-                            );
-                            ui.add_space(3.0);
-                            for tool in tools {
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::Vec2::new(submenu_width, 28.0),
-                                    egui::Sense::click(),
-                                );
-                                if response.hovered() {
-                                    ui_shape::fill(
-                                        &ui.painter(),
-                                        rect,
-                                        theme.with_alpha(theme.control, 190),
-                                    );
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    menu_frame(&theme).show(ui, |ui| {
+                        menu_title(ui, &theme, submenu_width, submenu.title);
+                        // Scroll only when the rows cannot fit the window, which
+                        // needs a long list of saved scripts. The height comes
+                        // from the rows: by default the scroll area would shrink
+                        // to the size egui remembers from the last submenu.
+                        let window_height = workspace.height() - 24.0 - MENU_CHROME_HEIGHT;
+                        let rows_height = submenu.items.len() as f32 * MENU_ROW_PITCH;
+                        let height = rows_height.min(window_height);
+                        egui::ScrollArea::vertical()
+                            .max_height(height)
+                            .min_scrolled_height(height)
+                            .show(ui, |ui| {
+                                for (index, item) in submenu.items.iter().enumerate() {
+                                    let selected = selected == Some(index);
+                                    let row = menu_row(ui, &theme, submenu_width, item, selected);
+                                    if selected && self.tool_dock_keyboard_active {
+                                        ui.scroll_to_rect(row.rect, None);
+                                    }
+                                    if row.clicked {
+                                        chosen = item.action.clone();
+                                    }
                                 }
-                                let (icon_name, icon_bytes) =
-                                    nodecraft_node_canvas::canvas::icon_for_tool(
-                                        tool.node_type,
-                                        tool.primitive,
-                                        tool.mode,
-                                    );
-                                paint_menu_row_icon(
-                                    ui, rect, 8.0, icon_name, icon_bytes, theme.text,
-                                );
-                                ui.painter().text(
-                                    egui::Pos2::new(
-                                        rect.min.x + 8.0 + MENU_ICON_SLOT,
-                                        rect.center().y,
-                                    ),
-                                    egui::Align2::LEFT_CENTER,
-                                    tool.label,
-                                    submenu_font.clone(),
-                                    theme.color(theme.text),
-                                );
-                                let response =
-                                    crate::rich_tooltip::attach(response, &tool_tooltip(*tool));
-                                if response.clicked() {
-                                    chosen = Some(MenuAction::Tool(*tool));
-                                }
-                            }
-                        });
+                            });
+                    });
                 });
-            solid_submenu_rect = Some(submenu.response.rect);
+            menu_rect = menu_rect.union(response.response.rect);
         }
-        let menu_rect = solid_submenu_rect.map_or(menu_response.response.rect, |submenu| {
-            menu_response.response.rect.union(submenu)
-        });
         self.tool_menu_rect = Some(menu_rect);
         let clicked_outside_menu = !category_clicked
             && ctx.input(|input| input.pointer.any_click())
@@ -1656,255 +1818,202 @@ impl NodeCraftApp {
 mod tests {
     use super::*;
 
+    fn top_level(section: DockSection) -> Vec<&'static ToolItem> {
+        section_groups(section).iter().flat_map(|group| group.tools.iter()).collect()
+    }
+
     #[test]
     fn create_menu_has_a_split_solid_with_hidden_primitives() {
-        let groups = ToolSection::Create.groups();
-        let top_level: Vec<&str> =
-            groups.iter().flat_map(|group| group.tools.iter()).map(|tool| tool.label).collect();
-        assert_eq!(
-            top_level,
-            vec![
-                "Sketch",
-                "Spline",
-                "Helix",
-                "Profile 2D",
-                "Pattern 2D",
-                "Offset Curve",
-                "Project Curve",
-                "Intersection Curve",
-                "Extract Edge / Isocurve",
-                "Blend / Bridge Curve",
-                "Boundary Patch",
-                "Parametric Surface",
-                "Network / Coons Surface",
-                "Surface Extrude",
-                "Surface Revolve",
-                "Surface Sweep",
-                "Solid",
-                "Extrude",
-                "Loft",
-                "Surface Loft",
-                "Revolve",
-                "Sweep",
-                "Pipe",
-                "3D Text",
-                "Thread (ISO / UNC)",
-                "COTS Hardware",
-                "Sheet Metal",
-                "Tube Bend",
-                "Cable Route",
-                "Spur Gear",
-            ]
-        );
-        let solid = groups
-            .iter()
-            .flat_map(|group| group.tools.iter())
-            .find(|tool| tool.label == "Solid")
-            .expect("Solid split item");
+        let items = top_level(DockSection::Create);
+        let solid = items.iter().find(|tool| tool.label == "Solid").expect("Solid split item");
         assert_eq!(solid.node_type, "solid");
         assert_eq!(solid.primitive, Some("box"));
         let variants = solid.submenu.expect("solid variants");
         assert!(variants.iter().any(|tool| tool.label == "Sphere"));
         assert!(variants.iter().any(|tool| tool.label == "Partial Torus"));
-        assert!(top_level.iter().all(|label| *label != "Sphere"));
+        assert!(items.iter().all(|tool| tool.label != "Sphere"));
     }
 
-    /// Pin every dock section/group/item (and the Solid submenu) before the
-    /// entries move into the contract table. The move must leave this unchanged.
+    /// Pin every mode's buttons, and every section's groups and items.
     #[test]
     fn tool_dock_order_and_labels_are_pinned() {
-        fn shape(section: ToolSection) -> Vec<(Option<&'static str>, Vec<&'static str>)> {
-            section
-                .groups()
+        /// Rows as drawn: groups of labels, with a submenu as "Name > items".
+        fn shape(section: DockSection) -> Vec<Vec<String>> {
+            section_groups(section)
                 .iter()
-                .map(|group| (group.heading, group.tools.iter().map(|tool| tool.label).collect()))
+                .map(|group| {
+                    menu_items(group.tools)
+                        .into_iter()
+                        .map(|item| match (item.action, item.submenu) {
+                            (None, Some(submenu)) => {
+                                let items: Vec<String> =
+                                    submenu.items.into_iter().map(|item| item.label).collect();
+                                format!("{} > {}", item.label, items.join(", "))
+                            }
+                            _ => item.label,
+                        })
+                        .collect()
+                })
                 .collect()
         }
 
-        let section_labels: Vec<&str> =
-            ToolSection::ALL.iter().map(|section| section.label()).collect();
+        let own = |mode: DockMode| -> Vec<&str> {
+            mode.own_sections().iter().map(|section| section.label()).collect()
+        };
         assert_eq!(
-            section_labels,
-            vec![
+            DockSection::SHARED.map(DockSection::label),
+            [
                 "Create",
-                "Axis",
                 "Modify",
-                "Boolean",
-                "Pattern",
-                "Organise",
-                "Animate",
+                "Boolean & Pattern",
+                "Assemble",
+                "Analyse",
+                "Logic",
                 "Input / Output",
-                "Maths & List",
-                "Scripts",
             ],
         );
+        assert_eq!(own(DockMode::Cad), ["Holes & Ribs"]);
+        assert_eq!(own(DockMode::Surfacing), ["Curves", "Surfaces", "Surface Edit"]);
+        assert_eq!(
+            own(DockMode::Fabrication),
+            ["Holes & Ribs", "Sheet & Weld", "Hardware & Gears"]
+        );
+        assert_eq!(own(DockMode::Motion), ["Drivers", "Animate"]);
 
         assert_eq!(
-            shape(ToolSection::Create),
+            shape(DockSection::Create),
             vec![
-                (
-                    Some("Sketch"),
-                    vec![
-                        "Sketch",
-                        "Spline",
-                        "Helix",
-                        "Profile 2D",
-                        "Pattern 2D",
-                        "Offset Curve",
-                        "Project Curve",
-                        "Intersection Curve",
-                        "Extract Edge / Isocurve",
-                        "Blend / Bridge Curve",
-                    ],
-                ),
-                (
-                    Some("Surface"),
-                    vec![
-                        "Boundary Patch",
-                        "Parametric Surface",
-                        "Network / Coons Surface",
-                        "Surface Extrude",
-                        "Surface Revolve",
-                        "Surface Sweep",
-                    ],
-                ),
-                (None, vec!["Solid"]),
-                (
-                    Some("Features"),
-                    vec![
-                        "Extrude",
-                        "Loft",
-                        "Surface Loft",
-                        "Revolve",
-                        "Sweep",
-                        "Pipe",
-                        "3D Text",
-                        "Thread (ISO / UNC)",
-                    ],
-                ),
-                (
-                    Some("Manufacture"),
-                    vec!["COTS Hardware", "Sheet Metal", "Tube Bend", "Cable Route", "Spur Gear"],
-                ),
-            ],
-        );
-        assert_eq!(
-            shape(ToolSection::Axis),
-            vec![
-                (
-                    Some("Axes"),
-                    vec!["Through Cylinder / Face", "Through Edge", "Two Planes", "Two Points"],
-                ),
-                (
-                    Some("Planes"),
-                    vec!["Plane / Face", "Tangent to Face", "Midplane", "Plane on Path"],
-                ),
-                (
-                    Some("Points"),
-                    vec![
-                        "World XYZ",
-                        "Body Center",
-                        "Top Center (+Z)",
-                        "Bottom Center (-Z)",
-                        "Min Corner",
-                        "Max Corner",
-                    ],
-                ),
-                (
-                    Some("Frames"),
-                    vec!["World Frame", "Body Center", "Top Face (+Z)", "Bottom Face (-Z)"],
-                ),
-            ],
-        );
-        for tool in ToolSection::Axis.groups().iter().flat_map(|group| group.tools.iter()) {
-            assert!(tool.submenu.is_none(), "Axis section items should be flat without submenus");
-        }
-        assert_eq!(
-            shape(ToolSection::Modify),
-            vec![
-                (
-                    None,
-                    vec![
-                        "Transform",
-                        "Chamfer",
-                        "Align",
-                        "Fillet",
-                        "Shell",
-                        "Offset Faces",
-                        "Scale",
-                        "Draft",
-                        "Hole",
-                        "Thicken",
-                        "Sheet to Solid",
-                        "Offset Solid",
-                        "CNC Pocket",
-                        "Rib / Web",
-                        "Mounting Boss",
-                        "Deform",
-                        "Fabrication",
-                        "Fillet Weld",
-                    ]
-                ),
-                (Some("Select"), vec!["Select Body", "Select Faces", "Select Edges"]),
-                (
-                    Some("Surface"),
-                    vec![
-                        "Trim Surface",
-                        "Untrim Surface",
-                        "Extend Surface",
-                        "Delete Face",
-                        "Replace Face",
-                        "Wrap / Emboss on Surface",
-                    ],
-                ),
-                (Some("Edge"), vec!["Variable / G2 Fillet"]),
-            ],
-        );
-        assert_eq!(shape(ToolSection::Boolean), vec![(None, vec!["Boolean", "Split"])]);
-        assert_eq!(
-            shape(ToolSection::Pattern),
-            vec![(
-                None,
+                vec!["Solid", "3D Text"],
                 vec![
-                    "Mirror",
-                    "Circular Pattern",
-                    "Scatter",
-                    "Linear Pattern",
-                    "Curve Pattern",
-                    "Point Pattern",
-                ]
-            )],
+                    "Sketch",
+                    "Profiles & Curves > Profile 2D, Pattern 2D, Offset Curve, Spline, Helix"
+                ],
+                vec!["Extrude", "Revolve", "Loft", "Sweep", "Pipe"],
+                vec!["Axis", "Plane", "Point", "Coordinate Frame"]
+            ]
         );
         assert_eq!(
-            shape(ToolSection::Organise),
+            shape(DockSection::Modify),
+            vec![vec![
+                "Transform",
+                "Align",
+                "Scale",
+                "Deform",
+                "Fillet",
+                "Variable / G2 Fillet",
+                "Chamfer",
+                "Shell",
+                "Draft",
+                "Offset Faces",
+                "Offset Solid",
+                "Select > Select Body, Select Faces, Select Edges"
+            ]]
+        );
+        assert_eq!(
+            shape(DockSection::BooleanPattern),
+            vec![vec![
+                "Boolean",
+                "Split",
+                "Mirror",
+                "Linear Pattern",
+                "Circular Pattern",
+                "Curve Pattern",
+                "Point Pattern",
+                "Scatter"
+            ]]
+        );
+        assert_eq!(
+            shape(DockSection::Assemble),
+            vec![vec!["Part", "Combine to Part", "Look"], vec!["Joint", "IK Solver"]]
+        );
+        assert_eq!(
+            shape(DockSection::Analyse),
             vec![
-                (None, vec!["Combine to Part", "Graph", "Look", "Frame"]),
-                (Some("Assembly"), vec!["Part", "Joint", "IK Solver"]),
-                (Some("Inspect"), vec!["Measure", "Clearance Check", "CNC DFM Check"]),
-            ],
+                vec!["Measure", "Clearance Check", "CNC DFM Check"],
+                vec!["Optical Material", "Light Source", "Optical Screen", "Optical Sim"],
+            ]
         );
         assert_eq!(
-            shape(ToolSection::Animate),
+            shape(DockSection::Logic),
             vec![
-                (Some("Drivers"), vec!["Time", "Wave", "Keyframe"]),
-                (Some("Scene Graph"), vec!["Animate Transform", "Animate Joint"]),
-            ],
+                vec![
+                    "Parameters",
+                    "Math",
+                    "Vector / Quat",
+                    "Convert / Swizzle",
+                    "List > Value List, Range, List Transform, List Step, List Slice, List Combine, List Dispatch, Populate"
+                ],
+                vec!["Graph", "Frame", "Note", "New Script"]
+            ]
         );
         assert_eq!(
-            shape(ToolSection::Io),
-            vec![(
-                None,
-                vec!["Import CAD", "Linked Part", "Export STEP", "BOM / Cut List", "2D Drawing"],
-            )],
+            shape(DockSection::Io),
+            vec![vec!["Import CAD", "Linked Part", "Export STEP", "BOM / Cut List", "2D Drawing"]]
         );
-        assert_eq!(shape(ToolSection::Scripts), vec![(None, vec!["New Script"])]);
+        assert_eq!(
+            shape(DockSection::HolesRibs),
+            vec![vec!["Hole", "Rib / Web", "Mounting Boss", "Thread (ISO / UNC)"]]
+        );
+        assert_eq!(
+            shape(DockSection::Curves),
+            vec![vec![
+                "Project Curve",
+                "Intersection Curve",
+                "Extract Edge / Isocurve",
+                "Blend / Bridge Curve",
+                "Join Curves"
+            ]]
+        );
+        assert_eq!(
+            shape(DockSection::Surfaces),
+            vec![vec![
+                "Boundary Patch",
+                "Network / Coons Surface",
+                "Parametric Surface",
+                "Surface Extrude",
+                "Surface Revolve",
+                "Surface Sweep",
+                "Blend Surface"
+            ]]
+        );
+        assert_eq!(
+            shape(DockSection::SurfaceEdit),
+            vec![vec![
+                "Trim Surface",
+                "Untrim Surface",
+                "Extend Surface",
+                "Delete Face",
+                "Replace Face",
+                "Wrap / Emboss on Surface",
+                "Thicken",
+                "Sheet to Solid"
+            ]]
+        );
+        assert_eq!(
+            shape(DockSection::SheetWeld),
+            vec![vec!["Sheet Metal", "Tube Bend", "Fillet Weld", "Cable Route", "Fabrication"]]
+        );
+        assert_eq!(shape(DockSection::Hardware), vec![vec!["COTS Hardware", "Spur Gear"]]);
+        assert_eq!(shape(DockSection::Drivers), vec![vec!["Time", "Wave", "Keyframe"]]);
+        assert_eq!(
+            shape(DockSection::Animate),
+            vec![
+                vec!["Animate Transform", "Animate Joint"],
+                vec!["Rigid Body", "Physics", "Track / Sim Check", "Motion Plan"]
+            ]
+        );
 
-        let solid = ToolSection::Create
-            .groups()
-            .iter()
-            .flat_map(|group| group.tools.iter())
-            .find(|tool| tool.label == "Solid")
-            .expect("Solid split item");
+        // Axis and Plane in Create > Datums carry split mode submenus.
+        let create = top_level(DockSection::Create);
+        for datum_label in ["Axis", "Plane"] {
+            let item = create.iter().find(|tool| tool.label == datum_label).expect("datum item");
+            assert!(
+                item.submenu.is_some_and(|sub| sub.len() >= 4),
+                "{datum_label} should expose its mode variants in a split submenu"
+            );
+        }
+
+        let solid = create.iter().find(|tool| tool.label == "Solid").expect("Solid split item");
         let variants: Vec<&str> =
             solid.submenu.expect("Solid submenu").iter().map(|tool| tool.label).collect();
         assert_eq!(
@@ -1921,6 +2030,29 @@ mod tests {
                 "Partial Torus",
             ],
         );
+    }
+
+    /// The mode badge sits in the same dock as the section buttons, so an icon
+    /// used by both reads as the same thing twice.
+    #[test]
+    fn no_icon_is_used_twice_across_sections_and_modes() {
+        let mut seen: Vec<&'static [u8]> = Vec::new();
+        let icons = DockSection::ALL
+            .into_iter()
+            .map(section_icon)
+            .chain(DockMode::ALL.into_iter().map(mode_icon));
+        for (name, bytes) in icons {
+            assert!(!seen.contains(&bytes), "{name} reuses another dock icon");
+            seen.push(bytes);
+        }
+    }
+
+    #[test]
+    fn search_names_the_mode_of_a_tool_the_current_dock_lacks() {
+        assert_eq!(search_origin(DockMode::Cad, DockSection::Create), "Create");
+        assert_eq!(search_origin(DockMode::Cad, DockSection::Surfaces), "Surfacing");
+        assert_eq!(search_origin(DockMode::Surfacing, DockSection::Surfaces), "Surfaces");
+        assert_eq!(search_origin(DockMode::Cad, DockSection::Drivers), "Motion");
     }
 
     #[test]
@@ -1999,6 +2131,7 @@ mod tests {
             }],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
 
         let scripts = document_scripts(&document);
@@ -2032,5 +2165,180 @@ mod tests {
 
         assert_eq!(scripts[2].label, "Bracket");
         assert_eq!(scripts[2].code, "scx.box(10.0, 20.0, 30.0)");
+    }
+
+    #[test]
+    fn mode_menu_opens_and_blocks_canvas_when_no_category_is_open() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let workspace = egui::Rect::from_min_size(egui::pos2(0.0, 32.0), egui::vec2(1280.0, 688.0));
+        app.tool_mode_menu_open = true;
+        assert!(app.active_tool_menu().is_none());
+
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.show_tool_dock(ui.ctx(), workspace, None);
+        });
+        out.textures_delta.clear();
+        assert!(app.tool_mode_menu_open, "mode menu must stay open");
+        assert!(
+            app.tool_menu_rect.is_some(),
+            "mode menu must render and publish its rect for canvas pointer blocking"
+        );
+    }
+
+    #[test]
+    fn choosing_note_adds_a_selected_note_in_the_middle_of_the_canvas() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let workspace = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let note = section_groups(DockSection::Logic)
+            .iter()
+            .flat_map(|group| group.tools)
+            .find(|tool| tool.label == "Note")
+            .expect("Note is in the Logic menu");
+        app.replace_active_session(Session::new(GraphDocument::new("empty")), String::new());
+        app.add_tool_node(*note, workspace, None);
+        app.add_tool_node(*note, workspace, None);
+
+        let document = app.session.as_ref().expect("session").document();
+        assert!(document.nodes.is_empty(), "a note is not a node");
+        assert_eq!(
+            document.notes.iter().map(|note| note.id.as_str()).collect::<Vec<_>>(),
+            ["note-1", "note-2"]
+        );
+        assert!(document.notes.iter().all(|note| !note.collapsed && note.text.is_empty()));
+        assert_eq!(app.selected_notes, HashSet::from(["note-2".to_owned()]));
+    }
+
+    /// Changing mode must not move the shared buttons, and the live dock must
+    /// be exactly as tall as the sizer says in every mode.
+    #[test]
+    fn dock_top_is_fixed_across_modes_and_matches_the_sizer() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 900.0));
+        let panel = app.node_editor.panel_rect(screen);
+        let mut tops = Vec::new();
+        for mode in DockMode::ALL {
+            app.tool_dock_mode = mode;
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.show_tool_dock(ui.ctx(), screen, None));
+                out.textures_delta.clear();
+            }
+            let expected = tool_dock_height(mode);
+            assert!(
+                (app.tool_dock_measured_height - expected).abs() < 0.5,
+                "{mode:?}: drawn {} but sized {expected}",
+                app.tool_dock_measured_height
+            );
+            tops.push(tool_dock_rect(panel, 0.0, app.tool_dock_measured_height).top());
+        }
+        assert!(tops.iter().all(|top| *top == tops[0]), "dock top moves with the mode: {tops:?}");
+    }
+
+    fn press(
+        app: &mut NodeCraftApp,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        workspace: egui::Rect,
+        key: Option<egui::Key>,
+    ) {
+        let events = key
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .into_iter()
+            .collect();
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| app.show_tool_dock(ui.ctx(), workspace, None));
+        out.textures_delta.clear();
+    }
+
+    /// Menus are one column, so the longest must still fit the smallest window
+    /// the app allows, with its submenu open.
+    #[test]
+    fn every_menu_and_submenu_fits_the_smallest_window() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let workspace = egui::Rect::from_min_max(egui::pos2(0.0, 50.0), egui::pos2(960.0, 577.0));
+        for mode in DockMode::ALL {
+            app.tool_dock_mode = mode;
+            for section in mode.sections() {
+                let titles = section_groups(section)
+                    .iter()
+                    .flat_map(|group| menu_items(group.tools))
+                    .filter_map(|item| item.submenu.map(|submenu| submenu.title));
+                for title in std::iter::once(None).chain(titles.map(Some)) {
+                    app.open_tool_menu(section, false);
+                    app.tool_submenu = title.map(|title| OpenSubmenu { title, index: None });
+                    press(&mut app, &ctx, screen, workspace, None);
+                    press(&mut app, &ctx, screen, workspace, None);
+                    let rect = app.tool_menu_rect.expect("menu is open");
+                    assert!(
+                        workspace.contains_rect(rect),
+                        "{section:?} / {title:?}: {rect:?} leaves {workspace:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// egui remembers a popup's last size. A submenu opened after a shorter one
+    /// must still show all its rows instead of scrolling inside the old size.
+    #[test]
+    fn a_submenu_is_full_height_after_a_shorter_one() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+        let list_menu_rect = |shorter_first: bool| {
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+            let mut open = |section, title| {
+                app.open_tool_menu(section, false);
+                app.tool_submenu = Some(OpenSubmenu { title, index: None });
+                for _ in 0..3 {
+                    press(&mut app, &ctx, screen, screen, None);
+                }
+                app.tool_menu_rect.expect("menu is open")
+            };
+            if shorter_first {
+                open(DockSection::Modify, "Select");
+            }
+            open(DockSection::Logic, "List")
+        };
+        assert_eq!(list_menu_rect(true), list_menu_rect(false));
+    }
+
+    #[test]
+    fn keyboard_moves_into_a_submenu_and_back() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+        app.open_tool_menu(DockSection::Logic, true);
+        app.tool_dock_keyboard_active = true;
+        let key = |app: &mut NodeCraftApp, key| press(app, &ctx, screen, screen, Some(key));
+        for _ in 0..4 {
+            key(&mut app, egui::Key::ArrowDown);
+        }
+        key(&mut app, egui::Key::Enter);
+        assert_eq!(app.tool_submenu, Some(OpenSubmenu { title: "List", index: Some(0) }));
+        key(&mut app, egui::Key::ArrowDown);
+        assert_eq!(app.tool_submenu, Some(OpenSubmenu { title: "List", index: Some(1) }));
+        assert_eq!(app.tool_menu_index, Some(4), "the main menu must not move as well");
+        key(&mut app, egui::Key::ArrowLeft);
+        assert_eq!(app.tool_submenu, None);
+        assert_eq!(app.active_tool_menu(), Some(DockSection::Logic));
     }
 }

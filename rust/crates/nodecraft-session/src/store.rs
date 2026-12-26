@@ -676,6 +676,7 @@ mod tests {
                 }],
                 interface: GraphInterface::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -696,6 +697,73 @@ mod tests {
         assert_eq!(loaded.nodes[1].values["space"], "world");
         assert_eq!(loaded.connections.len(), 1);
         assert_eq!(document_hash(&loaded).unwrap(), document_hash(&original).unwrap());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn notes_save_and_load_with_the_project() {
+        let dir = test_dir();
+        let path = dir.join("notes.nodecraft");
+        let mut original = document();
+        let open = crate::CanvasNote {
+            id: "note-1".into(),
+            text: "# Why\n\n- \"quotes\", tabs\t and ünïcode\n\nlast line\n".into(),
+            x: -12.5,
+            y: 40.0,
+            width: 333.0,
+            height: 210.0,
+            text_size: crate::NoteTextSize::Large,
+            collapsed: false,
+        };
+        let collapsed = crate::CanvasNote { id: "note-2".into(), collapsed: true, ..open.clone() };
+        original.notes = vec![open, collapsed];
+        let frame = |id: &str, notes: Vec<String>| crate::NodeGroup {
+            id: id.into(),
+            name: id.into(),
+            color: "#3b82f6".into(),
+            nodes: vec!["a".into()],
+            notes,
+            x: 0.0,
+            y: 0.0,
+            width: 260.0,
+            height: 180.0,
+        };
+        original.groups =
+            vec![frame("noted", vec!["note-2".into()]), frame("nodes-only", Vec::new())];
+        save_atomic(&path, &original).expect("save");
+        let loaded = load(&path).expect("load");
+        assert_eq!((&loaded.notes, &loaded.groups), (&original.notes, &original.groups));
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        let groups = &saved["root"]["groups"];
+        assert_eq!(groups[0]["notes"], serde_json::json!(["note-2"]));
+        assert!(groups[1].get("notes").is_none(), "a Frame without notes saves unchanged");
+        let notes = &saved["root"]["notes"];
+        assert!(notes[0].get("collapsed").is_none(), "an open note saves without the key");
+        assert_eq!(notes[1]["collapsed"], true);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn projects_from_before_notes_open_and_save_without_a_notes_key() {
+        let dir = test_dir();
+        let path = dir.join("older.nodecraft");
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"id":"older","root":{"id":"root","nodes":[
+                {"id":"a","type":"box","values":{},"x":0,"y":0}],"connections":[],
+                "groups":[{"id":"f","name":"Frame","nodes":["a"]}]}}"#,
+        )
+        .expect("write");
+        let loaded = load(&path).expect("an older project must still open");
+        assert_eq!(loaded.nodes.len(), 1);
+        assert_eq!(loaded.groups[0].nodes, ["a"]);
+        assert!(loaded.groups[0].notes.is_empty());
+        assert!(loaded.notes.is_empty());
+        save_atomic(&path, &loaded).expect("save");
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert!(saved["root"].get("notes").is_none(), "no notes means no new key in the file");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -758,6 +826,7 @@ mod tests {
                     outputs: vec!["shape".into()],
                 },
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -1202,6 +1271,7 @@ mod tests {
             nodes: vec![],
             connections: vec![],
             groups: vec![],
+            notes: vec![],
         });
         doc.definitions.push(crate::GraphDefinition {
             id: "d1".into(),
@@ -1211,6 +1281,7 @@ mod tests {
             nodes: vec![],
             connections: vec![],
             groups: vec![],
+            notes: vec![],
         });
         let mut envelope = json!({"view": {"zoom": 1.0}});
         let error = save_atomic_value(&path, &mut envelope, &doc)

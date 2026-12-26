@@ -90,7 +90,7 @@ impl BuiltinNode for PartNode {
         }
         .into_iter();
 
-        let bodies = source
+        let bodies: Vec<_> = source
             .bodies
             .iter()
             .map(|body| {
@@ -122,7 +122,43 @@ impl BuiltinNode for PartNode {
             })
             .collect();
 
-        Ok(Part { bodies, sketches: source.sketches.clone(), datums: source.datums.clone() })
+        // Preserve any upstream physics metadata (from `rigidbody`/`joint`) and
+        // populate default `BodyPhysics` entries for bodies without an explicit
+        // override. Do NOT set `assembly.world` here so viewing a `part` alone
+        // does not activate physics mode.
+        let physics = if bodies.is_empty() {
+            source.physics.clone()
+        } else {
+            let mut assembly = source.physics.clone().unwrap_or_default();
+            if assembly.bodies.len() < bodies.len() {
+                assembly.bodies.resize(bodies.len(), None);
+            }
+            let multi = bodies.len() > 1;
+            let density_kg_m3 = (material_density_g_cm3(material) * 1000.0).max(1.0);
+            for (idx, slot) in assembly.bodies.iter_mut().enumerate().take(bodies.len()) {
+                if slot.is_none() {
+                    let id = if multi { format!("{}#{idx}", node.id) } else { node.id.to_owned() };
+                    *slot = Some(nodecraft_exact::BodyPhysics {
+                        id,
+                        motion: nodecraft_exact::BodyMotionKind::Dynamic,
+                        density_kg_m3,
+                        friction: 0.5,
+                        restitution: 0.1,
+                        collider: "convexHull".to_owned(),
+                        feature_node: Some(node.id.to_owned()),
+                    });
+                }
+            }
+            Some(assembly)
+        };
+
+        Ok(Part {
+            bodies,
+            sketches: source.sketches.clone(),
+            datums: source.datums.clone(),
+            physics,
+            optics: source.optics.clone(),
+        })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use nodecraft_partdown::{BinaryOp, CallArg, Expr, UnaryOp, convert_unit};
 
 use super::PdEnv;
-use super::helpers::{make_circle_2d, make_gear_2d, make_rect_2d, make_slot_2d};
+use super::helpers::{make_circle_2d, make_gear_2d, make_slot_2d};
 use super::types::{EdgeQuery, FaceSelection, PdFrame, PdValue, Shape2D};
 
 impl<'a, 'k> PdEnv<'a, 'k> {
@@ -356,18 +356,7 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                     .unwrap_or(0.0);
                 let turn =
                     self.eval_named_opt(args, "turn")?.and_then(|v| v.as_f64().ok()).unwrap_or(0.0);
-                let mut pts = make_rect_2d(w, h, corner);
-                if turn.abs() > 1e-9 {
-                    let (s, c) = turn.to_radians().sin_cos();
-                    for p in &mut pts {
-                        *p = [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
-                    }
-                }
-                for p in &mut pts {
-                    p[0] += center[0];
-                    p[1] += center[1];
-                }
-                Ok(PdValue::Shape2D(Shape2D::from_loop(pts)))
+                Ok(PdValue::Shape2D(Shape2D::from_rounded_rect(center, w, h, corner, turn)))
             }
             "circle" => {
                 let r = if let Some(d) = self.eval_named_opt(args, "d")? {
@@ -382,7 +371,7 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                     .map(|v| v.as_point2())
                     .transpose()?
                     .unwrap_or([0.0, 0.0]);
-                Ok(PdValue::Shape2D(Shape2D::from_loop(make_circle_2d(center, r, 48))))
+                Ok(PdValue::Shape2D(Shape2D::from_circle(center, r)))
             }
             "ellipse" => {
                 let w = self.eval_pos_arg(args, 0)?.as_f64()?;
@@ -461,7 +450,7 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                 };
                 let by =
                     self.eval_named_opt(args, "by")?.ok_or("move requires `by:`")?.as_point2()?;
-                Ok(PdValue::Shape2D(s.transform(|p| [p[0] + by[0], p[1] + by[1]])))
+                Ok(PdValue::Shape2D(s.translate(by[0], by[1])))
             }
             "turn" => {
                 let s = match self.eval_pos_arg(args, 0)? {
@@ -469,10 +458,7 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                     other => return Err(format!("turn expects a 2D shape, got {other:?}")),
                 };
                 let deg = self.eval_pos_arg(args, 1)?.as_f64()?;
-                let (sn, cs) = deg.to_radians().sin_cos();
-                Ok(PdValue::Shape2D(
-                    s.transform(|p| [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs]),
-                ))
+                Ok(PdValue::Shape2D(s.rotate(deg)))
             }
             "mirror" => {
                 let s = match self.eval_pos_arg(args, 0)? {
@@ -504,8 +490,7 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                     .unwrap_or(360.0 / count.max(1) as f64);
                 let mut out = Shape2D { add_loops: Vec::new(), sub_loops: Vec::new() };
                 for i in 0..count {
-                    let (sn, cs) = (step * i as f64).to_radians().sin_cos();
-                    let copy = s.transform(|p| [p[0] * cs - p[1] * sn, p[0] * sn + p[1] * cs]);
+                    let copy = s.rotate(step * i as f64);
                     out = out.union_with(&copy);
                 }
                 Ok(PdValue::Shape2D(out))
@@ -521,7 +506,7 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                     .as_points2()?;
                 let mut out = Shape2D { add_loops: Vec::new(), sub_loops: Vec::new() };
                 for pt in pts {
-                    out = out.union_with(&s.transform(|p| [p[0] + pt[0], p[1] + pt[1]]));
+                    out = out.union_with(&s.translate(pt[0], pt[1]));
                 }
                 Ok(PdValue::Shape2D(out))
             }

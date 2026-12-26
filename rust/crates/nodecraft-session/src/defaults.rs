@@ -71,11 +71,6 @@ pub fn canonicalize_node(node: &mut GraphNode) {
                 node.values["color"] = json!("#7fa0cf");
             }
         }
-        "surfaceloft" => {
-            if node.values.get("ruled").is_none() {
-                node.values["ruled"] = json!(0.0);
-            }
-        }
         "spline" => {
             if node
                 .values

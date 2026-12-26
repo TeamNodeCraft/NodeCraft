@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+nodecraft-kernel-profile = { path = "../nodecraft-kernel-profile" }
 scx-num = { workspace = true }
 scx-planar = { workspace = true }
 scx-profile = { workspace = true }

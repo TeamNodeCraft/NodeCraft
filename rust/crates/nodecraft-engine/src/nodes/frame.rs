@@ -35,6 +35,22 @@ impl BuiltinNode for PointNode {
         Ok(Part::from_datum(Datum::Plane(plane)))
     }
 
+    fn data_outputs(
+        &self,
+        _node: NodeView<'_>,
+        part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        use crate::data_eval::DataValue::{Number, Vec3};
+        let origin = part.datum_plane().ok_or("Point has no position")?.origin;
+        Ok(super::DataOutputs::from([
+            ("pos".into(), Vec3(origin)),
+            ("x".into(), Number(origin[0])),
+            ("y".into(), Number(origin[1])),
+            ("z".into(), Number(origin[2])),
+        ]))
+    }
+
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
         1
     }

@@ -264,9 +264,10 @@
       },
       {
         "id": "canopy",
-        "type": "surfaceloft",
+        "type": "loft",
         "values": {
-          "ruled": 0
+          "ruled": 0,
+          "result": "surface"
         },
         "suppressed": false,
         "x": 560.0,
@@ -283,7 +284,7 @@
       {
         "from": "place-0",
         "to": "canopy",
-        "in": "sections",
+        "in": "bottom",
         "out": "shape"
       },
       {
@@ -331,7 +332,7 @@
       {
         "from": "place-4",
         "to": "canopy",
-        "in": "sections",
+        "in": "top",
         "out": "shape"
       }
     ]

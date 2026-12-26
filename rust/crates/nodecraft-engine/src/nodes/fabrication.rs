@@ -31,26 +31,29 @@ impl BuiltinNode for FabricationNode {
                 if !tool_radius.is_finite() || tool_radius <= 1.0e-3 {
                     return Err("Fabrication (dogbone): toolRadius must be positive.".into());
                 }
-                let solids = source.realized_bodies()?;
-                if solids.is_empty() {
+                if source.bodies.is_empty() {
                     return Ok((*source).clone());
                 }
+                let selected =
+                    super::selected_body_edges("Fabrication", node.values, ctx, &source)?;
                 let style =
                     if depth > 1.0e-6 { Style::Minimal { gap: depth } } else { Style::Normal };
 
-                let mut out_bodies = Vec::with_capacity(solids.len());
-                for body in solids {
-                    let edges = if let Some(merged) =
-                        super::merge_edge_values(node.values, ctx, body.brep())
-                    {
-                        crate::blend::edge::select_edges_from_values(body.brep(), &merged)
-                            .map_err(|error| format!("Fabrication edge selection failed: {error}"))?
-                            .into_iter()
-                            .map(|selection| selection.edge)
-                            .collect()
-                    } else {
-                        body.brep().edges().map(|edge| edge.id()).collect()
-                    };
+                let mut result = (*source).clone();
+                for (index, instance) in source.bodies.iter().enumerate() {
+                    let chosen = selected.as_ref().map(|bodies| &bodies[index]);
+                    if chosen.is_some_and(Vec::is_empty) {
+                        continue;
+                    }
+                    let body = instance.realized_body()?;
+                    // With nothing selected at all, every edge is offered for relief.
+                    let edges = body
+                        .brep()
+                        .edges()
+                        .enumerate()
+                        .filter(|(ordinal, _)| chosen.is_none_or(|edges| edges.contains(ordinal)))
+                        .map(|(_, edge)| edge.id())
+                        .collect();
 
                     let params = Dogbone {
                         edges,
@@ -63,25 +66,28 @@ impl BuiltinNode for FabricationNode {
                     let fabricated = nodecraft_solidcore::with_cx(|cx| {
                         dogbone(body.brep().inner(), &params, cx)
                     })
-                    .map_err(|error| format!("Fabrication dogbone failed: {error}"))?;
+                    .map_err(|error| {
+                        super::on_body(
+                            &source,
+                            index,
+                            format!("Fabrication dogbone failed: {error}"),
+                        )
+                    })?;
 
                     let carried = body.brep().carry_changes(
                         fabricated.body.into_body(),
                         &fabricated.changes,
                         &[],
                     );
-                    out_bodies.push(SolidBody::new(carried));
+                    let relieved = &mut result.bodies[index];
+                    *relieved = crate::BodyInstance {
+                        name: instance.name.clone(),
+                        color: instance.color,
+                        material: instance.material,
+                        provenance: instance.provenance.clone(),
+                        ..Part::from_bodies([SolidBody::new(carried)]).bodies.remove(0)
+                    };
                 }
-
-                let mut result = Part::from_bodies(out_bodies);
-                for (dst, src) in result.bodies.iter_mut().zip(source.bodies.iter()) {
-                    dst.name = src.name.clone();
-                    dst.color = src.color;
-                    dst.material = src.material;
-                    dst.provenance = src.provenance.clone();
-                }
-                result.sketches = source.sketches.clone();
-                result.datums = source.datums.clone();
                 Ok(result)
             }
             "fingerJoint" => {
@@ -285,5 +291,64 @@ mod tests {
         let cut2 = volume(&part.bodies[1].brep);
         assert!(cut1 < orig1 - 1.0, "first plate must have slots cut: {cut1} vs {orig1}");
         assert!(cut2 < orig2 - 1.0, "second plate must have slots cut: {cut2} vs {orig2}");
+    }
+
+    /// Two pocketed plates: a pick relieves the corner of the plate it names only, and a wired
+    /// selection that matches nothing relieves nothing and warns.
+    #[test]
+    fn a_dogbone_selection_is_resolved_per_body() {
+        let node = |id: &str, kind: &str, values: serde_json::Value| serde_json::json!({"id": id, "type": kind, "cache": {"key": id}, "values": values});
+        let evaluate = |selection: serde_json::Value, edges: serde_json::Value| {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "requestId": 3, "targets": ["cut", "row", "sel", "fab"], "meshTargets": [],
+                "binaryMesh": false,
+                "nodes": [
+                    node("outer", "primitive", serde_json::json!(
+                        {"primitiveType": "box", "length": 40, "width": 40, "height": 10})),
+                    node("slot", "primitive", serde_json::json!(
+                        {"primitiveType": "box", "length": 16, "width": 16, "height": 12})),
+                    node("cut", "boolean", serde_json::json!({"mode": "subtract"})),
+                    node("row", "linearpattern", serde_json::json!(
+                        {"count": [2, 1, 1], "spacing": [60, 0, 0]})),
+                    node("sel", "selectedges", selection),
+                    node("fab", "fabrication", serde_json::json!(
+                        {"mode": "dogbone", "toolRadius": 2.0, "depth": 0.0, "edges": edges})),
+                ],
+                "connections": [
+                    {"from": "outer", "to": "cut", "in": "a", "out": "shape"},
+                    {"from": "slot", "to": "cut", "in": "b", "out": "shape"},
+                    {"from": "cut", "to": "row", "in": "shape", "out": "shape"},
+                    {"from": "row", "to": "sel", "in": "shape", "out": "shape"},
+                    {"from": "sel", "to": "fab", "in": "shape", "out": "shape"}
+                ]
+            }))
+            .expect("dogbone request");
+            let out = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+            assert!(out.response.node_errors.is_empty(), "{:?}", out.response.node_errors);
+            let volumes: Vec<f64> =
+                out.exact_parts["fab"].bodies.iter().map(|body| volume(&body.brep)).collect();
+            assert_eq!(volumes.len(), 2);
+            (out, volumes)
+        };
+        let plate = 40.0 * 40.0 * 10.0 - 16.0 * 16.0 * 10.0;
+
+        let (out, all) = evaluate(serde_json::json!({"mode": "concave"}), serde_json::json!([]));
+        assert_eq!(out.response.node_reports["sel"]["matched_edges"], 8);
+        assert!((all[0] - all[1]).abs() < 1.0e-6 && all[0] < plate - 1.0, "{all:?}");
+
+        let corner = crate::nodes::select_topo::query_edges(
+            &out.exact_parts["cut"].bodies[0].brep,
+            &serde_json::json!({"mode": "concave"}),
+        )[0];
+        let pick = serde_json::json!([{"id": format!("body:1:edge:{corner}")}]);
+        let (_, one) = evaluate(serde_json::json!({"mode": "concave"}), pick);
+        assert!((one[0] - plate).abs() < 1.0e-6, "the first plate is not picked: {one:?}");
+        let relief = (plate - all[1]) / 4.0;
+        assert!((one[1] - (plate - relief)).abs() < 1.0e-6, "one corner of four: {one:?}");
+
+        let (out, none) = evaluate(serde_json::json!({"mode": "circular"}), serde_json::json!([]));
+        assert!(none.iter().all(|volume| (volume - plate).abs() < 1.0e-6), "{none:?}");
+        let warnings = &out.response.node_warnings["fab"];
+        assert!(warnings.iter().any(|text| text.contains("matches no edge")), "{warnings:?}");
     }
 }

@@ -196,10 +196,19 @@ pub fn select_edges_from_values(
             "edge node has no edges selected; select at least one edge in the viewer".into(),
         ));
     }
+    select_edge_references(brep, refs.iter().enumerate())
+}
+
+/// Select the edge each reference names on `brep`. The index beside a reference is its place in
+/// the saved list, for the error text.
+pub fn select_edge_references<'a>(
+    brep: &Brep,
+    references: impl IntoIterator<Item = (usize, &'a Value)>,
+) -> Result<Vec<EdgeSelection>, BlendError> {
     let selections = edge_selections(brep)?;
     const CENTER_TOLERANCE: f64 = 1.0e-4;
-    let mut out = Vec::with_capacity(refs.len());
-    for (index, reference) in refs.iter().enumerate() {
+    let mut out = Vec::new();
+    for (index, reference) in references {
         let selection = resolve_edge_reference(brep, &selections, reference, CENTER_TOLERANCE)
             .map_err(|error| BlendError::InvalidInput(format!("edges[{index}]: {error}")))?;
         if out.contains(&selection) {
@@ -211,6 +220,39 @@ pub fn select_edges_from_values(
         out.push(selection);
     }
     Ok(out)
+}
+
+/// Which of a Part's `bodies` an edge reference is on.
+///
+/// The viewport saves a pick as `body:B:edge:N` on a Part with several bodies and as `edge:N`
+/// on a single body. Edge numbers and nearest edges repeat from body to body, so a reference
+/// without a body is an error when there are several. When one body is left, a reference that
+/// names a body from before they were joined is still located by its `center`.
+pub fn reference_body(reference: &Value, bodies: usize) -> Result<usize, BlendError> {
+    let id = reference.get("id").and_then(Value::as_str).unwrap_or_default();
+    let named = match id.split_once("body:") {
+        Some((_, rest)) => {
+            let body = rest.split(':').next().and_then(|body| body.parse::<usize>().ok());
+            Some(body.ok_or_else(|| {
+                BlendError::InvalidInput(format!(
+                    "{id:?} is not an edge reference; expected edge:N or body:B:edge:N"
+                ))
+            })?)
+        }
+        None => None,
+    };
+    let located = reference.get("center").or_else(|| reference.get("point")).is_some();
+    match named {
+        Some(body) if body < bodies => Ok(body),
+        Some(body) if bodies != 1 || !located => Err(BlendError::InvalidInput(format!(
+            "{id} names body {body}, but the shape has {bodies} {}; reselect the edge",
+            if bodies == 1 { "body" } else { "bodies" }
+        ))),
+        None if bodies != 1 => Err(BlendError::InvalidInput(format!(
+            "the pick does not say which of the {bodies} bodies it is on; reselect the edge"
+        ))),
+        _ => Ok(0),
+    }
 }
 
 fn resolve_edge_reference(

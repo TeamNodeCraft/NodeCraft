@@ -263,10 +263,10 @@ impl<'a, 'k> PdEnv<'a, 'k> {
             PdValue::Sketch(s) => s,
             other => return Err(format!("revolve expects a sketch, got {other:?}")),
         };
-        let pts = sketch.shape.add_loops.first().ok_or("revolve sketch is empty")?;
+        let pts = sketch.shape.add_loops.first().ok_or("revolve sketch is empty")?.to_polygon();
         let angle =
             self.eval_named_opt(args, "angle")?.map(|v| v.as_f64()).transpose()?.unwrap_or(360.0);
-        let mut body = self.host.revolve_profile(pts, angle)?;
+        let mut body = self.host.revolve_profile(&pts, angle)?;
         // `revolve_profile` revolves (r, z) around Z in world space.
         // If sketch is on xz (x=r, y=z), that's already aligned with world Z!
         if (sketch.plane.z[1].abs() - 1.0).abs() > 0.1 {
@@ -291,9 +291,9 @@ impl<'a, 'k> PdEnv<'a, 'k> {
             let PdValue::Sketch(sk) = item else {
                 return Err("loft elements must be sketches".into());
             };
-            let pts = sk.shape.add_loops.first().ok_or("loft sketch is empty")?;
+            let pts = sk.shape.add_loops.first().ok_or("loft sketch is empty")?.to_polygon();
             let (mut cx, mut cy) = (0.0, 0.0);
-            for p in pts {
+            for p in &pts {
                 cx += p[0];
                 cy += p[1];
             }
@@ -460,8 +460,9 @@ impl<'a, 'k> PdEnv<'a, 'k> {
         both: bool,
     ) -> Result<BodyHandle, String> {
         let mut add_bodies = Vec::new();
-        for loop_pts in &sketch.shape.add_loops {
-            let mut b = self.host.extrude_polygon(loop_pts, height.abs().max(1e-3))?;
+        for loop_2d in &sketch.shape.add_loops {
+            let mut b =
+                self.host.extrude_segments(loop_2d.to_segments()?, height.abs().max(1e-3))?;
             let z_shift = if both {
                 -height * 0.5
             } else if down {
@@ -480,8 +481,9 @@ impl<'a, 'k> PdEnv<'a, 'k> {
 
         if !sketch.shape.sub_loops.is_empty() {
             let mut cutters = Vec::new();
-            for loop_pts in &sketch.shape.sub_loops {
-                let mut c = self.host.extrude_polygon(loop_pts, height.abs() + 2.0)?;
+            for loop_2d in &sketch.shape.sub_loops {
+                let mut c =
+                    self.host.extrude_segments(loop_2d.to_segments()?, height.abs() + 2.0)?;
                 let z_shift = if both {
                     -height * 0.5 - 1.0
                 } else if down {

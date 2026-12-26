@@ -214,15 +214,8 @@ fn loop_to_segments(
     Ok(out)
 }
 
-/// Extrude a planar face of `brep` along its outward normal by `amount` (mm).
-pub fn extrude_planar_face_exact(
-    brep: &Brep,
-    face_id: FaceId,
-    amount: f64,
-) -> Result<Brep, ExtrudeError> {
-    if !amount.is_finite() || amount.abs() <= 1.0e-12 {
-        return Err(ExtrudeError::InvalidDistance(amount));
-    }
+/// A planar face of `brep` as a region on a frame whose z axis is the face's outward normal.
+pub fn planar_face_region(brep: &Brep, face_id: FaceId) -> Result<(Frame, Region), ExtrudeError> {
     let plane = face_plane(brep, face_id)?;
     let boundary = face_boundary(brep, face_id)?;
     let face = brep.face(face_id).ok_or(ExtrudeError::NoSurface(face_id))?;
@@ -252,6 +245,19 @@ pub fn extrude_planar_face_exact(
     let region = Region::new(outer, holes, doc.resolution()).map_err(|error| {
         ExtrudeError::Kernel { operation: "scx_planar::Region::new", message: error.to_string() }
     })?;
+    Ok((frame, region))
+}
+
+/// Extrude a planar face of `brep` along its outward normal by `amount` (mm).
+pub fn extrude_planar_face_exact(
+    brep: &Brep,
+    face_id: FaceId,
+    amount: f64,
+) -> Result<Brep, ExtrudeError> {
+    if !amount.is_finite() || amount.abs() <= 1.0e-12 {
+        return Err(ExtrudeError::InvalidDistance(amount));
+    }
+    let (frame, region) = planar_face_region(brep, face_id)?;
     let (start, end) = if amount >= 0.0 { (0.0, amount) } else { (amount, 0.0) };
     let span = scx_make::Span::new(Length::from_mm(start), Length::from_mm(end));
     let made = with_cx(|cx| scx_make::extrude(&region, &frame, span, cx)).map_err(|error| {

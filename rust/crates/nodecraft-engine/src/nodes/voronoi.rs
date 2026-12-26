@@ -27,7 +27,7 @@ impl BuiltinNode for Voronoi {
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
         let boundary_sketch = ctx
             .input_part(&["boundary"])?
-            .and_then(|part| part.sketches.first().map(|s| s.realized()));
+            .and_then(|part| super::first_curve("Pattern boundary", &part, ctx));
         let sketch_plane = ctx
             .input_part(&["plane"])?
             .as_deref()

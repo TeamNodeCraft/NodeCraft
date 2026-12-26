@@ -1130,6 +1130,20 @@ pub struct Viewport {
     /// Construction axes and planes from the latest exact evaluation, rendered
     /// as 3D viewport guides.
     datums: Vec<nodecraft_exact::Datum>,
+    /// 3D verification / motion-collision witness points (mm) rendered as red
+    /// markers and connecting segments in the viewport.
+    witness_points: Vec<[f64; 3]>,
+    /// 3D trajectory trail (mm) for a tracked physics body (`simcheck` / `/physics/run`).
+    trail_points: Vec<[f64; 3]>,
+    /// Optional target marker (mm) for `simcheck` goal verification.
+    trail_target: Option<([f64; 3], bool)>,
+    /// 3D spectral ray bundle segments from an active `optical_sim`.
+    optics_rays: Vec<nodecraft_optics::RaySegment>,
+    /// 3D optical sensor / lumia projection screen frames.
+    optics_screens: Vec<crate::optics_sim::OpticsScreenFrame>,
+    /// World-space 3D curves/polylines for the currently selected curve/sketch
+    /// nodes in the NodeEditor, overlaid in the 3D viewport.
+    selected_curves: Vec<Vec<[f64; 3]>>,
     /// True when a plane/axis datum node is double-clicked (edit target),
     /// enabling the on-screen arrow-head widget at the centre normal/axis tip.
     datum_widget_active: bool,
@@ -1435,6 +1449,12 @@ impl Default for Viewport {
             preview_alpha: 1.0,
             display_retires_preview: true,
             datums: Vec::new(),
+            witness_points: Vec::new(),
+            trail_points: Vec::new(),
+            trail_target: None,
+            optics_rays: Vec::new(),
+            optics_screens: Vec::new(),
+            selected_curves: Vec::new(),
             datum_widget_active: false,
             edit_ghost_transform: None,
             edit_ghost_edges: Vec::new(),
@@ -1658,6 +1678,24 @@ impl Viewport {
         #[cfg(not(feature = "gpu-viewport"))]
         let _ = overrides;
         self.dirty = true;
+    }
+
+    pub fn set_witness_points(&mut self, points: Vec<[f64; 3]>) {
+        self.witness_points = points;
+    }
+
+    pub fn set_trail(&mut self, points: Vec<[f64; 3]>, target: Option<([f64; 3], bool)>) {
+        self.trail_points = points;
+        self.trail_target = target;
+    }
+
+    pub fn set_optics_overlay(
+        &mut self,
+        rays: Vec<nodecraft_optics::RaySegment>,
+        screens: Vec<crate::optics_sim::OpticsScreenFrame>,
+    ) {
+        self.optics_rays = rays;
+        self.optics_screens = screens;
     }
 
     pub fn set_plans(&mut self, plans: Vec<nodecraft_display::PlanInstance>) {
@@ -3622,6 +3660,7 @@ impl Viewport {
                 self.draw_face_hover(ui, rect);
                 self.draw_comparison_overlay(ui, rect);
                 self.draw_datum_overlay(ui, rect);
+                self.draw_selected_curves_overlay(ui, rect);
                 // The feature-input edge field is a quiet guide; selected edges
                 // are part of the GPU ribbon pass.
                 if !self.gpu_active() {
@@ -3666,6 +3705,7 @@ impl Viewport {
             self.draw_face_hover(ui, rect);
             self.draw_comparison_overlay(ui, rect);
             self.draw_datum_overlay(ui, rect);
+            self.draw_selected_curves_overlay(ui, rect);
             self.draw_edge_highlights(ui, rect);
             self.draw_comparison_edges(ui, rect);
             self.draw_transform_gizmo(ui, rect);
@@ -5580,6 +5620,55 @@ impl Viewport {
         self.datum_widget_active = widget_active;
     }
 
+    pub fn set_selected_curves(&mut self, curves: Vec<Vec<[f64; 3]>>) {
+        self.selected_curves = curves;
+    }
+
+    /// Draw world-space 3D curves (splines, sketches, helixes, projected curves)
+    /// for nodes selected in the NodeEditor using the same camera projection as
+    /// datum overlays.
+    fn draw_selected_curves_overlay(&self, ui: &mut egui::Ui, viewport: egui::Rect) {
+        if self.selected_curves.is_empty() {
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(viewport);
+        let halo_stroke =
+            egui::Stroke::new(4.5, egui::Color32::from_rgba_unmultiplied(12, 16, 24, 180));
+        let core_stroke = egui::Stroke::new(2.4, egui::Color32::from_rgb(59, 155, 255));
+        let dot_fill = egui::Color32::from_rgb(120, 198, 255);
+        let dot_ring =
+            egui::Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(12, 16, 24, 220));
+
+        for curve in &self.selected_curves {
+            let mut run: Vec<egui::Pos2> = Vec::with_capacity(curve.len());
+            for &pt in curve {
+                if let Some(screen) = self.project_world_datum(pt, viewport) {
+                    run.push(screen);
+                } else if run.len() >= 2 {
+                    painter.add(egui::Shape::line(run.clone(), halo_stroke));
+                    painter.add(egui::Shape::line(std::mem::take(&mut run), core_stroke));
+                } else {
+                    run.clear();
+                }
+            }
+            if run.len() >= 2 {
+                painter.add(egui::Shape::line(run.clone(), halo_stroke));
+                painter.add(egui::Shape::line(run, core_stroke));
+            }
+            if let Some(&first) = curve.first()
+                && let Some(p) = self.project_world_datum(first, viewport)
+            {
+                painter.circle(p, 3.5, dot_fill, dot_ring);
+            }
+            if let Some(&last) = curve.last()
+                && curve.len() > 1
+                && let Some(p) = self.project_world_datum(last, viewport)
+            {
+                painter.circle(p, 3.5, dot_fill, dot_ring);
+            }
+        }
+    }
+
     fn project_world_datum(&self, point: [f64; 3], viewport: egui::Rect) -> Option<egui::Pos2> {
         let radius = self.display.as_ref().map_or(50.0, |d| d.radius.max(10.0));
         let width = f64::from(viewport.width()).max(1.0);
@@ -5595,10 +5684,111 @@ impl Viewport {
     /// Draw construction axes and planes in the 3D viewport using the same
     /// camera projection as solid overlays.
     fn draw_datum_overlay(&self, ui: &mut egui::Ui, viewport: egui::Rect) {
-        if self.datums.is_empty() {
+        if self.datums.is_empty()
+            && self.witness_points.is_empty()
+            && self.trail_points.is_empty()
+            && self.trail_target.is_none()
+            && self.optics_rays.is_empty()
+            && self.optics_screens.is_empty()
+        {
             return;
         }
         let painter = ui.painter().with_clip_rect(viewport);
+        if !self.optics_screens.is_empty() {
+            let border = egui::Color32::from_rgba_unmultiplied(125, 211, 252, 210);
+            let fill = egui::Color32::from_rgba_unmultiplied(15, 23, 42, 95);
+            for sc in &self.optics_screens {
+                let pts: Vec<egui::Pos2> = sc
+                    .corners_mm
+                    .iter()
+                    .filter_map(|&p| self.project_world_datum(p, viewport))
+                    .collect();
+                if pts.len() == 4 {
+                    painter.add(egui::Shape::convex_polygon(
+                        pts.clone(),
+                        fill,
+                        egui::Stroke::new(1.5, border),
+                    ));
+                }
+                if let Some(c) = self.project_world_datum(sc.origin_mm, viewport) {
+                    painter.circle_stroke(c, 3.5, egui::Stroke::new(1.0, border));
+                }
+            }
+        }
+        if !self.optics_rays.is_empty() {
+            for seg in &self.optics_rays {
+                let a = [
+                    f64::from(seg.start_mm[0]),
+                    f64::from(seg.start_mm[1]),
+                    f64::from(seg.start_mm[2]),
+                ];
+                let b =
+                    [f64::from(seg.end_mm[0]), f64::from(seg.end_mm[1]), f64::from(seg.end_mm[2])];
+                if let (Some(pa), Some(pb)) =
+                    (self.project_world_datum(a, viewport), self.project_world_datum(b, viewport))
+                {
+                    let r = (seg.color_rgb[0].clamp(0.0, 1.0) * 255.0) as u8;
+                    let g = (seg.color_rgb[1].clamp(0.0, 1.0) * 255.0) as u8;
+                    let bl = (seg.color_rgb[2].clamp(0.0, 1.0) * 255.0) as u8;
+                    let alpha = (seg.intensity.clamp(0.15, 1.0) * 190.0) as u8;
+                    let col = egui::Color32::from_rgba_unmultiplied(r, g, bl, alpha);
+                    painter.line_segment([pa, pb], egui::Stroke::new(1.25, col));
+                }
+            }
+        }
+        if self.trail_points.len() >= 2 {
+            let trail_color = match self.trail_target {
+                Some((_, true)) => egui::Color32::from_rgb(74, 222, 128),
+                Some((_, false)) => egui::Color32::from_rgb(251, 146, 60),
+                None => egui::Color32::from_rgb(56, 189, 248),
+            };
+            let projected: Vec<egui::Pos2> = self
+                .trail_points
+                .iter()
+                .filter_map(|&p| self.project_world_datum(p, viewport))
+                .collect();
+            for win in projected.windows(2) {
+                painter.line_segment([win[0], win[1]], egui::Stroke::new(2.0, trail_color));
+            }
+            if let Some(&end) = projected.last() {
+                painter.circle_filled(end, 4.0, trail_color);
+            }
+        }
+        if let Some((target_mm, passed)) = self.trail_target
+            && let Some(pt) = self.project_world_datum(target_mm, viewport)
+        {
+            let ring_color = if passed {
+                egui::Color32::from_rgb(74, 222, 128)
+            } else {
+                egui::Color32::from_rgb(248, 113, 113)
+            };
+            painter.circle_stroke(pt, 9.0, egui::Stroke::new(2.0, ring_color));
+            painter.line_segment(
+                [egui::pos2(pt.x - 6.0, pt.y), egui::pos2(pt.x + 6.0, pt.y)],
+                egui::Stroke::new(1.5, ring_color),
+            );
+            painter.line_segment(
+                [egui::pos2(pt.x, pt.y - 6.0), egui::pos2(pt.x, pt.y + 6.0)],
+                egui::Stroke::new(1.5, ring_color),
+            );
+        }
+        if !self.witness_points.is_empty() {
+            let red = egui::Color32::from_rgb(239, 68, 68);
+            let projected: Vec<egui::Pos2> = self
+                .witness_points
+                .iter()
+                .filter_map(|&p| self.project_world_datum(p, viewport))
+                .collect();
+            if projected.len() >= 2 {
+                painter.line_segment([projected[0], projected[1]], egui::Stroke::new(2.5, red));
+            }
+            for pt in projected {
+                painter.circle(pt, 5.5, red, egui::Stroke::new(1.5, egui::Color32::WHITE));
+            }
+        }
+        if self.datums.is_empty() {
+            return;
+        }
         let extent = self.display.as_ref().map_or(30.0, |d| (d.radius * 0.9).clamp(12.0, 200.0));
         let axis_color = egui::Color32::from_rgb(245, 166, 35);
         let plane_fill = egui::Color32::from_rgba_unmultiplied(245, 166, 35, 36);

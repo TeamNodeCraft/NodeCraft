@@ -204,7 +204,7 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         "extrude",
         &[
             PortSpec { name: "profile", kind: ValueKind::Any, required: true },
-            // Older documents connected Extrude through a generic shape port.
+            // The part to join, cut or intersect. Older documents connected the profile here.
             PortSpec { name: "shape", kind: ValueKind::Any, required: false },
             PortSpec { name: "frame", kind: ValueKind::Plane, required: false },
         ],
@@ -243,16 +243,11 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!(
         "loft",
         &[
-            PortSpec { name: "bottom", kind: ValueKind::Sketch, required: true },
-            PortSpec { name: "top", kind: ValueKind::Sketch, required: false },
+            PortSpec { name: "bottom", kind: ValueKind::Any, required: true },
+            PortSpec { name: "top", kind: ValueKind::Any, required: false },
+            PortSpec { name: "sections", kind: ValueKind::Sketch, required: false },
+            PortSpec { name: "rails", kind: ValueKind::Sketch, required: false },
         ],
-        ValueKind::Shape,
-        true,
-        true
-    ),
-    descriptor!(
-        "surfaceloft",
-        &[PortSpec { name: "sections", kind: ValueKind::Sketch, required: true }],
         ValueKind::Shape,
         true,
         true
@@ -442,16 +437,6 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true
     ),
     descriptor!(
-        "pocket",
-        &[
-            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
-            PortSpec { name: "profile", kind: ValueKind::Sketch, required: true },
-        ],
-        ValueKind::Geometry,
-        true,
-        true
-    ),
-    descriptor!(
         "rib",
         &[
             PortSpec { name: "shape", kind: ValueKind::Geometry, required: false },
@@ -539,7 +524,7 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     ),
     descriptor!(
         "patch",
-        &[PortSpec { name: "profile", kind: ValueKind::Sketch, required: true }],
+        &[PortSpec { name: "profile", kind: ValueKind::Any, required: true }],
         ValueKind::Geometry,
         true,
         true
@@ -634,7 +619,7 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         "intersection_curve",
         &[
             PortSpec { name: "a", kind: ValueKind::Geometry, required: true },
-            PortSpec { name: "b", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "b", kind: ValueKind::Any, required: true },
         ],
         ValueKind::Sketch,
         true,
@@ -654,6 +639,23 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
             PortSpec { name: "b", kind: ValueKind::Sketch, required: true },
         ],
         ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "join_curves",
+        &[PortSpec { name: "curves", kind: ValueKind::Sketch, required: true }],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
+    descriptor!(
+        "blend_surface",
+        &[
+            PortSpec { name: "a", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "b", kind: ValueKind::Geometry, required: true },
+        ],
+        ValueKind::Geometry,
         true,
         true
     ),
@@ -695,7 +697,13 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true,
         true
     ),
-    descriptor!("spline", NO_PORTS, ValueKind::Sketch, true, true),
+    descriptor!(
+        "spline",
+        &[PortSpec { name: "points", kind: ValueKind::Sketch, required: false }],
+        ValueKind::Sketch,
+        true,
+        true
+    ),
     descriptor!(
         "helix",
         &[PortSpec { name: "axis", kind: ValueKind::Axis, required: false }],
@@ -761,6 +769,32 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     ),
     descriptor!("vector", NO_PORTS, ValueKind::Empty, true, true),
     descriptor!("convert", NO_PORTS, ValueKind::Empty, true, true),
+    descriptor!("rigidbody", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!("physics", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!("simcheck", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!(
+        "motionplan",
+        &[PortSpec { name: "scene", kind: ValueKind::Geometry, required: false }],
+        ValueKind::Empty,
+        true,
+        true
+    ),
+    descriptor!("optical_material", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!(
+        "light_source",
+        &[PortSpec { name: "frame", kind: ValueKind::Plane, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!(
+        "optical_screen",
+        &[PortSpec { name: "frame", kind: ValueKind::Plane, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
+    descriptor!("optical_sim", GEOMETRY, ValueKind::Geometry, true, true),
 ];
 
 // ---------------------------------------------------------------------------
@@ -940,19 +974,59 @@ const BOOLEAN_FIELDS: &[NodeFieldSpec] = &[field_choice(
     ],
 )];
 
+const EXTRUDE_AMOUNT_FIELD: NodeFieldSpec =
+    field_number("amount", "Amount", 10.0, Some(0.0), None, 0.1);
+const EXTRUDE_START_OFFSET_FIELD: NodeFieldSpec =
+    field_number("startOffset", "Start offset", 0.0, None, None, 0.1);
+const EXTRUDE_OPERATION_FIELD: NodeFieldSpec = field_choice(
+    "operation",
+    "Operation",
+    "new",
+    &[("new", "New"), ("join", "Join"), ("cut", "Cut"), ("intersect", "Intersect")],
+);
+/// Stored as `side` because some older documents hold a `direction` that Extrude has never
+/// read. Under that name they would come out a different shape than they always have.
+const EXTRUDE_SIDE_FIELD: NodeFieldSpec = field_choice(
+    "side",
+    "Direction",
+    "forward",
+    &[("forward", "Forward"), ("reverse", "Reverse"), ("both", "Both sides")],
+);
+
 const EXTRUDE_FIELDS: &[NodeFieldSpec] = &[
-    field_number("amount", "Amount", 10.0, Some(0.0), None, 0.1),
-    field_number("startOffset", "Start offset", 0.0, None, None, 0.1),
-    field_choice(
-        "operation",
-        "Operation",
-        "new",
-        &[("new", "New"), ("join", "Join"), ("cut", "Cut"), ("intersect", "Intersect")],
-    ),
+    EXTRUDE_AMOUNT_FIELD,
+    EXTRUDE_START_OFFSET_FIELD,
+    EXTRUDE_OPERATION_FIELD,
+    EXTRUDE_SIDE_FIELD,
 ];
 
-const LOFT_FIELDS: &[NodeFieldSpec] =
-    &[field_unitless("ruled", "Ruled", 0.0, Some(0.0), Some(1.0), 1.0)];
+/// An extrusion that joins, cuts or intersects a part can also take its ends from that part.
+const EXTRUDE_ON_PART_FIELDS: &[NodeFieldSpec] = &[
+    EXTRUDE_AMOUNT_FIELD,
+    EXTRUDE_START_OFFSET_FIELD,
+    EXTRUDE_OPERATION_FIELD,
+    EXTRUDE_SIDE_FIELD,
+    field_switch("throughAll", "Through all", false),
+    field_switch("fromSurface", "Start at surface", false),
+];
+
+fn extrude_fields(operation: &str) -> &'static [NodeFieldSpec] {
+    if matches!(operation, "" | "new") { EXTRUDE_FIELDS } else { EXTRUDE_ON_PART_FIELDS }
+}
+
+/// The ports that hold a Loft's sections, in the order the loft runs through them. The wires
+/// of one port follow each other as they were connected.
+pub const LOFT_SECTION_PORTS: [&str; 3] = ["bottom", "sections", "top"];
+
+const LOFT_END_CHOICES: &[(&str, &str)] =
+    &[("free", "Free"), ("tangent", "Straight out"), ("curvature", "Straight out, smoother")];
+
+const LOFT_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("ruled", "Ruled", 0.0, Some(0.0), Some(1.0), 1.0),
+    field_choice("startContinuity", "Bottom end", "free", LOFT_END_CHOICES),
+    field_choice("endContinuity", "Top end", "free", LOFT_END_CHOICES),
+    field_choice("result", "Result", "solid", &[("solid", "Solid"), ("surface", "Surface")]),
+];
 
 const CHAMFER_FIELDS: &[NodeFieldSpec] = &[
     field_number("length", "Distance", 2.0, Some(0.0), None, 0.1),
@@ -985,8 +1059,23 @@ const FILLET_FIELDS: &[NodeFieldSpec] = &[
     field_switch("tangentChain", "Tangent chain", true),
 ];
 
+const OFFSET_FACES_MODE_FIELD: NodeFieldSpec = field_choice(
+    "mode",
+    "Move",
+    "normal",
+    &[("normal", "Along normals"), ("direction", "In a direction")],
+);
+
 const OFFSET_FIELDS: &[NodeFieldSpec] =
-    &[field_number("distance", "Distance", 1.0, Some(0.0), None, 0.1)];
+    &[OFFSET_FACES_MODE_FIELD, field_number("distance", "Distance", 1.0, Some(0.0), None, 0.1)];
+
+/// Offset Faces moving its faces by a vector.
+const OFFSET_FACES_DIRECTION_FIELDS: &[NodeFieldSpec] =
+    &[OFFSET_FACES_MODE_FIELD, field_vec3("move", "By", [0.0, 0.0, 1.0], 0.1, NumberKind::Length)];
+
+fn offset_faces_fields(mode: &str) -> &'static [NodeFieldSpec] {
+    if mode == "direction" { OFFSET_FACES_DIRECTION_FIELDS } else { OFFSET_FIELDS }
+}
 
 const SHELL_FIELDS: &[NodeFieldSpec] = &[
     field_number("thickness", "Thickness", 2.0, Some(0.0), None, 0.1),
@@ -1855,13 +1944,6 @@ const HARDWARE_FIELDS: &[NodeFieldSpec] = &[
     field_switch("asCutter", "As clearance cutter", false),
 ];
 
-const POCKET_FIELDS: &[NodeFieldSpec] = &[
-    field_number("depth", "Depth", 6.0, Some(0.1), Some(500.0), 0.5),
-    field_number("wall", "Wall inset", 2.0, Some(0.0), Some(100.0), 0.25),
-    field_number("cornerRadius", "Tool radius", 2.0, Some(0.0), Some(50.0), 0.25),
-    field_switch("fromTop", "Cut from top (+Z)", true),
-];
-
 const RIB_FIELDS: &[NodeFieldSpec] = &[
     field_number("thickness", "Thickness", 2.5, Some(0.2), Some(100.0), 0.25),
     field_number("height", "Height", 12.0, Some(0.5), Some(500.0), 0.5),
@@ -1917,6 +1999,7 @@ const PROJECT_CURVE_FIELDS: &[NodeFieldSpec] = &[
 ];
 
 const PATCH_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("continuity", "Meets faces", "g0", SURFACE_CONTINUITY_CHOICES),
     field_number("bulge", "Bulge height", 0.0, Some(-200.0), Some(200.0), 1.0),
     field_number("thickness", "Thickness", 0.0, Some(0.0), Some(100.0), 0.5),
 ];
@@ -2090,6 +2173,7 @@ const WAVEFORM_CHOICES: &[(&str, &str)] = &[
 ];
 
 const WAVE_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("time", "Time (s)", 0.0, None, None, 0.1),
     field_choice("waveform", "Waveform", "sine", WAVEFORM_CHOICES),
     field_unitless("frequency", "Frequency (Hz)", 0.5, Some(0.0), Some(60.0), 0.05),
     field_unitless("amplitude", "Amplitude", 30.0, None, None, 1.0),
@@ -2105,10 +2189,8 @@ const KEYFRAME_EASING_CHOICES: &[(&str, &str)] = &[
     ("step", "Step"),
 ];
 
-const KEYFRAME_LOOP_CHOICES: &[(&str, &str)] =
-    &[("loop", "Loop"), ("pingpong", "Ping-Pong"), ("clamp", "Clamp")];
-
 const KEYFRAME_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("time", "Time (s)", 0.0, None, None, 0.1),
     NodeFieldSpec {
         key: "keyframes",
         label: "Keys (t:val)",
@@ -2116,7 +2198,7 @@ const KEYFRAME_FIELDS: &[NodeFieldSpec] = &[
         kind: FieldKind::Text,
     },
     field_choice("easing", "Easing", "smoothstep", KEYFRAME_EASING_CHOICES),
-    field_choice("loopMode", "Loop Mode", "loop", KEYFRAME_LOOP_CHOICES),
+    field_choice("loopMode", "Loop Mode", "loop", ANIM_LOOP_CHOICES),
 ];
 
 const DRIVE_CHANNEL_CHOICES: &[(&str, &str)] = &[
@@ -2239,7 +2321,12 @@ const SURFACE_TRIM_FIELDS: &[NodeFieldSpec] = &[
     field_switch("flip", "Flip", false),
 ];
 
-const SURFACE_UNTRIM_FIELDS: &[NodeFieldSpec] = &[];
+const SURFACE_UNTRIM_FIELDS: &[NodeFieldSpec] = &[field_choice(
+    "boundary",
+    "Keep",
+    "natural",
+    &[("natural", "Whole surface"), ("outline", "Outline only"), ("trimmed", "Outline and holes")],
+)];
 
 const SURFACE_EXTEND_MODES: &[(&str, &str)] = &[("linear", "Linear"), ("smooth", "Smooth")];
 
@@ -2273,6 +2360,15 @@ const EXTRACT_CURVE_FIELDS: &[NodeFieldSpec] = &[
     field_choice("mode", "Mode", "edges", EXTRACT_CURVE_MODES),
     field_unitless("param", "UV Param", 0.5, Some(0.0), Some(1.0), 0.05),
     field_unitless("faceIndex", "Face Index", 0.0, Some(0.0), Some(10000.0), 1.0),
+];
+
+const JOIN_CURVES_FIELDS: &[NodeFieldSpec] =
+    &[field_number("gap", "Close gaps up to", 0.01, Some(0.0), Some(1000.0), 0.01)];
+
+const BLEND_SURFACE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("continuity", "Continuity", "g1", SURFACE_CONTINUITY_CHOICES),
+    field_unitless("tension", "Tension", 1.0, Some(0.1), Some(4.0), 0.1),
+    field_switch("stitch", "Join to both", false),
 ];
 
 const BLEND_CURVE_FIELDS: &[NodeFieldSpec] = &[
@@ -2326,6 +2422,151 @@ const THREAD_FIELDS: &[NodeFieldSpec] = &[
     field_switch("leftHand", "Left-Hand", false),
 ];
 
+const RIGIDBODY_FIELDS: &[NodeFieldSpec] = &[
+    field_choice(
+        "motion",
+        "Motion",
+        "dynamic",
+        &[("dynamic", "Dynamic"), ("fixed", "Fixed"), ("kinematic", "Kinematic")],
+    ),
+    field_choice(
+        "collider",
+        "Collider",
+        "convexDecomposition",
+        &[
+            ("convexDecomposition", "Convex Decomp"),
+            ("convexHull", "Convex Hull"),
+            ("trimesh", "Trimesh"),
+        ],
+    ),
+    field_unitless("density", "Density kg/m³", 2700.0, Some(1.0), None, 50.0),
+    field_unitless("friction", "Friction", 0.5, Some(0.0), Some(5.0), 0.05),
+    field_unitless("restitution", "Bounce", 0.0, Some(0.0), Some(1.0), 0.05),
+];
+
+const PHYSICS_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("gravity", "Gravity Z m/s²", -9.81, None, None, 0.5),
+    field_switch("groundPlane", "Ground plane", true),
+    field_number("groundZ", "Ground Z", 0.0, None, None, 1.0),
+    field_unitless("substeps", "Substeps", 2.0, Some(1.0), Some(16.0), 1.0),
+];
+
+const SIM_CHECK_FIELDS: &[NodeFieldSpec] = &[
+    NodeFieldSpec {
+        key: "body",
+        label: "Track body",
+        kind: FieldKind::Text,
+        default: FieldDefault::Text(""),
+    },
+    field_number("targetX", "Target X", 0.0, None, None, 1.0),
+    field_number("targetY", "Target Y", 0.0, None, None, 1.0),
+    field_number("targetZ", "Target Z", 0.0, None, None, 1.0),
+    field_number("tolerance", "Tolerance mm", 10.0, Some(0.1), None, 0.5),
+    field_switch("showTrail", "Show 3D trail", true),
+];
+
+const MOTIONPLAN_MODE_CHOICES: &[(&str, &str)] =
+    &[("rrt", "RRT-Connect (Collision-Free)"), ("optimize", "Physics Optimize (CEM)")];
+
+const MOTIONPLAN_OBJECTIVE_CHOICES: &[(&str, &str)] =
+    &[("reach", "Reach Target"), ("walk", "Walk Forward"), ("upright", "Keep Upright")];
+
+const MOTIONPLAN_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("time", "Time (s)", 0.0, None, None, 0.1),
+    field_choice("mode", "Solver", "rrt", MOTIONPLAN_MODE_CHOICES),
+    field_choice("objective", "Objective", "reach", MOTIONPLAN_OBJECTIVE_CHOICES),
+    field_unitless("duration", "Duration (s)", 4.0, Some(0.2), Some(120.0), 0.5),
+    field_number("clearance", "Clearance", 2.0, Some(0.0), Some(50.0), 0.5),
+    field_unitless("iterations", "Iterations", 120.0, Some(10.0), Some(5000.0), 10.0),
+    field_unitless("seed", "Seed", 42.0, Some(0.0), Some(999999.0), 1.0),
+    NodeFieldSpec {
+        key: "body",
+        label: "Target Body",
+        default: FieldDefault::Text("ball_rb"),
+        kind: FieldKind::Text,
+    },
+    field_number("targetX", "Target X", 0.0, None, None, 1.0),
+    field_number("targetY", "Target Y", 0.0, None, None, 1.0),
+    field_number("targetZ", "Target Z", 40.0, None, None, 1.0),
+];
+
+const OPTICAL_MATERIAL_PRESET_CHOICES: &[(&str, &str)] = &[
+    ("bk7", "N-BK7 Crown Glass (1.517)"),
+    ("fused_silica", "Fused Silica (1.459)"),
+    ("pmma", "PMMA Acrylic (1.492)"),
+    ("polycarbonate", "Polycarbonate (1.586)"),
+    ("sf11", "SF11 Flint Glass (1.785)"),
+    ("sapphire", "Sapphire (1.768)"),
+    ("frosted", "Frosted / Lumia Glass"),
+    ("mirror", "Mirror (Al/Ag)"),
+    ("diffuse", "Diffuse Scatterer"),
+    ("absorber", "Absorber / Baffle"),
+    ("custom", "Custom IOR"),
+];
+
+const OPTICAL_MATERIAL_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("preset", "Preset", "bk7", OPTICAL_MATERIAL_PRESET_CHOICES),
+    field_unitless("ior", "IOR (n_d)", 1.5168, Some(1.0), Some(3.0), 0.01),
+    field_unitless("abbe", "Abbe (V_d)", 64.17, Some(0.0), Some(120.0), 1.0),
+    field_unitless("absorption", "Absorption /mm", 0.0005, Some(0.0), Some(1.0), 0.0005),
+    field_unitless("roughness", "Roughness", 0.0, Some(0.0), Some(1.0), 0.01),
+    field_unitless("reflectivity", "Reflectivity", 0.04, Some(0.0), Some(1.0), 0.02),
+];
+
+const LIGHT_KIND_CHOICES: &[(&str, &str)] = &[
+    ("collimated", "Collimated Beam"),
+    ("point", "Point Source"),
+    ("cone", "Spot / Cone"),
+    ("slit", "Slit Fan"),
+];
+
+const WAVELENGTH_MODE_CHOICES: &[(&str, &str)] = &[
+    ("rgb", "RGB (656/588/486 nm)"),
+    ("spectrum", "Full Spectrum (400-680 nm)"),
+    ("mono", "Monochromatic"),
+];
+
+const LIGHT_SOURCE_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("kind", "Beam Kind", "collimated", LIGHT_KIND_CHOICES),
+    field_choice("wavelengthMode", "Spectrum", "rgb", WAVELENGTH_MODE_CHOICES),
+    field_unitless("wavelengthNm", "Wavelength (nm)", 550.0, Some(380.0), Some(750.0), 5.0),
+    field_number("beamDiameter", "Beam Ø", 24.0, Some(0.5), Some(500.0), 1.0),
+    field_angle("divergenceDeg", "Divergence", 0.0, Some(0.0), Some(160.0), 1.0),
+    field_unitless("rayCount", "Ray Count", 400.0, Some(12.0), Some(100000.0), 50.0),
+    field_unitless("intensity", "Intensity", 1.0, Some(0.05), Some(20.0), 0.1),
+    field_number("x", "X", -60.0, None, None, 1.0),
+    field_number("y", "Y", 0.0, None, None, 1.0),
+    field_number("z", "Z", 0.0, None, None, 1.0),
+    field_unitless("dx", "Dir X", 1.0, Some(-1.0), Some(1.0), 0.1),
+    field_unitless("dy", "Dir Y", 0.0, Some(-1.0), Some(1.0), 0.1),
+    field_unitless("dz", "Dir Z", 0.0, Some(-1.0), Some(1.0), 0.1),
+];
+
+const OPTICAL_SCREEN_MODE_CHOICES: &[(&str, &str)] =
+    &[("lumia", "Lumia / Caustics"), ("spot", "Spot Diagram"), ("irradiance", "Irradiance Map")];
+
+const OPTICAL_SCREEN_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("mode", "Mode", "lumia", OPTICAL_SCREEN_MODE_CHOICES),
+    field_number("width", "Width", 80.0, Some(2.0), Some(1000.0), 2.0),
+    field_number("height", "Height", 80.0, Some(2.0), Some(1000.0), 2.0),
+    field_unitless("resolution", "Resolution", 256.0, Some(32.0), Some(1024.0), 32.0),
+    field_number("x", "X", 80.0, None, None, 1.0),
+    field_number("y", "Y", 0.0, None, None, 1.0),
+    field_number("z", "Z", 0.0, None, None, 1.0),
+    field_unitless("nx", "Normal X", -1.0, Some(-1.0), Some(1.0), 0.1),
+    field_unitless("ny", "Normal Y", 0.0, Some(-1.0), Some(1.0), 0.1),
+    field_unitless("nz", "Normal Z", 0.0, Some(-1.0), Some(1.0), 0.1),
+];
+
+const OPTICAL_SIM_FIELDS: &[NodeFieldSpec] = &[
+    field_unitless("maxBounces", "Max Bounces", 10.0, Some(1.0), Some(32.0), 1.0),
+    field_unitless("previewRays", "3D Preview Rays", 120.0, Some(0.0), Some(2000.0), 20.0),
+    field_unitless("gpuRays", "GPU Caustic Rays", 120000.0, Some(1024.0), Some(1000000.0), 10000.0),
+    field_switch("useGpu", "GPU Compute (WGSL)", true),
+    field_switch("showRays", "Show 3D Rays", true),
+    field_unitless("exposure", "Exposure", 1.2, Some(0.1), Some(20.0), 0.1),
+];
+
 const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("translate", TRANSLATE_FIELDS),
     ("scale", SCALE_FIELDS),
@@ -2337,7 +2578,6 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("sweep", SWEEP_FIELDS),
     ("pipe", PIPE_FIELDS),
     ("loft", LOFT_FIELDS),
-    ("surfaceloft", LOFT_FIELDS),
     ("chamfer", CHAMFER_FIELDS),
     ("fillet", FILLET_FIELDS),
     ("offsetfaces", OFFSET_FIELDS),
@@ -2371,7 +2611,6 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("pointpattern", POINT_PATTERN_FIELDS),
     ("offsetsolid", OFFSET_SOLID_FIELDS),
     ("hardware", HARDWARE_FIELDS),
-    ("pocket", POCKET_FIELDS),
     ("rib", RIB_FIELDS),
     ("boss", BOSS_FIELDS),
     ("gear", GEAR_FIELDS),
@@ -2398,6 +2637,8 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("intersection_curve", INTERSECTION_CURVE_FIELDS),
     ("extract_curve", EXTRACT_CURVE_FIELDS),
     ("blend_curve", BLEND_CURVE_FIELDS),
+    ("join_curves", JOIN_CURVES_FIELDS),
+    ("blend_surface", BLEND_SURFACE_FIELDS),
     ("text_3d", TEXT_3D_FIELDS),
     ("wrap_surface", WRAP_SURFACE_FIELDS),
     ("thread", THREAD_FIELDS),
@@ -2424,6 +2665,14 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("keyframe", KEYFRAME_FIELDS),
     ("sceneTransform", SCENE_TRANSFORM_FIELDS),
     ("animjoint", ANIM_JOINT_FIELDS),
+    ("rigidbody", RIGIDBODY_FIELDS),
+    ("physics", PHYSICS_FIELDS),
+    ("simcheck", SIM_CHECK_FIELDS),
+    ("motionplan", MOTIONPLAN_FIELDS),
+    ("optical_material", OPTICAL_MATERIAL_FIELDS),
+    ("light_source", LIGHT_SOURCE_FIELDS),
+    ("optical_screen", OPTICAL_SCREEN_FIELDS),
+    ("optical_sim", OPTICAL_SIM_FIELDS),
 ];
 
 /// Neutral field metadata for node types with static inspector fields.
@@ -2445,6 +2694,8 @@ pub fn field_specs() -> impl Iterator<Item = &'static NodeFieldSpec> {
         .chain(PRIMITIVE_TYPES.iter().flat_map(|(kind, _)| primitive_fields(kind).iter()))
         .chain(HOLE_COUNTERBORE_FIELDS.iter())
         .chain(HOLE_COUNTERSINK_FIELDS.iter())
+        .chain(EXTRUDE_ON_PART_FIELDS.iter())
+        .chain(OFFSET_FACES_DIRECTION_FIELDS.iter())
 }
 
 /// Every distinct field key the contract defines, sorted. The
@@ -2568,6 +2819,15 @@ pub fn fields_for(node_type: &str, values: &serde_json::Value) -> &'static [Node
             let mode = values.get("mode").and_then(serde_json::Value::as_str).unwrap_or("");
             plane_fields(mode)
         }
+        "extrude" => {
+            let operation =
+                values.get("operation").and_then(serde_json::Value::as_str).unwrap_or("");
+            extrude_fields(operation)
+        }
+        "offsetfaces" => {
+            let mode = values.get("mode").and_then(serde_json::Value::as_str).unwrap_or("");
+            offset_faces_fields(mode)
+        }
         _ => fields(node_type).unwrap_or(&[]),
     }
 }
@@ -2599,7 +2859,7 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
                 _ => &["length", "width", "height"],
             }
         }
-        "extrude" => &["distance", "taper", "symmetric"],
+        "extrude" => &["amount", "startOffset", "operation", "side", "throughAll"],
         "revolve" => &["angle"],
         "fillet" => &["radius"],
         "chamfer" => &["distance"],
@@ -2614,7 +2874,7 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
         }
         "pipe" => &["diameter", "wallThickness", "endScale"],
         "sweep" => &["endScale", "twist"],
-        "loft" | "surfaceloft" => &["ruled", "closed"],
+        "loft" => &["ruled"],
         "helix" => &["radius", "height", "turns"],
         "translate" => &["pos", "rot"],
         "scale" => &["scale"],
@@ -2625,7 +2885,7 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
         "scatter" => &["count", "spacing"],
         "look" => &["material", "roughness", "metallic"],
         "draft" => &["angle"],
-        "offsetfaces" => &["distance"],
+        "offsetfaces" => &["mode", "distance", "move"],
         "thicken" => &["thickness"],
         "plane" => &["distance", "angle"],
         "axis" => &["offsetX", "offsetY", "offsetZ"],
@@ -2650,7 +2910,6 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
         "pointpattern" => &["z"],
         "offsetsolid" => &["distance"],
         "hardware" => &["kind", "size", "length", "asCutter"],
-        "pocket" => &["depth", "wall", "cornerRadius"],
         "rib" => &["thickness", "height"],
         "boss" => &["diameter", "innerDiameter", "height", "gussets"],
         "gear" => &["teeth", "module", "thickness", "boreDiameter"],
@@ -2661,6 +2920,7 @@ pub fn quick_field_keys(node_type: &str, values: &serde_json::Value) -> &'static
         "time" => &["duration", "speed", "loopMode"],
         "wave" => &["waveform", "frequency", "amplitude"],
         "keyframe" => &["keyframes", "easing", "loopMode"],
+        "motionplan" => &["mode", "objective", "duration"],
         "sceneTransform" => &["driveChannel", "rz", "tz"],
         "animjoint" => &["kind", "angle", "travel"],
         _ => &[],
@@ -3060,11 +3320,18 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "keyframe",
     "sceneTransform",
     "animjoint",
+    "rigidbody",
+    "physics",
+    "simcheck",
+    "motionplan",
+    "optical_material",
+    "light_source",
+    "optical_screen",
+    "optical_sim",
     "curvepattern",
     "pointpattern",
     "offsetsolid",
     "hardware",
-    "pocket",
     "rib",
     "boss",
     "gear",
@@ -3091,6 +3358,8 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "intersection_curve",
     "extract_curve",
     "blend_curve",
+    "join_curves",
+    "blend_surface",
     "text_3d",
     "wrap_surface",
     "thread",
@@ -3101,7 +3370,6 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "axis",
     "plane",
     "loft",
-    "surfaceloft",
     "shell",
     "offsetfaces",
     "draft",
@@ -3217,6 +3485,71 @@ pub fn is_data_node(node_type: &str) -> bool {
             | "convert"
             | "ik"
     )
+}
+
+/// Whether the input `port` of `node_type` takes geometry: a wire into it is never a value for a
+/// field, whatever its source port is called.
+#[must_use]
+pub fn is_geometry_input(node_type: &str, port: &str) -> bool {
+    descriptor(node_type).is_some_and(|node| node.inputs.iter().any(|input| input.name == port))
+}
+
+/// A contract field that takes exactly one value from a wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarField {
+    Number,
+    Switch,
+}
+
+/// The scalar kind of the field a wire into `port` sets, or `None` when the field takes
+/// points, lists, text or anything else.
+///
+/// The components older documents store for a point (`x` of a Transform's `pos`) are numbers.
+/// Math is not scalar: its variables take lists and points, and the formula runs on each item.
+#[must_use]
+pub fn scalar_field(
+    node_type: &str,
+    values: &serde_json::Value,
+    port: &str,
+) -> Option<ScalarField> {
+    if node_type == "math" {
+        return None;
+    }
+    let fields = fields_for(node_type, values);
+    if let Some(field) = fields.iter().find(|field| field.key == port) {
+        return match field.kind {
+            FieldKind::Number { .. } => Some(ScalarField::Number),
+            FieldKind::Switch => Some(ScalarField::Switch),
+            _ => None,
+        };
+    }
+    fields
+        .iter()
+        .any(|field| legacy_composite_keys(node_type, field.key).contains(&port))
+        .then_some(ScalarField::Number)
+}
+
+/// What the field `key` of `node_type` holds, when `raw` cannot be read as that. A reader would
+/// take the field's default instead ([`resolve_field`]). `None` when `raw` is readable or `key` is
+/// no field.
+#[must_use]
+pub fn unreadable_field(
+    node_type: &str,
+    values: &serde_json::Value,
+    key: &str,
+    raw: &serde_json::Value,
+) -> Option<&'static str> {
+    let spec = field_spec(node_type, values, key)?;
+    if parse_field_value(spec, raw).is_some() {
+        return None;
+    }
+    Some(match spec.default {
+        FieldDefault::Bool(_) => "one on/off value",
+        FieldDefault::Number(_) => "one number",
+        FieldDefault::Vec2(_) | FieldDefault::Vec3(_) => "one point",
+        FieldDefault::Quat(_) => "one rotation",
+        FieldDefault::Text(_) | FieldDefault::Choice(_) => "text",
+    })
 }
 
 /// Whether `node_type` opts into the 3D viewport breakpoint (eye) control.
@@ -3548,19 +3881,24 @@ impl std::error::Error for ContractError {}
 /// unrecognized field key or undeclared input port.
 #[must_use]
 pub fn is_realtime_animation_node(node_type: &str) -> bool {
-    matches!(node_type, "time" | "wave" | "keyframe" | "sceneTransform" | "animjoint")
+    matches!(
+        node_type,
+        "time" | "wave" | "keyframe" | "motionplan" | "sceneTransform" | "animjoint"
+    )
 }
 
 /// Returns `true` when `(node_type, input)` legitimately collects multiple
 /// incoming connections (e.g. `combine.shape`, `boolean.a`/`b`,
-/// `surfaceloft.sections`). Every other input port accepts at most one wire.
+/// `loft.sections`). Every other input port accepts at most one wire.
 #[must_use]
 pub fn input_port_collects_many(node_type: &str, input: &str) -> bool {
     node_type == "combine"
-        || (matches!(node_type, "surfaceloft" | "loft") && matches!(input, "sections" | "profiles"))
+        || (node_type == "physics" && input == "shape")
+        || (node_type == "optical_sim" && input == "shape")
+        || (node_type == "loft" && matches!(input, "sections" | "rails"))
         || (node_type == "network_surface"
             && matches!(input, "u_curves" | "v_curves" | "sections" | "guides"))
-        || (node_type == "patch" && input == "curves")
+        || (node_type == "join_curves" && input == "curves")
         || (matches!(node_type, "boolean" | "fuse") && matches!(input, "a" | "b" | "shape"))
 }
 
@@ -3640,7 +3978,25 @@ pub fn contract_warnings(
         }
     }
 
-    // 2. Validate stored field keys against the node's contract field table
+    // 2. A port that takes one curve or body reads the first wire into it.
+    if let Some(desc) = descriptor(node_type) {
+        for port in desc.inputs {
+            let wires = incoming_ports.iter().filter(|&&input| input == port.name).count();
+            if wires > 1 && !input_port_collects_many(node_type, port.name) {
+                let join = if port.kind == ValueKind::Sketch {
+                    "; use Join Curves to make one path of several curves"
+                } else {
+                    ""
+                };
+                warnings.push(format!(
+                    "{wires} connections go into {:?}, which takes one: only the first is used{join}",
+                    port.name
+                ));
+            }
+        }
+    }
+
+    // 3. Validate stored field keys against the node's contract field table
     //    (ignoring standard non-field metadata/geometry keys).
     if let Some(obj) = values.as_object()
         && (!specs.is_empty() || node_type == "primitive")
@@ -3800,7 +4156,6 @@ mod tests {
             "shell",
             "extrude",
             "loft",
-            "surfaceloft",
             "scatter",
             "circularpattern",
             "sketch",
@@ -4121,7 +4476,6 @@ mod capability_tests {
             "fuse",
             "extrude",
             "loft",
-            "surfaceloft",
             "chamfer",
             "fillet",
             "offsetfaces",
@@ -4154,6 +4508,34 @@ mod capability_tests {
     /// [`field_keys`] and compares it with the rule's `FIELD` constraint. On a
     /// drift it prints the regex to paste, so the rule never grows a private
     /// second list.
+    /// A port that takes one curve says so when it gets several, and points to the node that
+    /// makes one of them; a port that collects its wires does not.
+    #[test]
+    fn a_second_wire_into_a_port_that_takes_one_is_reported() {
+        let none = serde_json::json!({});
+        let found = contract_warnings("pipe", &none, &["path", "path", "path"]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("3 connections go into \"path\""), "{found:?}");
+        assert!(found[0].contains("Join Curves"), "{found:?}");
+        assert!(contract_warnings("pipe", &none, &["path"]).is_empty());
+        for (node_type, port) in
+            [("loft", "sections"), ("loft", "rails"), ("join_curves", "curves"), ("boolean", "b")]
+        {
+            let found = contract_warnings(node_type, &none, &[port, port]);
+            assert!(found.is_empty(), "{node_type}.{port}: {found:?}");
+        }
+    }
+
+    /// Offset Faces shows the distance or the vector it moves its faces by, not both.
+    #[test]
+    fn offset_faces_shows_the_field_of_its_mode() {
+        let keys = |values: serde_json::Value| -> Vec<&str> {
+            fields_for("offsetfaces", &values).iter().map(|field| field.key).collect()
+        };
+        assert_eq!(keys(serde_json::json!({})), ["mode", "distance"]);
+        assert_eq!(keys(serde_json::json!({"mode": "direction"})), ["mode", "move"]);
+    }
+
     #[test]
     fn contract_defaults_rule_tracks_every_contract_field() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -4423,6 +4805,28 @@ mod capability_tests {
             parse_script_ports(&serde_json::json!({"outputs": ["out_a", "out_b"]}), "outputs"),
             vec!["out_a", "out_b"]
         );
+    }
+
+    /// A new solid has no part to take its ends from, so it does not offer them. An older
+    /// document's `direction`, which Extrude never read, is no field of it.
+    #[test]
+    fn extrude_offers_the_ends_of_a_part_only_on_a_part() {
+        let keys = |values: serde_json::Value| {
+            fields_for("extrude", &values).iter().map(|field| field.key).collect::<Vec<_>>()
+        };
+        let new = ["amount", "startOffset", "operation", "side"];
+        assert_eq!(keys(serde_json::json!({})), new);
+        assert_eq!(keys(serde_json::json!({"operation": "new"})), new);
+        for operation in ["join", "cut", "intersect"] {
+            let on_part = keys(serde_json::json!({"operation": operation}));
+            assert_eq!(on_part[..4], new);
+            assert_eq!(on_part[4..], ["throughAll", "fromSurface"]);
+        }
+        let quick = |values| {
+            quick_fields_for("extrude", &values).iter().map(|field| field.key).collect::<Vec<_>>()
+        };
+        assert_eq!(quick(serde_json::json!({})), new);
+        assert_eq!(quick(serde_json::json!({"operation": "cut"}))[4..], ["throughAll"]);
     }
 
     #[test]

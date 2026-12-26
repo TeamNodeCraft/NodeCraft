@@ -346,6 +346,23 @@ impl BuiltinNode for DfmCncNode {
         super::input_layout(inputs, "shape").map(<[String]>::to_vec)
     }
 
+    fn data_outputs(
+        &self,
+        node: NodeView<'_>,
+        part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        use crate::data_eval::DataValue::{Bool, List, Text};
+        let min_tool_radius = contract_number("dfmcnc", node.values, "minToolRadius");
+        let min_wall = contract_number("dfmcnc", node.values, "minWall");
+        let max_depth_ratio = contract_number("dfmcnc", node.values, "maxDepthRatio");
+        let report = analyze_cnc_dfm(part, min_tool_radius, min_wall, max_depth_ratio);
+        Ok(super::DataOutputs::from([
+            ("passed".into(), Bool(report.passed)),
+            ("issues".into(), List(report.issues.into_iter().map(Text).collect())),
+        ]))
+    }
+
     fn node_report(
         &self,
         node: NodeView<'_>,

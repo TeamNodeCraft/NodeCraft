@@ -1,0 +1,15 @@
+[package]
+name = "nodecraft-optics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu = ["dep:wgpu"]
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+rayon = { workspace = true }
+serde = { workspace = true }
+wgpu = { version = "30", optional = true }

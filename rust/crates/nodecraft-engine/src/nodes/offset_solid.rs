@@ -74,7 +74,7 @@ impl BuiltinNode for OffsetSolid {
                 face_origins,
             });
         }
-        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

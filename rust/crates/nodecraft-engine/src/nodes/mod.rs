@@ -29,17 +29,19 @@
 //! `exact_weight`/`mesh_bodies` pair is the whole cost vocabulary the engine
 //! uses.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use nodecraft_protocol::{Connection, Node};
-use nodecraft_solidcore::Brep;
+use nodecraft_solidcore::{Brep, SolidBody};
 
-use crate::node_task::{ExactNodeTask, TaskResult};
+use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
 use crate::{Eval, Part, RequestIndex, SketchOutput};
 
 pub(crate) mod animate;
 mod axis;
+mod blend_surface;
 pub(crate) mod bom;
 mod boolean;
 mod boss;
@@ -58,12 +60,14 @@ mod exporter;
 mod extrude;
 mod fabrication;
 mod face_ops;
+mod feature;
 mod fillet;
 pub(crate) mod frame;
 mod gear;
 pub(crate) mod hardware;
 mod helix;
 mod hole;
+mod join_curves;
 mod joint;
 mod linearpattern;
 mod loft;
@@ -74,11 +78,13 @@ mod network_surface;
 mod offset_solid;
 pub(crate) mod offsetcurve;
 mod offsetfaces;
+mod optics;
 mod parametric_surface;
 pub(crate) mod part;
 mod patch;
+mod physics;
+pub(crate) mod planar2d;
 mod plane;
-mod pocket;
 mod point_pattern;
 mod primitive;
 mod profile2d;
@@ -100,7 +106,6 @@ mod stepimporter;
 mod surface_extend;
 mod surface_sweep;
 mod surface_trim;
-mod surfaceloft;
 mod sweep;
 mod thicken;
 mod thread;
@@ -373,6 +378,42 @@ enum SectionValue {
     Body,
 }
 
+/// The open edges of `brep` grouped into rims: edges that share a vertex are one rim.
+fn open_rims(brep: &Brep) -> Vec<Vec<scx_brep::EdgeId>> {
+    let edges: Vec<(scx_brep::EdgeId, [scx_brep::VertexId; 2])> =
+        scx_stitch::open_edges(brep.inner())
+            .into_iter()
+            .filter_map(|id| brep.inner().edge(id).map(|edge| (id, edge.ends())))
+            .collect();
+    let mut joined = vec![false; edges.len()];
+    let mut rims = Vec::new();
+    for start in 0..edges.len() {
+        if joined[start] {
+            continue;
+        }
+        joined[start] = true;
+        let mut rim = Vec::new();
+        let mut stack = vec![start];
+        while let Some(index) = stack.pop() {
+            rim.push(edges[index].0);
+            for other in 0..edges.len() {
+                if !joined[other] && edges[index].1.iter().any(|v| edges[other].1.contains(v)) {
+                    joined[other] = true;
+                    stack.push(other);
+                }
+            }
+        }
+        rims.push(rim);
+    }
+    rims
+}
+
+/// A loft point: a plane and nothing else, as the Point node outputs. Only a section may be one;
+/// sketch and profile inputs still refuse it as having no geometry.
+pub(super) fn is_point_part(part: &Part) -> bool {
+    part.bodies.is_empty() && part.sketches.is_empty() && part.datum_plane().is_some()
+}
+
 /// The one validation every sketch/section/profile input shares.
 ///
 /// A Part is either bodies or sketches, never both, and never empty. The
@@ -396,6 +437,24 @@ fn validated_section(part: &Part, label: &str) -> Result<SectionValue, String> {
     ))
 }
 
+/// The curve a node follows when it takes one: the first sketch of `part`, in world space.
+/// Says on the node when there are more, since the rest are not used.
+pub(super) fn first_curve(
+    label: &str,
+    part: &Part,
+    ctx: &mut dyn PartEval,
+) -> Option<SketchOutput> {
+    let first = part.sketches.first()?.realized();
+    let count = part.sketches.len();
+    if count > 1 {
+        ctx.warn(vec![format!(
+            "{label}: the input holds {count} curves and only the first is used; Join Curves \
+             makes one path of them"
+        )]);
+    }
+    Some(first)
+}
+
 /// The one sketch of a validated section, or `None` when the section is a body.
 pub(super) fn section_sketch(part: &Part) -> Option<std::sync::Arc<SketchOutput>> {
     if !part.bodies.is_empty() || part.sketches.len() != 1 {
@@ -410,12 +469,16 @@ fn exactly_one_sketch(
 ) -> Result<std::sync::Arc<SketchOutput>, String> {
     if sketches.len() != 1 {
         return Err(format!(
-            "{label} has {} sketches; a section must be exactly one sketch",
+            "{label} has {} sketches; a section must be exactly one sketch. Join Curves makes one \
+             path of several curves",
             sketches.len()
         ));
     }
     Ok(sketches.into_iter().next().expect("one sketch"))
 }
+
+/// A node's data output values by contract port name.
+pub(crate) type DataOutputs = std::collections::BTreeMap<String, crate::data_eval::DataValue>;
 
 /// One built-in node implementation.
 ///
@@ -518,6 +581,35 @@ pub(crate) trait BuiltinNode: Sync {
         None
     }
 
+    /// Values of the data output ports the contract lists for this node type
+    /// ([`nodecraft_node_contract::output_port_kind`]), which wires carry to data
+    /// nodes and fields.
+    ///
+    /// `part` is the node's evaluated result and `ctx` reads its inputs, already
+    /// evaluated. A listed port that has no value for this geometry is left out:
+    /// its readers then report an error instead of a stand-in number.
+    fn data_outputs(
+        &self,
+        _node: NodeView<'_>,
+        _part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<DataOutputs, String> {
+        Ok(DataOutputs::new())
+    }
+
+    /// [`node_report`](Self::node_report) with the node's connected inputs at hand, for a
+    /// report on how the inputs relate: the output `Part` no longer says which body came
+    /// from which port. `input` answers as [`PartEval::input_part`] does.
+    fn node_report_from_inputs(
+        &self,
+        node: NodeView<'_>,
+        part: &Part,
+        input: &dyn Fn(&[&str]) -> Result<Option<std::sync::Arc<Part>>, String>,
+    ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+        let _ = input;
+        self.node_report(node, part)
+    }
+
     /// Whether this node turns one input body into several displayed copies, so
     /// a drag preview anchors at copy 0 (the untouched source body). Mirror is
     /// conditional on its `combine` value, so the view is required.
@@ -570,30 +662,116 @@ pub(crate) fn has_edges(values: &serde_json::Value) -> bool {
 /// Never through a B-rep copy: `SolidBody::into_brep` falls back to an evaluation copy, which
 /// carries no definitions, whenever the B-rep is shared.
 pub(crate) fn edge_blend_part(
-    output: crate::node_task::NodeOutput,
+    output: NodeOutput,
     node_name: &str,
     node_id: &str,
     upstream: Option<&crate::BodyInstance>,
 ) -> Result<Part, String> {
-    match output {
-        crate::node_task::NodeOutput::Shape(body) => {
-            let provenance = upstream.map(|u| u.provenance.clone()).unwrap_or_default();
-            let face_origins = upstream
-                .map(|u| crate::blend_face_origins(&u.face_origins, body.brep(), node_id))
-                .unwrap_or_default();
-            let mut part = Part::from_bodies([body]);
-            if let Some(inst) = part.bodies.first_mut() {
-                inst.provenance = provenance;
-                inst.face_origins = face_origins;
-                if let Some(u) = upstream {
-                    inst.name = u.name.clone();
-                    inst.color = u.color;
-                    inst.material = u.material;
-                }
-            }
-            Ok(part)
+    let body = output.into_shape().ok_or_else(|| format!("{node_name} task returned no shape"))?;
+    let provenance = upstream.map(|u| u.provenance.clone()).unwrap_or_default();
+    let face_origins = upstream
+        .map(|u| crate::blend_face_origins(&u.face_origins, body.brep(), node_id))
+        .unwrap_or_default();
+    let mut part = Part::from_bodies([body]);
+    if let Some(inst) = part.bodies.first_mut() {
+        inst.provenance = provenance;
+        inst.face_origins = face_origins;
+        if let Some(u) = upstream {
+            inst.name = u.name.clone();
+            inst.color = u.color;
+            inst.material = u.material;
         }
-        _ => Err(format!("{node_name} task returned no shape")),
+    }
+    Ok(part)
+}
+
+/// Blend the selected edges of every body of `source`: the one body loop of Fillet, Chamfer and
+/// Variable Fillet. The result has one body per input body, in the same order.
+///
+/// `treatment` makes the exact task for one body and the edge ordinals to treat on it. A body
+/// with no selected edge is handed on as it is. A body that cannot be blended fails the whole
+/// node and is named in the error, so a partly blended Part never looks finished.
+///
+/// A rigidly placed body is blended in its own frame and keeps its placement, so pattern copies
+/// with the same edges selected share one blend and one B-rep. `reads_world_up` marks a
+/// treatment that depends on the world's `+Z`; it shares only while the placement keeps up up.
+pub(crate) fn blend_bodies(
+    node: NodeView<'_>,
+    label: &str,
+    ctx: &mut dyn PartEval,
+    source: &Part,
+    reads_world_up: bool,
+    treatment: impl Fn(SolidBody, &[usize]) -> ExactNodeTask,
+) -> Result<Part, String> {
+    let Some(edges) = treated(selected_body_edges(label, node.values, ctx, source)?) else {
+        return Ok(source.clone());
+    };
+    let mut bodies = Vec::with_capacity(source.bodies.len());
+    let mut warnings = Vec::new();
+    let mut blended: HashMap<(*const Brep, &[usize]), SolidBody> = HashMap::new();
+    for (index, (instance, edges)) in source.bodies.iter().zip(&edges).enumerate() {
+        if edges.is_empty() {
+            bodies.push(instance.clone());
+            continue;
+        }
+        let keeps_up = || instance.placement.matrix().linear_column(2)[2] > 1.0 - 1.0e-12;
+        let own_frame = instance.placement.is_rigid() && (!reads_world_up || keeps_up());
+        let (body, placement) = if own_frame {
+            (instance.body.clone(), instance.placement.clone())
+        } else {
+            (instance.realized_body()?, nodecraft_exact::Placement::identity())
+        };
+        let copy = (std::ptr::from_ref(instance.body.brep()), edges.as_slice());
+        let shape = match blended.get(&copy).filter(|_| own_frame) {
+            Some(shape) => shape.clone(),
+            None => {
+                let result = ctx
+                    .execute_warned(treatment(body.clone(), edges))
+                    .map_err(|error| on_body(source, index, error))?;
+                warnings
+                    .extend(result.warnings.into_iter().map(|text| on_body(source, index, text)));
+                let shape = result
+                    .output
+                    .into_shape()
+                    .ok_or_else(|| format!("{label} task returned no shape"))?;
+                let shape = feature::in_part_colour(&shape, &[body])?;
+                if own_frame {
+                    blended.insert(copy, shape.clone());
+                }
+                shape
+            }
+        };
+        let mut part = edge_blend_part(NodeOutput::Shape(shape), label, node.id, Some(instance))?;
+        for body in &mut part.bodies {
+            body.placement = placement.clone();
+        }
+        bodies.append(&mut part.bodies);
+    }
+    ctx.warn(warnings);
+    Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
+}
+
+/// The values of an edge treatment for one body: the node's own, with its `edges` resolved to
+/// ordinals on that body.
+pub(crate) fn edge_treatment_values(
+    values: &serde_json::Value,
+    mode: &str,
+    ordinals: &[usize],
+) -> serde_json::Value {
+    let mut values = values.clone();
+    values["mode"] = serde_json::json!(mode);
+    values["edges"] =
+        ordinals.iter().map(|ordinal| serde_json::json!({ "ordinal": ordinal })).collect();
+    values
+}
+
+/// Prefix `text` with the body it is about, when the Part has several. `body:N` is how the
+/// viewport names a body in a pick.
+pub(crate) fn on_body(part: &Part, index: usize, text: String) -> String {
+    match part.bodies.get(index).map(|body| &body.name) {
+        _ if part.bodies.len() == 1 => text,
+        Some(Some(name)) => format!("body:{index} ({name}): {text}"),
+        _ => format!("body:{index}: {text}"),
     }
 }
 
@@ -603,7 +781,7 @@ pub(crate) fn edge_blend_part(
 /// the request graph or another node's implementation. Everything it needs is a
 /// port evaluated through the same Part path the engine already uses.
 pub(crate) trait PartEval {
-    /// Evaluate the first connected port among `ports`, or `None` when none is
+    /// Evaluate the first of `ports` that is connected, or `None` when none is
     /// connected. Evaluator errors (including cancellation) propagate.
     fn input_part(&mut self, ports: &[&str]) -> Result<Option<std::sync::Arc<Part>>, String>;
 
@@ -653,7 +831,7 @@ pub(crate) trait PartEval {
     /// failed section keeps its source label and error.
     fn input_sections(&mut self, port: &str) -> Vec<InputSection>;
 
-    /// The first connected port among `ports`, classified as a profile: one or
+    /// The first of `ports` that is connected, classified as a profile: one or
     /// more sketches, or a body. Mixed and empty profiles are errors.
     fn input_profile(&mut self, ports: &[&str]) -> Result<ProfileInput, String>;
 
@@ -683,15 +861,26 @@ pub(crate) trait PartEval {
     /// port.
     fn record_error(&mut self, message: String);
 
+    /// Parametric edge ordinals from the query node wired into `port`, if there is one.
+    fn upstream_selected_edges_at(&self, _port: &str, _brep: &Brep) -> Option<Vec<usize>> {
+        None
+    }
+
     /// Parametric edge ordinals from a wired upstream query node (`edges` or
     /// `shape` port), if any.
-    fn upstream_selected_edges(&self, _brep: &Brep) -> Option<Vec<usize>> {
-        None
+    fn upstream_selected_edges(&self, brep: &Brep) -> Option<Vec<usize>> {
+        ["edges", "shape"].iter().find_map(|port| self.upstream_selected_edges_at(port, brep))
     }
 
     /// Parametric face ordinals from a wired upstream query node (`faces` or
     /// `shape` port), if any.
     fn upstream_selected_faces(&self, _brep: &Brep) -> Option<Vec<usize>> {
+        None
+    }
+
+    /// A selection node further up the wire whose query does not reach this node
+    /// ([`RequestIndex::selection_out_of_reach`]).
+    fn selection_out_of_reach(&self) -> Option<String> {
         None
     }
 }
@@ -949,16 +1138,18 @@ impl PartEval for EnginePartEval<'_, '_, '_> {
         sources
             .into_iter()
             .map(|from| {
-                let part =
-                    self.eval.evaluate_part(&from).and_then(|part| {
-                        match validated_section(&part, &format!("Section {from}"))? {
-                            SectionValue::Sketches(sketches) => {
-                                exactly_one_sketch(sketches, &format!("Section {from}"))?;
-                                Ok(part)
-                            }
-                            SectionValue::Body => Ok(part),
+                let part = self.eval.evaluate_part(&from).and_then(|part| {
+                    if is_point_part(&part) {
+                        return Ok(part);
+                    }
+                    match validated_section(&part, &format!("Section {from}"))? {
+                        SectionValue::Sketches(sketches) => {
+                            exactly_one_sketch(sketches, &format!("Section {from}"))?;
+                            Ok(part)
                         }
-                    });
+                        SectionValue::Body => Ok(part),
+                    }
+                });
                 InputSection { from, part }
             })
             .collect()
@@ -1001,18 +1192,15 @@ impl PartEval for EnginePartEval<'_, '_, '_> {
         self.eval.errors.insert(self.node_id.clone(), message);
     }
 
-    fn upstream_selected_edges(&self, brep: &Brep) -> Option<Vec<usize>> {
-        for port in ["edges", "shape"] {
-            if let Some(link) = self.eval.index.first_incoming(&self.node_id, port)
-                && let Some(upstream) = self.eval.index.node(&link.from)
-                && let Some(builtin) = find(&upstream.node_type)
-                && let Some(ordinals) =
-                    builtin.selected_edge_ordinals(NodeView::from(upstream), brep)
-            {
-                return Some(ordinals);
-            }
-        }
-        None
+    fn upstream_selected_edges_at(&self, port: &str, brep: &Brep) -> Option<Vec<usize>> {
+        let link = self.eval.index.first_incoming(&self.node_id, port)?;
+        let upstream = self.eval.index.node(&link.from)?;
+        find(&upstream.node_type)?.selected_edge_ordinals(NodeView::from(upstream), brep)
+    }
+
+    fn selection_out_of_reach(&self) -> Option<String> {
+        let node = self.eval.index.node(&self.node_id)?;
+        selection_out_of_reach(&self.eval.index, node)
     }
 
     fn upstream_selected_faces(&self, brep: &Brep) -> Option<Vec<usize>> {
@@ -1030,12 +1218,19 @@ impl PartEval for EnginePartEval<'_, '_, '_> {
     }
 }
 
+/// The selection above `node` that it does not receive, when it is a feature that takes one.
+pub(crate) fn selection_out_of_reach(index: &RequestIndex<'_>, node: &Node) -> Option<String> {
+    let spec = nodecraft_node_contract::selection_spec(&node.node_type)?;
+    index.selection_out_of_reach(&node.id, spec.field).map(str::to_owned)
+}
+
 /// Snapshot of one ready node's pre-resolved inputs for parallel evaluation on a
 /// [`KernelPool`](crate::kernel_pool::KernelPool) worker thread.
 pub(crate) struct ParallelNodeInputs {
     pub node: Node,
     pub incoming: Vec<(String, String)>,
     pub upstream_nodes: HashMap<String, Node>,
+    pub selection_out_of_reach: Option<String>,
     pub upstream_parts: HashMap<String, Result<std::sync::Arc<Part>, String>>,
     pub input_states: HashMap<String, InputState>,
     pub union_run: Option<UnionRun>,
@@ -1077,7 +1272,7 @@ impl ParallelPartEval<'_> {
 impl PartEval for ParallelPartEval<'_> {
     fn input_part(&mut self, ports: &[&str]) -> Result<Option<std::sync::Arc<Part>>, String> {
         let Some((_, source)) =
-            self.inputs.incoming.iter().find(|(port, _)| ports.iter().any(|p| p == port))
+            crate::request_index::first_of_ports(&self.inputs.incoming, ports, |(port, _)| port)
         else {
             return Ok(None);
         };
@@ -1139,6 +1334,9 @@ impl PartEval for ParallelPartEval<'_> {
             .filter(|(in_port, _)| in_port == port)
             .map(|(_, from)| {
                 let part = self.upstream_part(from).and_then(|part| {
+                    if is_point_part(&part) {
+                        return Ok(part);
+                    }
                     match validated_section(&part, &format!("Section {from}"))? {
                         SectionValue::Sketches(sketches) => {
                             exactly_one_sketch(sketches, &format!("Section {from}"))?;
@@ -1154,7 +1352,7 @@ impl PartEval for ParallelPartEval<'_> {
 
     fn input_profile(&mut self, ports: &[&str]) -> Result<ProfileInput, String> {
         let Some((_, source)) =
-            self.inputs.incoming.iter().find(|(port, _)| ports.iter().any(|p| p == port))
+            crate::request_index::first_of_ports(&self.inputs.incoming, ports, |(port, _)| port)
         else {
             return Err("Profile input has no connected source".into());
         };
@@ -1191,19 +1389,14 @@ impl PartEval for ParallelPartEval<'_> {
         self.non_fatal_error = Some(message);
     }
 
-    fn upstream_selected_edges(&self, brep: &Brep) -> Option<Vec<usize>> {
-        for target_port in ["edges", "shape"] {
-            if let Some((_, source)) =
-                self.inputs.incoming.iter().find(|(port, _)| port == target_port)
-                && let Some(upstream) = self.inputs.upstream_nodes.get(source)
-                && let Some(builtin) = find(&upstream.node_type)
-                && let Some(ordinals) =
-                    builtin.selected_edge_ordinals(NodeView::from(upstream), brep)
-            {
-                return Some(ordinals);
-            }
-        }
-        None
+    fn upstream_selected_edges_at(&self, port: &str, brep: &Brep) -> Option<Vec<usize>> {
+        let (_, source) = self.inputs.incoming.iter().find(|(wired, _)| wired == port)?;
+        let upstream = self.inputs.upstream_nodes.get(source)?;
+        find(&upstream.node_type)?.selected_edge_ordinals(NodeView::from(upstream), brep)
+    }
+
+    fn selection_out_of_reach(&self) -> Option<String> {
+        self.inputs.selection_out_of_reach.clone()
     }
 
     fn upstream_selected_faces(&self, brep: &Brep) -> Option<Vec<usize>> {
@@ -1222,47 +1415,124 @@ impl PartEval for ParallelPartEval<'_> {
     }
 }
 
-/// Resolve edge selections for `Fillet` / `Chamfer`: uses explicit viewport
-/// picks in `values["edges"]` when present, otherwise queries any wired
-/// upstream `SelectEdges` node.
-pub(crate) fn merge_edge_values(
-    values: &serde_json::Value,
-    ctx: &dyn PartEval,
-    brep: &Brep,
-) -> Option<serde_json::Value> {
-    if has_edges(values) {
-        return Some(values.clone());
+/// Run one topology query on every placed body of `part`, in Part order. `None` when `query`
+/// has nothing to ask (no selection node is wired).
+///
+/// A query reads directions, sizes and heights relative to the body, never an absolute
+/// position. Copies of one B-rep that differ by a translation therefore share one answer.
+pub(crate) fn query_bodies(
+    part: &Part,
+    query: impl Fn(&Brep) -> Option<Vec<usize>>,
+) -> Result<Option<Vec<Vec<usize>>>, String> {
+    let mut answers: HashMap<(*const Brep, [[u64; 3]; 3]), Vec<usize>> = HashMap::new();
+    let mut per_body = Vec::with_capacity(part.bodies.len());
+    for body in &part.bodies {
+        let turn = body.placement.matrix().linear().map(|row| row.map(f64::to_bits));
+        let key = (std::ptr::from_ref(body.body.brep()), turn);
+        let answer = match answers.entry(key) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(slot) => {
+                let Some(answer) = query(body.realized_body()?.brep()) else { return Ok(None) };
+                slot.insert(answer)
+            }
+        };
+        per_body.push(answer.clone());
     }
-    let ordinals = ctx.upstream_selected_edges(brep)?;
-    if ordinals.is_empty() {
-        return None;
-    }
-    let mut merged = values.clone();
-    let entries: Vec<serde_json::Value> =
-        ordinals.into_iter().map(|ordinal| serde_json::json!({ "ordinal": ordinal })).collect();
-    merged["edges"] = serde_json::Value::Array(entries);
-    Some(merged)
+    Ok((!per_body.is_empty()).then_some(per_body))
 }
 
-/// Resolve face references for `Shell` / `Draft` / `OffsetFaces`: uses explicit
-/// viewport picks in `values["faces"]` when present, otherwise queries any
-/// wired upstream `SelectFaces` node.
-pub(crate) fn merge_face_references(
+/// The edges a feature works on, per body of its input Part: the viewport picks in
+/// `values["edges"]` when there are any, otherwise the wired `SelectEdges` query.
+///
+/// `None` means nothing is picked and nothing is wired: the node is not configured yet. A
+/// wired query that matches no edge on any body is a selection of nothing, and warns.
+pub(crate) fn selected_body_edges(
+    label: &str,
     values: &serde_json::Value,
-    ctx: &dyn PartEval,
-    brep: &Brep,
-) -> Result<Vec<crate::face_ref::FaceReference>, String> {
-    let refs = crate::face_ref::parse_face_references(values)?;
-    if !refs.is_empty() {
-        return Ok(refs);
+    ctx: &mut dyn PartEval,
+    part: &Part,
+) -> Result<Option<Vec<Vec<usize>>>, String> {
+    if has_edges(values) {
+        return picked_body_edges(values, part)
+            .map(Some)
+            .map_err(|error| format!("{label} edge selection: {error}"));
     }
-    if let Some(ordinals) = ctx.upstream_selected_faces(brep) {
-        return Ok(ordinals
-            .into_iter()
-            .map(|face| crate::face_ref::FaceReference { body: None, face })
-            .collect());
+    let edges = query_bodies(part, |brep| ctx.upstream_selected_edges(brep))?;
+    warn_if_unselected(label, "edge", edges.as_deref(), ctx);
+    Ok(edges)
+}
+
+/// Resolve saved edge picks to ordinals, each on the body its reference names.
+fn picked_body_edges(values: &serde_json::Value, part: &Part) -> Result<Vec<Vec<usize>>, String> {
+    let references = values["edges"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut per_body = vec![Vec::new(); part.bodies.len()];
+    for (index, reference) in references.iter().enumerate() {
+        let body = crate::blend::reference_body(reference, part.bodies.len())
+            .map_err(|error| format!("edges[{index}]: {error}"))?;
+        per_body[body].push((index, reference));
     }
-    Ok(Vec::new())
+    let mut ordinals = Vec::with_capacity(per_body.len());
+    for (index, references) in per_body.into_iter().enumerate() {
+        if references.is_empty() {
+            ordinals.push(Vec::new());
+            continue;
+        }
+        let body = part.bodies[index].realized_body()?;
+        let edges = crate::blend::select_edge_references(body.brep(), references)
+            .map_err(|error| on_body(part, index, error.to_string()))?;
+        ordinals.push(edges.iter().map(|edge| edge.ordinal).collect());
+    }
+    Ok(ordinals)
+}
+
+/// The faces a feature works on, per body of its input Part: the viewport picks in
+/// `values["faces"]` when there are any, otherwise the wired `SelectFaces` query.
+///
+/// The same contract as [`selected_body_edges`]: `None` is an unconfigured node, and a wired
+/// query that matches no face on any body warns.
+pub(crate) fn selected_body_faces(
+    label: &str,
+    values: &serde_json::Value,
+    ctx: &mut dyn PartEval,
+    part: &Part,
+) -> Result<Option<Vec<Vec<usize>>>, String> {
+    let references = crate::face_ref::parse_face_references(values)?;
+    if !references.is_empty() {
+        let faces: Vec<usize> =
+            part.bodies.iter().map(|body| body.body.brep().faces().count()).collect();
+        return crate::face_ref::resolve_face_references(&references, &faces).map(Some);
+    }
+    let faces = query_bodies(part, |brep| ctx.upstream_selected_faces(brep))?;
+    warn_if_unselected(label, "face", faces.as_deref(), ctx);
+    Ok(faces)
+}
+
+/// A selection that treats at least one body; otherwise the node hands its shape on unchanged.
+pub(crate) fn treated(selected: Option<Vec<Vec<usize>>>) -> Option<Vec<Vec<usize>>> {
+    selected.filter(|bodies| bodies.iter().any(|ordinals| !ordinals.is_empty()))
+}
+
+/// Say on the node that the selection made for it chose nothing, or does not reach it. A node
+/// with no selection anywhere is not configured yet and stays silent.
+fn warn_if_unselected(
+    label: &str,
+    what: &str,
+    selected: Option<&[Vec<usize>]>,
+    ctx: &mut dyn PartEval,
+) {
+    let warning = match selected {
+        Some(bodies) if bodies.iter().all(Vec::is_empty) => {
+            Some(format!("{label}: the wired selection matches no {what} on the shape"))
+        }
+        Some(_) => None,
+        None => ctx.selection_out_of_reach().map(|id| {
+            format!(
+                "{label}: no {what} is selected, because the selection in {id} does not pass \
+                 through the nodes after it; wire {id} directly into this node"
+            )
+        }),
+    };
+    ctx.warn(warning.into_iter().collect());
 }
 
 /// Evaluate a single ready [`BuiltinNode`] directly on a [`KernelPool`] worker thread.
@@ -1297,6 +1567,157 @@ pub(crate) fn evaluate_node_on_worker(
     }
 }
 
+/// Runs one node on ready-made inputs, for node tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::sync::Arc;
+
+    /// What a node gave: its Part, or its error, and the warnings on it.
+    pub(crate) struct Ran {
+        pub part: Result<Part, String>,
+        pub warnings: Vec<String>,
+    }
+
+    /// Evaluate `node_type` with `values` and, for each `(port, part)`, one wire carrying
+    /// `part` into `port`, in order.
+    pub(crate) fn run(
+        node_type: &str,
+        values: serde_json::Value,
+        wires: &[(&str, &Arc<Part>)],
+    ) -> Ran {
+        run_after(node_type, values, wires, HashMap::new())
+    }
+
+    /// [`run`], with the selection node that each wire in `selections` comes from, by its
+    /// place in `wires`.
+    pub(crate) fn run_selected(
+        node_type: &str,
+        values: serde_json::Value,
+        wires: &[(&str, &Arc<Part>)],
+        selections: &[(usize, &str, serde_json::Value)],
+    ) -> Ran {
+        let upstream = selections
+            .iter()
+            .map(|(wire, node_type, values)| {
+                let id = format!("in{wire}");
+                let node = serde_json::json!({"id": id, "type": node_type, "values": values});
+                (id, serde_json::from_value(node).expect("selection node"))
+            })
+            .collect();
+        run_after(node_type, values, wires, upstream)
+    }
+
+    fn run_after(
+        node_type: &str,
+        values: serde_json::Value,
+        wires: &[(&str, &Arc<Part>)],
+        upstream_nodes: HashMap<String, Node>,
+    ) -> Ran {
+        let node: Node = serde_json::from_value(
+            serde_json::json!({"id": "n", "type": node_type, "values": values}),
+        )
+        .expect("node");
+        let mut incoming = Vec::new();
+        let mut upstream_parts = HashMap::new();
+        let mut input_states = HashMap::new();
+        for (index, (port, part)) in wires.iter().enumerate() {
+            let source = format!("in{index}");
+            incoming.push(((*port).to_owned(), source.clone()));
+            upstream_parts.insert(source, Ok(Arc::clone(part)));
+            input_states.insert((*port).to_owned(), InputState::Active);
+        }
+        let inputs = ParallelNodeInputs {
+            node,
+            incoming,
+            upstream_nodes,
+            selection_out_of_reach: None,
+            upstream_parts,
+            input_states,
+            union_run: None,
+        };
+        let outcome = evaluate_node_on_worker(&mut crate::kernel_pool::Kernel::new(), inputs);
+        Ran { part: outcome.part, warnings: outcome.warnings }
+    }
+
+    /// The one body `part` holds, with its placement applied.
+    pub(crate) fn body(part: &Part) -> Brep {
+        let mut bodies = part.realized_bodies().expect("placed bodies");
+        assert_eq!(bodies.len(), 1, "one body");
+        bodies.remove(0).brep().clone()
+    }
+
+    /// The volume a solid encloses, mm³.
+    pub(crate) fn volume(brep: &Brep) -> f64 {
+        nodecraft_layers::kernel_volume(brep).expect("volume")
+    }
+
+    /// The area of all of a body's faces, mm².
+    pub(crate) fn area(brep: &Brep) -> f64 {
+        use nodecraft_solidcore::scx_mass::{RelAccuracy, area};
+        use nodecraft_solidcore::scx_num::budget::Budget;
+        let accuracy = RelAccuracy::new(1.0e-9).expect("accuracy");
+        nodecraft_solidcore::with_cx(|cx| {
+            area(brep.inner(), accuracy, cx.scratch, &mut Budget::unlimited(), cx.stop)
+        })
+        .expect("area")
+        .value
+    }
+
+    /// Assert `found` is within `within` of `expected`.
+    #[track_caller]
+    pub(crate) fn close(found: f64, expected: f64, within: f64) {
+        assert!((found - expected).abs() <= within, "found {found}, expected {expected}");
+    }
+
+    /// A sketch of the closed or open polygon through `points`, at height `z`.
+    pub(crate) fn polygon(points: &[[f64; 2]], closed: bool, z: f64) -> Arc<Part> {
+        let mut sketch = crate::sketch::Sketch::new();
+        let ids: Vec<usize> = points
+            .iter()
+            .map(|p| sketch.add_point(crate::sketch::Vec2::new(p[0], p[1]), None).expect("point"))
+            .collect();
+        for pair in ids.windows(2) {
+            sketch.add_line_pts(pair[0], pair[1], None).expect("line");
+        }
+        if closed {
+            sketch.add_line_pts(ids[ids.len() - 1], ids[0], None).expect("line");
+        }
+        at_height(sketch, z)
+    }
+
+    /// A square of side `side` centred on the Z axis at height `z`.
+    pub(crate) fn square(side: f64, z: f64) -> Arc<Part> {
+        let h = side * 0.5;
+        polygon(&[[-h, -h], [h, -h], [h, h], [-h, h]], true, z)
+    }
+
+    /// A circle of radius `radius` centred on the Z axis at height `z`.
+    pub(crate) fn circle(radius: f64, z: f64) -> Arc<Part> {
+        let mut sketch = crate::sketch::Sketch::new();
+        let _ = sketch.add_circle(crate::sketch::Vec2::new(0.0, 0.0), radius, None, None);
+        at_height(sketch, z)
+    }
+
+    /// `sketch` lying at height `z`.
+    pub(crate) fn at_height(sketch: crate::sketch::Sketch, z: f64) -> Arc<Part> {
+        let place = nodecraft_exact::Affine3::from_place([0.0, 0.0, z], [0.0; 3]);
+        Arc::new(Part::from_sketch(Arc::new(SketchOutput::new(sketch).with_affine(place))))
+    }
+
+    /// The smooth 3D curve through `points`, as the Spline node makes it.
+    pub(crate) fn spline(points: &[[f64; 3]]) -> Arc<Part> {
+        let values = serde_json::json!({"points": points});
+        let output = crate::spline_output_from_values(&values).expect("spline");
+        Arc::new(Part::from_sketch(Arc::new(output)))
+    }
+
+    /// The block with its least corner at `origin`.
+    pub(crate) fn block(origin: [f64; 3], size: [f64; 3]) -> Arc<Part> {
+        Arc::new(Part::from_brep(crate::scx_test_box(origin, size)))
+    }
+}
+
 static REGISTRY: OnceLock<HashMap<&'static str, &'static dyn BuiltinNode>> = OnceLock::new();
 
 static NODES: &[&dyn BuiltinNode] = &[
@@ -1325,7 +1746,6 @@ static NODES: &[&dyn BuiltinNode] = &[
     &extrude::Extrude,
     &exporter::Exporter,
     &loft::Loft,
-    &surfaceloft::SurfaceLoft,
     &revolve::Revolve,
     &sweep::Sweep,
     &sweep::Pipe,
@@ -1349,11 +1769,17 @@ static NODES: &[&dyn BuiltinNode] = &[
     &animate::SceneTransformNode,
     &animate::AnimJointNode,
     &joint::JointNode,
+    &physics::RigidBody,
+    &physics::PhysicsWorld,
+    &physics::SimCheck,
+    &optics::OpticalMaterialNode,
+    &optics::LightSourceNode,
+    &optics::OpticalScreenNode,
+    &optics::OpticalSimNode,
     &curve_pattern::CurvePattern,
     &point_pattern::PointPattern,
     &offset_solid::OffsetSolid,
     &hardware::HardwareNode,
-    &pocket::PocketNode,
     &rib::RibNode,
     &boss::BossNode,
     &dfm_cnc::DfmCncNode,
@@ -1382,6 +1808,8 @@ static NODES: &[&dyn BuiltinNode] = &[
     &curve_ops::IntersectionCurveNode,
     &curve_ops::ExtractCurveNode,
     &curve_ops::BlendCurveNode,
+    &join_curves::JoinCurves,
+    &blend_surface::BlendSurface,
     &wrap_text::Text3dNode,
     &wrap_text::WrapSurfaceNode,
     &thread::ThreadNode,
@@ -1657,7 +2085,8 @@ mod tests {
                 "Section s",
             )
             .unwrap_err(),
-            "Section s has 2 sketches; a section must be exactly one sketch",
+            "Section s has 2 sketches; a section must be exactly one sketch. Join Curves makes one \
+             path of several curves",
         );
     }
 
@@ -1672,7 +2101,7 @@ mod tests {
                 {"id": "b", "type": "primitive", "values": {"primitiveType": "box", "length": 10, "width": 10, "height": 10}},
                 {"id": "s2", "type": "sketch", "values": {"sketch": serde_json::to_value(sketch()).unwrap()}},
                 {"id": "bad", "type": "stepimporter", "values": {"path": "/nonexistent/none.step"}},
-                {"id": "n", "type": "surfaceloft", "values": {}}
+                {"id": "n", "type": "loft", "values": {}}
             ],
             "connections": [
                 {"from": "s1", "to": "n", "in": "sections", "out": "sketch"},

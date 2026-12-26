@@ -134,15 +134,15 @@ impl BuiltinNode for Plane {
             }
             "along-path" => {
                 let distance = contract_number("plane", node.values, "distance").clamp(0.0, 1.0);
-                let Some(sketch_inst) = shape_part.as_ref().and_then(|part| part.sketches.first())
+                let path = shape_part.as_deref();
+                let Some(path) = path.and_then(|part| super::first_curve("Plane", part, ctx))
                 else {
                     return Err(
                         "Plane on Path requires a sketch, spline, or helix path wired to shape."
                             .into(),
                     );
                 };
-                let (mut plane, _) =
-                    super::sweep::path_frame_at(&sketch_inst.realized(), distance)?;
+                let (mut plane, _) = super::sweep::path_frame_at(&path, distance)?;
                 if offset.abs() > 1.0e-12 {
                     plane.origin = add3(plane.origin, scale3(plane.normal, offset));
                 }

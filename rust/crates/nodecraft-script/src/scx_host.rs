@@ -416,6 +416,30 @@ impl<'a> ScxHost<'a> {
         Ok(self.push_body(SolidBody::new(Brep::new(made.body))))
     }
 
+    /// Extrude a closed 2D XY analytic profile (`Segment::Line`, `Segment::Arc`,
+    /// `Segment::Circle`, etc.) from `z = 0.0` to `z = height` along `+Z`.
+    pub fn extrude_segments(
+        &mut self,
+        segments: Vec<Segment>,
+        height: f64,
+    ) -> Result<BodyHandle, String> {
+        self.check_cancelled()?;
+        validate_positive("extrude height", &[height])?;
+        if segments.is_empty() {
+            return Err("extrude_segments requires at least one segment".into());
+        }
+        let doc = nodecraft_kernel_profile::document();
+        let region = Region::new_collapsing(segments, Vec::new(), doc.resolution())
+            .map_err(|error| format!("extrude_segments region: {error}"))?;
+        let span = Span::new(Length::from_mm(0.0), Length::from_mm(height));
+        let made = self
+            .kernel
+            .as_mut()
+            .with_cx(|cx| scx_make::extrude(&region, &Frame::WORLD, span, cx))
+            .map_err(|error| map_scx_error(OpKind::Extrude, error.kind(), &error).to_string())?;
+        Ok(self.push_body(SolidBody::new(Brep::new(made.body))))
+    }
+
     /// Extrude a closed 2D XY polygon from `z = 0.0` to `z = height` along `+Z`.
     ///
     /// Both counter-clockwise and clockwise point orders are accepted; clockwise
@@ -456,16 +480,7 @@ impl<'a> ScxHost<'a> {
                 Segment::line(Point2::new(a[0], a[1]), Point2::new(b[0], b[1]))
             })
             .collect();
-        let doc = nodecraft_kernel_profile::document();
-        let region = Region::new_collapsing(segments, Vec::new(), doc.resolution())
-            .map_err(|error| format!("extrude_polygon region: {error}"))?;
-        let span = Span::new(Length::from_mm(0.0), Length::from_mm(height));
-        let made = self
-            .kernel
-            .as_mut()
-            .with_cx(|cx| scx_make::extrude(&region, &Frame::WORLD, span, cx))
-            .map_err(|error| map_scx_error(OpKind::Extrude, error.kind(), &error).to_string())?;
-        Ok(self.push_body(SolidBody::new(Brep::new(made.body))))
+        self.extrude_segments(segments, height)
     }
 
     // -------------------------------------------------------------------------
@@ -1060,7 +1075,7 @@ impl<'a> ScxHost<'a> {
 
         let mut marks: Vec<(FaceId, BlendFaceKind)> =
             blended.made.iter().map(|face| (face.face(), face_kind)).collect();
-        for fill in &blended.fills {
+        for fill in blended.fills() {
             for &face in fill.faces() {
                 marks.push((face, BlendFaceKind::Corner));
             }

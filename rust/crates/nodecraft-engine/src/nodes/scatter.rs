@@ -54,7 +54,7 @@ impl BuiltinNode for Scatter {
                 }
                 sketches.extend(instance_sketches);
             }
-            return Ok(Part { bodies, sketches, datums: Vec::new() });
+            return Ok(Part { bodies, sketches, datums: Vec::new(), physics: None, optics: None });
         }
         let count = count_values(node.values);
         let span_x = crate::contract_number("scatter", node.values, "spanX").max(1.0);
@@ -110,7 +110,7 @@ impl BuiltinNode for Scatter {
             }
             sketches.extend(instance_sketches);
         }
-        Ok(Part { bodies, sketches, datums: Vec::new() })
+        Ok(Part { bodies, sketches, datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

@@ -417,6 +417,54 @@ fn normalize3(a: [f64; 3]) -> Option<[f64; 3]> {
     if l > 1.0e-12 && l.is_finite() { Some([a[0] / l, a[1] / l, a[2] / l]) } else { None }
 }
 
+/// The `count` output of a selection node: everything it matched, on all placed bodies.
+fn selection_count(
+    part: &Part,
+    query: impl Fn(&Brep) -> Vec<usize>,
+) -> Result<super::DataOutputs, String> {
+    let per_body = super::query_bodies(part, |brep| Some(query(brep)))?
+        .ok_or("there is no body to select on")?;
+    let count: usize = per_body.iter().map(Vec::len).sum();
+    Ok(super::DataOutputs::from([(
+        "count".into(),
+        crate::data_eval::DataValue::Number(count as f64),
+    )]))
+}
+
+/// What a selection node matched, over the same placed bodies its consumers treat
+/// (`super::query_bodies`), so the count shown is the count used.
+///
+/// The ordinals of a Part with several bodies are listed once per distinct answer, so a
+/// pattern of a thousand copies reports one line.
+fn selection_report(
+    count_key: &str,
+    part: &Part,
+    query: impl Fn(&Brep) -> Vec<usize>,
+) -> Option<BTreeMap<String, serde_json::Value>> {
+    let per_body = super::query_bodies(part, |brep| Some(query(brep))).ok()??;
+    let indices = if let [ordinals] = per_body.as_slice() {
+        format!("{ordinals:?}")
+    } else {
+        let mut answers: Vec<(&[usize], usize)> = Vec::new();
+        for ordinals in &per_body {
+            match answers.iter_mut().find(|(answer, _)| answer == ordinals) {
+                Some((_, bodies)) => *bodies += 1,
+                None => answers.push((ordinals, 1)),
+            }
+        }
+        let lines: Vec<String> = answers
+            .iter()
+            .map(|(ordinals, bodies)| format!("{ordinals:?} on {bodies} of {}", per_body.len()))
+            .collect();
+        format!("{} bodies", lines.join(", "))
+    };
+    let matched: usize = per_body.iter().map(Vec::len).sum();
+    Some(BTreeMap::from([
+        (count_key.to_owned(), serde_json::json!(matched)),
+        ("indices".to_owned(), serde_json::json!(indices)),
+    ]))
+}
+
 impl BuiltinNode for SelectFaces {
     fn node_types(&self) -> &'static [&'static str] {
         &["selectfaces"]
@@ -449,17 +497,21 @@ impl BuiltinNode for SelectFaces {
         Some(query_faces(brep, node.values))
     }
 
+    fn data_outputs(
+        &self,
+        node: NodeView<'_>,
+        part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        selection_count(part, |brep| query_faces(brep, node.values))
+    }
+
     fn node_report(
         &self,
         node: NodeView<'_>,
         part: &Part,
     ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
-        let first = part.bodies.first()?;
-        let ordinals = query_faces(first.body.brep(), node.values);
-        let mut out = std::collections::BTreeMap::new();
-        out.insert("matched_faces".into(), serde_json::json!(ordinals.len()));
-        out.insert("indices".into(), serde_json::json!(format!("{ordinals:?}")));
-        Some(out)
+        selection_report("matched_faces", part, |brep| query_faces(brep, node.values))
     }
 }
 
@@ -495,17 +547,21 @@ impl BuiltinNode for SelectEdges {
         Some(query_edges(brep, node.values))
     }
 
+    fn data_outputs(
+        &self,
+        node: NodeView<'_>,
+        part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        selection_count(part, |brep| query_edges(brep, node.values))
+    }
+
     fn node_report(
         &self,
         node: NodeView<'_>,
         part: &Part,
     ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
-        let first = part.bodies.first()?;
-        let ordinals = query_edges(first.body.brep(), node.values);
-        let mut out = std::collections::BTreeMap::new();
-        out.insert("matched_edges".into(), serde_json::json!(ordinals.len()));
-        out.insert("indices".into(), serde_json::json!(format!("{ordinals:?}")));
-        Some(out)
+        selection_report("matched_edges", part, |brep| query_edges(brep, node.values))
     }
 }
 
@@ -609,5 +665,108 @@ mod tests {
             &serde_json::json!({ "mode": "circular", "minRadius": 6.0, "maxRadius": 10.0 }),
         );
         assert!(out_of_range.is_empty(), "radius 5 is outside [6, 10]");
+    }
+
+    /// A 40 x 30 x 20 box standing and the same box on its side, through one selection node into
+    /// one consumer.
+    fn two_boxes(
+        select: (&str, serde_json::Value),
+        consumer: (&str, serde_json::Value),
+    ) -> crate::EngineOutput {
+        let node = |id: &str, kind: &str, values: serde_json::Value| serde_json::json!({"id": id, "type": kind, "cache": {"key": id}, "values": values});
+        let link = |from: &str, to: &str| serde_json::json!({"from": from, "to": to, "in": "shape", "out": "shape"});
+        let request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["part", "sel", "use"], "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                node("box", "primitive", serde_json::json!(
+                    {"primitiveType": "box", "length": 40, "width": 30, "height": 20})),
+                node("turned", "translate", serde_json::json!(
+                    {"pos": [100, 0, 0], "rot": [0, 90, 0]})),
+                node("part", "combine", serde_json::json!({})),
+                node("sel", select.0, select.1),
+                node("use", consumer.0, consumer.1)
+            ],
+            "connections": [
+                link("box", "turned"), link("box", "part"), link("turned", "part"),
+                link("part", "sel"), link("sel", "use")
+            ]
+        }))
+        .expect("selection request");
+        crate::evaluate_exact(request, crate::EngineCache::new(), None)
+    }
+
+    fn volumes(output: &crate::EngineOutput, id: &str) -> Vec<f64> {
+        let volume = |brep: &Brep| {
+            let record = nodecraft_step::record_of_brep(brep).expect("brep record");
+            nodecraft_step::record_volume(&record).expect("brep volume")
+        };
+        output.exact_parts[id].bodies.iter().map(|body| volume(&body.brep)).collect()
+    }
+
+    /// The top face is a different face number on each box, and the consumer must open or move
+    /// the one that is on top of that box now.
+    #[test]
+    fn a_wired_face_query_is_resolved_on_each_placed_body() {
+        let topmost = || ("selectfaces", serde_json::json!({"mode": "topmost"}));
+        for (consumer, expected) in [
+            // Open-topped 2 mm walls: the block less its cavity.
+            (
+                ("shell", serde_json::json!({"thickness": 2, "direction": "inward"})),
+                [24_000.0 - 36.0 * 26.0 * 18.0, 24_000.0 - 16.0 * 26.0 * 38.0],
+            ),
+            // The top moved up by 5 mm.
+            (
+                ("offsetfaces", serde_json::json!({"distance": 5})),
+                [40.0 * 30.0 * 25.0, 20.0 * 30.0 * 45.0],
+            ),
+        ] {
+            let kind = consumer.0;
+            let output = two_boxes(topmost(), consumer);
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            for (actual, expected) in volumes(&output, "use").iter().zip(expected) {
+                assert!((actual - expected).abs() < 1.0e-3, "{kind}: {actual}, not {expected}");
+            }
+            let report = &output.response.node_reports["sel"];
+            assert_eq!(report["matched_faces"], 2, "{kind}: one top per box");
+            let part = &output.exact_parts["sel"];
+            let top = |body: usize| {
+                let placed = &part.bodies[body];
+                let brep = nodecraft_exact::realize_brep(&placed.brep, &placed.placement)
+                    .expect("placed body");
+                query_faces(&brep, &serde_json::json!({"mode": "topmost"}))
+            };
+            assert_ne!(top(0), top(1), "the test needs different face numbers");
+            assert_eq!(
+                report["indices"],
+                format!("{:?} on 1 of 2, {:?} on 1 of 2 bodies", top(0), top(1))
+            );
+        }
+    }
+
+    /// A wired face query with no match is a selection of nothing: the node says so, and does
+    /// not fall back to every face (Surface Untrim) or stay silent.
+    #[test]
+    fn a_face_query_that_matches_nothing_warns_on_the_consumer() {
+        for (kind, values) in [
+            ("shell", serde_json::json!({"thickness": 2, "direction": "inward"})),
+            ("offsetfaces", serde_json::json!({"distance": 5})),
+            ("draft", serde_json::json!({"angle": 3})),
+            ("delete_face", serde_json::json!({})),
+            ("surface_untrim", serde_json::json!({})),
+        ] {
+            let query = serde_json::json!({"mode": "surface", "surface": "cylindrical"});
+            let output = two_boxes(("selectfaces", query), (kind, values));
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            assert_eq!(output.response.node_reports["sel"]["matched_faces"], 0, "{kind}");
+            let warnings = output.response.node_warnings.get("use").cloned().unwrap_or_default();
+            assert!(
+                warnings.iter().any(|text| text.contains("matches no face")),
+                "{kind}: {warnings:?}"
+            );
+            if kind != "shell" {
+                assert_eq!(volumes(&output, "use"), volumes(&output, "part"), "{kind}");
+            }
+        }
     }
 }

@@ -6,7 +6,6 @@ use nodecraft_solidcore::scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use nodecraft_solidcore::scx_surface::Plane;
 
 use super::{BuiltinNode, NodeView, PartEval};
-use crate::face_ref::{parse_face_references, resolve_face_references};
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
 use crate::{Part, RequestIndex};
 
@@ -38,13 +37,10 @@ impl BuiltinNode for Draft {
             return Err("Draft has no shape input".into());
         };
         let solids = source.realized_bodies()?;
-        let references = match solids.first() {
-            Some(first) => super::merge_face_references(node.values, ctx, first.brep())?,
-            None => parse_face_references(node.values)?,
-        };
-        if references.is_empty() {
+        let selected = super::selected_body_faces("Draft", node.values, ctx, &source)?;
+        let Some(selected) = super::treated(selected) else {
             return Ok((*source).clone());
-        }
+        };
 
         let angle = crate::contract_number("draft", node.values, "angle");
         let pull_axis = crate::contract_text("draft", node.values, "pullAxis").to_ascii_lowercase();
@@ -80,17 +76,13 @@ impl BuiltinNode for Draft {
             pull_and_neutral_plane(&pull_axis, neutral_offset)?
         };
 
-        let body_faces: Vec<usize> =
-            solids.iter().map(|solid| solid.brep().faces().count()).collect();
-        let selections = resolve_face_references(&references, &body_faces)?;
-
         if angle.abs() < 1.0e-9 {
             return Ok((*source).clone());
         }
 
         let angle_rad = angle.to_radians();
         let mut bodies = Vec::with_capacity(solids.len());
-        for (index, (body, faces)) in solids.into_iter().zip(selections).enumerate() {
+        for (index, (body, faces)) in solids.into_iter().zip(selected).enumerate() {
             let source_inst = source.bodies.get(index);
             if faces.is_empty() {
                 bodies.push(crate::BodyInstance {
@@ -154,7 +146,7 @@ impl BuiltinNode for Draft {
                 face_origins,
             });
         }
-        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

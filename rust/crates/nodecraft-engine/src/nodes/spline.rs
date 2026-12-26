@@ -181,3 +181,62 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wired_points_tests {
+    use crate::{EngineCache, evaluate_exact};
+    use nodecraft_protocol::Request;
+
+    /// The Spline's own points, which a wired `points` must replace.
+    const OWN_POINTS: [[f64; 3]; 2] = [[500.0, 0.0, 0.0], [600.0, 0.0, 0.0]];
+
+    /// A Value List with `items`, wired into the `points` input of a Spline (or not wired).
+    fn request(items: &str, wired: bool) -> Request {
+        let connections = if wired {
+            serde_json::json!([{"from": "list", "out": "list", "to": "spline", "in": "points"}])
+        } else {
+            serde_json::json!([])
+        };
+        serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": ["spline"], "meshTargets": [], "binaryMesh": false,
+            "nodes": [
+                {"id": "list", "type": "valuelist", "values": {"items": items}},
+                {"id": "spline", "type": "spline", "cache": {"key": "spline"},
+                 "values": {"points": OWN_POINTS, "degree": 3, "control": false, "periodic": false}}
+            ],
+            "connections": connections
+        }))
+        .expect("spline request")
+    }
+
+    /// The drawn curve's first and last point, from the evaluation of the Spline node.
+    fn ends(request: Request) -> ([f64; 3], [f64; 3]) {
+        let output = evaluate_exact(request, EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let curve = &output.node_curves["spline"][0];
+        (curve[0], curve[curve.len() - 1])
+    }
+
+    fn assert_point(found: [f64; 3], expected: [f64; 3]) {
+        for axis in 0..3 {
+            assert!(
+                (found[axis] - expected[axis]).abs() < 1.0e-9,
+                "found {found:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_list_of_xyz_points_wired_in_is_the_curve_through_them() {
+        let (first, last) = ends(request("[[0, 0, 0], [20, 15, 12], [70, 5, 40]]", true));
+        assert_point(first, [0.0, 0.0, 0.0]);
+        assert_point(last, [70.0, 5.0, 40.0]);
+    }
+
+    #[test]
+    fn an_unwired_spline_keeps_its_own_points() {
+        let (first, last) = ends(request("[[0, 0, 0], [20, 15, 12], [70, 5, 40]]", false));
+        assert_point(first, OWN_POINTS[0]);
+        assert_point(last, OWN_POINTS[1]);
+    }
+}

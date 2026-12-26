@@ -30,6 +30,7 @@ pub(super) struct DocumentTab {
     pub(super) session_generation: u64,
     pub(super) path: Option<PathBuf>,
     pub(super) selected_nodes: HashSet<String>,
+    pub(super) selected_notes: HashSet<String>,
     pub(super) selected_connections: HashSet<ConnectionKey>,
     pub(super) edit_target: Option<String>,
     pub(super) viewer_breakpoint: Option<String>,
@@ -131,6 +132,7 @@ impl NodeCraftApp {
                 connections: payload.connections,
                 interface: nodecraft_session::GraphInterface::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -280,15 +282,7 @@ impl NodeCraftApp {
         let child_document = GraphDocument {
             schema_version: 1,
             id: format!("{definition_id}::graph"),
-            root: nodecraft_session::GraphDefinition {
-                id: definition.id.clone(),
-                name: definition.name.clone(),
-                kind: definition.kind.clone(),
-                interface: definition.interface.clone(),
-                nodes: definition.nodes.clone(),
-                connections: definition.connections.clone(),
-                groups: Vec::new(),
-            },
+            root: nodecraft_graph_definition(&definition),
             definitions: projection_definitions,
             ingested_sources: Vec::new(),
         };
@@ -410,6 +404,7 @@ impl NodeCraftApp {
         tab.session_generation = self.session_generation;
         tab.path = self.path.clone();
         tab.selected_nodes = self.selected_nodes.clone();
+        tab.selected_notes = self.selected_notes.clone();
         tab.selected_connections = self.selected_connections.clone();
         tab.edit_target = self.edit_target.clone();
         tab.viewer_breakpoint = self.viewer_breakpoint.clone();
@@ -446,6 +441,7 @@ impl NodeCraftApp {
             session_generation: 0,
             path: source.path.clone(),
             selected_nodes: HashSet::new(),
+            selected_notes: HashSet::new(),
             selected_connections: HashSet::new(),
             edit_target: None,
             viewer_breakpoint: source.viewer_breakpoint.clone(),
@@ -474,6 +470,7 @@ impl NodeCraftApp {
         }
         self.path = source.path.clone();
         self.selected_nodes.clear();
+        self.selected_notes.clear();
         self.selected_connections.clear();
         self.edit_target = None;
         self.viewer_breakpoint = source.viewer_breakpoint.clone();
@@ -650,6 +647,7 @@ impl NodeCraftApp {
         let document_id = tab.document_id.clone();
         let path = tab.path.clone();
         let selected_nodes = std::mem::take(&mut tab.selected_nodes);
+        let selected_notes = std::mem::take(&mut tab.selected_notes);
         let selected_connections = std::mem::take(&mut tab.selected_connections);
         let edit_target = tab.edit_target.take();
         let viewer_breakpoint = tab.viewer_breakpoint.take();
@@ -695,15 +693,7 @@ impl NodeCraftApp {
             Some(Session::new(GraphDocument {
                 schema_version: 1,
                 id: format!("{definition_id}::graph"),
-                root: nodecraft_session::GraphDefinition {
-                    id: definition.id.clone(),
-                    name: definition.name.clone(),
-                    kind: definition.kind.clone(),
-                    interface: definition.interface.clone(),
-                    nodes: definition.nodes.clone(),
-                    connections: definition.connections.clone(),
-                    groups: Vec::new(),
-                },
+                root: nodecraft_graph_definition(&definition),
                 definitions,
                 ingested_sources: Vec::new(),
             }))
@@ -726,6 +716,8 @@ impl NodeCraftApp {
         self.inspector_height = inspector_height;
         self.path = path;
         self.selected_nodes = selected_nodes;
+        self.selected_notes = selected_notes;
+        self.prune_selected_notes();
         self.selected_connections = selected_connections;
         self.edit_target = edit_target;
         self.viewer_breakpoint = viewer_breakpoint;
@@ -745,6 +737,8 @@ impl NodeCraftApp {
         if let Some(path) = self.path.clone() {
             self.remember_document(&path);
         }
+        // Note ids repeat across documents, so an open note must not carry over.
+        self.node_editor.reset_interaction();
         self.node_editor.reset_view();
         self.eval_pending = None;
         self.layout_animation = None;
@@ -1172,6 +1166,7 @@ impl NodeCraftApp {
             self.install_session(None);
             self.path = None;
             self.selected_nodes.clear();
+            self.selected_notes.clear();
             self.selected_connections.clear();
             self.viewer_breakpoint = None;
             self.new_blank();
@@ -1203,6 +1198,7 @@ impl NodeCraftApp {
         self.eval_progress = None;
         self.path = None;
         self.selected_nodes = selected_nodes.clone();
+        self.selected_notes.clear();
         self.selected_connections.clear();
         self.edit_target = None;
         self.viewer_breakpoint = viewer_breakpoint.clone();
@@ -1222,6 +1218,7 @@ impl NodeCraftApp {
             self.documents.clear_path(&document_id);
             tab.path = None;
             tab.selected_nodes = selected_nodes;
+            tab.selected_notes.clear();
             tab.selected_connections.clear();
             tab.viewer_breakpoint = viewer_breakpoint;
             tab.mesh = None;
@@ -1337,6 +1334,7 @@ impl NodeCraftApp {
             session_generation: 0,
             path: path.clone(),
             selected_nodes: selected_nodes.clone(),
+            selected_notes: HashSet::new(),
             selected_connections: HashSet::new(),
             edit_target: None,
             viewer_breakpoint: viewer_breakpoint.clone(),
@@ -1361,6 +1359,7 @@ impl NodeCraftApp {
         self.eval_progress = None;
         self.path = path;
         self.selected_nodes = selected_nodes;
+        self.selected_notes.clear();
         self.selected_connections.clear();
         self.viewer_breakpoint = viewer_breakpoint;
         self.mesh = None;

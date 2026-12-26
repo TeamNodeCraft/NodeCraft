@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use nodecraft_solidcore::scx_brep::FaceId;
 use nodecraft_solidcore::scx_num::extent1d::Extent1d;
 use nodecraft_solidcore::scx_num::frame::Frame;
 use nodecraft_solidcore::scx_num::units::Length;
@@ -17,9 +18,9 @@ use scx_curve::{Curve, Line};
 use scx_local::{Holes, ProjectTrim, Untrim};
 
 use super::{BuiltinNode, NodeView, PartEval};
-use crate::face_ref::{parse_face_references, resolve_face_references};
+use crate::kernel_pool::Kernel;
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
-use crate::{Part, RequestIndex, SketchOutput};
+use crate::{Part, RequestIndex, SketchOutput, contract_text};
 
 /// Registered for the `surface_trim` contract id.
 pub(crate) struct SurfaceTrimNode;
@@ -55,6 +56,103 @@ impl KeepSide {
             Self::Outside => Self::Inside,
             Self::Both => Self::Both,
         }
+    }
+}
+
+/// What Surface Untrim keeps of a picked face (the node's `boundary` setting).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UntrimBoundary {
+    /// The whole underlying surface: the outer loop goes back to its natural domain, holes go.
+    Natural,
+    /// The face's own outer edge, with its holes removed.
+    Outline,
+    /// An exact copy of the face, with its outer edge and its holes.
+    Trimmed,
+}
+
+impl UntrimBoundary {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "natural" => Ok(Self::Natural),
+            "outline" => Ok(Self::Outline),
+            "trimmed" => Ok(Self::Trimmed),
+            other => Err(format!(
+                "Surface Untrim: unknown boundary {other:?}; expected \"natural\", \"outline\", or \"trimmed\""
+            )),
+        }
+    }
+}
+
+/// `face` of `brep` as a sheet of its own: every other face is taken away (`remove_faces`),
+/// so the face keeps its outer edge and its holes. Returns the sheet and the face's id in it.
+/// A body that is one face already is the sheet.
+fn isolate_face(
+    kernel: &mut Kernel,
+    brep: &Brep,
+    face: FaceId,
+    all_faces: &[FaceId],
+) -> Result<(Brep, FaceId), String> {
+    let others: Vec<FaceId> = all_faces.iter().copied().filter(|&id| id != face).collect();
+    if others.is_empty() {
+        return Ok((brep.clone(), face));
+    }
+    let removed = kernel
+        .with_cx(|cx| scx_local::remove_faces(brep.inner(), &others, cx))
+        .map_err(|error| format!("isolate: {error}"))?;
+    let sheet = brep.carry_changes(removed.done.body, &removed.done.changes, &[]);
+    let only = {
+        let mut faces = sheet.faces().map(|f| f.id());
+        match (faces.next(), faces.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    };
+    only.map(|only| (sheet, only))
+        .ok_or_else(|| "isolate: the picked face did not stand alone".to_owned())
+}
+
+/// The natural boundary of `face`: the whole underlying surface as an open sheet. Tried on the
+/// body first; a multi-face body whose outer edges are shared is isolated, then untrimmed.
+fn natural_sheet(
+    kernel: &mut Kernel,
+    body: &SolidBody,
+    face: FaceId,
+    all_faces: &[FaceId],
+    face_idx: usize,
+    warnings: &mut Vec<String>,
+) -> Result<Brep, String> {
+    let direct = kernel.with_cx(|cx| {
+        scx_local::untrim(body.brep().inner(), face, Untrim::Outer { holes: Holes::All }, cx)
+    });
+    match direct {
+        Ok(untrimmed) => {
+            Ok(body.brep().carry_changes(untrimmed.done.body, &untrimmed.done.changes, &[]))
+        }
+        Err(first_err) if all_faces.len() > 1 => {
+            // Multi-face sheet with shared outer edges: isolate this single face first, then
+            // untrim its natural domain.
+            let (isolated, iso_face) = isolate_face(kernel, body.brep(), face, all_faces)
+                .map_err(|e| format!("Surface Untrim isolate face {face_idx}: {e}"))?;
+            match kernel.with_cx(|cx| {
+                scx_local::untrim(
+                    isolated.inner(),
+                    iso_face,
+                    Untrim::Outer { holes: Holes::All },
+                    cx,
+                )
+            }) {
+                Ok(untrimmed) => {
+                    Ok(isolated.carry_changes(untrimmed.done.body, &untrimmed.done.changes, &[]))
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "Surface Untrim face {face_idx}: {first_err}; fallback failed ({err}), keeping isolated face"
+                    ));
+                    Ok(isolated)
+                }
+            }
+        }
+        Err(err) => Err(format!("Surface Untrim face {face_idx} failed: {err}")),
     }
 }
 
@@ -261,23 +359,7 @@ fn extract_open_trim_curve(sketch_out: &SketchOutput) -> Option<(Curve, Extent1d
         Vec3::new(sketch_out.rotation[0][2], sketch_out.rotation[1][2], sketch_out.rotation[2][2]);
     let along = if normal.length() > 1e-9 { normal } else { Vec3::Z };
 
-    // Try 3D polyline endpoints first, then first non-construction 2D sketch curve.
-    let pts: Vec<[f64; 3]> = if let Some(path) = sketch_out.path_3d_world() {
-        path
-    } else {
-        let mut found = Vec::new();
-        for (idx, curve) in sketch_out.sketch.curves.iter().enumerate() {
-            if curve.construction || curve.centerline {
-                continue;
-            }
-            let pts2 = sketch_out.sketch.polyline(idx);
-            if pts2.len() >= 2 {
-                found = pts2.into_iter().map(|p| sketch_out.point(p.x, p.y)).collect();
-                break;
-            }
-        }
-        found
-    };
+    let pts = sketch_out.world_polylines().into_iter().next()?;
     if pts.len() < 2 {
         return None;
     }
@@ -596,21 +678,20 @@ impl BuiltinNode for SurfaceUntrimNode {
             return Ok(Part::empty());
         }
 
-        let references = match solids.first() {
-            Some(first) => super::merge_face_references(node.values, ctx, first.brep())?,
-            None => parse_face_references(node.values)?,
-        };
-
-        let body_faces: Vec<usize> =
-            solids.iter().map(|solid| solid.brep().faces().count()).collect();
-        let per_body_indices: Vec<Vec<usize>> = if references.is_empty() {
-            body_faces.iter().map(|&count| (0..count).collect()).collect()
-        } else {
-            resolve_face_references(&references, &body_faces)?
+        // With nothing selected at all, every face is untrimmed.
+        let selected = super::selected_body_faces("Surface Untrim", node.values, ctx, &source)?
+            .unwrap_or_else(|| {
+                solids.iter().map(|solid| (0..solid.brep().faces().count()).collect()).collect()
+            });
+        let Some(per_body_indices) = super::treated(Some(selected)) else {
+            return Ok((*source).clone());
         };
 
         let merged_provenance =
             crate::merge_provenances(source.bodies.iter().map(|b| b.provenance.as_slice()));
+
+        let boundary =
+            UntrimBoundary::parse(&contract_text("surface_untrim", node.values, "boundary"))?;
 
         let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
             let mut sheets = Vec::new();
@@ -625,80 +706,47 @@ impl BuiltinNode for SurfaceUntrimNode {
                     let Some(&face_id) = all_face_ids.get(face_idx) else {
                         return Err(format!("Surface Untrim: face {face_idx} does not exist"));
                     };
-
-                    let direct = kernel.with_cx(|cx| {
-                        scx_local::untrim(
-                            body.brep().inner(),
+                    let brep = match boundary {
+                        UntrimBoundary::Natural => natural_sheet(
+                            kernel,
+                            &body,
                             face_id,
-                            Untrim::Outer { holes: Holes::All },
-                            cx,
-                        )
-                    });
-
-                    match direct {
-                        Ok(untrimmed) => {
-                            let brep = body.brep().carry_changes(
-                                untrimmed.done.body,
-                                &untrimmed.done.changes,
-                                &[],
-                            );
-                            sheets.push(SolidBody::new(brep));
-                        }
-                        Err(first_err) if all_face_ids.len() > 1 => {
-                            // Multi-face sheet with shared outer edges: isolate this single face
-                            // first, then untrim its natural domain.
-                            let others: Vec<_> = all_face_ids
-                                .iter()
-                                .copied()
-                                .filter(|&id| id != face_id)
-                                .collect();
-                            let isolated = kernel
-                                .with_cx(|cx| {
-                                    scx_local::remove_faces(body.brep().inner(), &others, cx)
-                                })
-                                .map_err(|e| {
-                                    format!("Surface Untrim isolate face {face_idx}: {e}")
-                                })?;
-                            let iso_brep = body.brep().carry_changes(
-                                isolated.done.body,
-                                &isolated.done.changes,
-                                &[],
-                            );
-                            let iso_face = iso_brep.faces().next().map(|f| f.id()).ok_or_else(
-                                || {
-                                    format!(
-                                        "Surface Untrim: isolated face {face_idx} produced no face"
-                                    )
-                                },
-                            )?;
-                            match kernel.with_cx(|cx| {
-                                scx_local::untrim(
-                                    iso_brep.inner(),
-                                    iso_face,
-                                    Untrim::Outer { holes: Holes::All },
-                                    cx,
+                            &all_face_ids,
+                            face_idx,
+                            &mut warnings,
+                        )?,
+                        UntrimBoundary::Outline | UntrimBoundary::Trimmed => {
+                            let (isolated, iso_face) =
+                                isolate_face(kernel, body.brep(), face_id, &all_face_ids)
+                                    .map_err(|e| format!("Surface Untrim face {face_idx}: {e}"))?;
+                            // Holes-only untrim refuses a face with no hole, so the outline
+                            // of a face without holes is the isolated face itself.
+                            let has_holes = isolated
+                                .inner()
+                                .face(iso_face)
+                                .is_some_and(|face| face.loops().len() > 1);
+                            if boundary == UntrimBoundary::Outline && has_holes {
+                                let outline = kernel
+                                    .with_cx(|cx| {
+                                        scx_local::untrim(
+                                            isolated.inner(),
+                                            iso_face,
+                                            Untrim::Holes(Holes::All),
+                                            cx,
+                                        )
+                                    })
+                                    .map_err(|e| format!("Surface Untrim face {face_idx}: {e}"))?;
+                                isolated.carry_changes(
+                                    outline.done.body,
+                                    &outline.done.changes,
+                                    &[],
                                 )
-                            }) {
-                                Ok(untrimmed) => {
-                                    let brep = iso_brep.carry_changes(
-                                        untrimmed.done.body,
-                                        &untrimmed.done.changes,
-                                        &[],
-                                    );
-                                    sheets.push(SolidBody::new(brep));
-                                }
-                                Err(err) => {
-                                    warnings.push(format!(
-                                        "Surface Untrim face {face_idx}: {first_err}; fallback failed ({err}), keeping isolated face"
-                                    ));
-                                    sheets.push(SolidBody::new(iso_brep));
-                                }
+                            } else {
+                                isolated
                             }
                         }
-                        Err(err) => {
-                            return Err(format!("Surface Untrim face {face_idx} failed: {err}"));
-                        }
-                    }
+                    };
+                    sheets.push(SolidBody::new(brep));
                 }
             }
 
@@ -728,6 +776,7 @@ mod tests {
 
     use super::*;
     use crate::node_task::{ExactNodeTask, TaskResult};
+    use crate::nodes::testing::{area, body, close};
     use crate::nodes::{
         ExportInput, InputSection, InputState, NodeDiagnostic, ProfileInput, StepImport, UnionRun,
     };
@@ -913,5 +962,180 @@ mod tests {
         for body in &out.bodies {
             assert!(!body.body.brep().is_solid(), "each untrimmed face must be an open sheet");
         }
+    }
+
+    /// A 20 x 20 x 10 mm block with a 6 mm hole through it, its axis at (10, 10).
+    fn holed_block() -> std::sync::Arc<Part> {
+        use std::sync::Arc;
+        let block = crate::nodes::testing::block([0.0; 3], [20.0, 20.0, 10.0]);
+        let cylinder = crate::nodes::testing::run(
+            "primitive",
+            serde_json::json!({"primitiveType": "cylinder", "radius": 3.0, "height": 20.0}),
+            &[],
+        )
+        .part
+        .expect("cylinder");
+        let placed = crate::nodes::testing::run(
+            "translate",
+            serde_json::json!({"pos": [10.0, 10.0, 0.0]}),
+            &[("shape", &Arc::new(cylinder))],
+        )
+        .part
+        .expect("place cylinder");
+        let holed = crate::nodes::testing::run(
+            "boolean",
+            serde_json::json!({"mode": "subtract"}),
+            &[("a", &block), ("b", &Arc::new(placed))],
+        )
+        .part
+        .expect("hole the block");
+        Arc::new(holed)
+    }
+
+    /// Index of the face of `brep` whose outward normal is +Z (the top of the holed block).
+    fn top_face(brep: &Brep) -> usize {
+        brep.faces()
+            .position(|face| {
+                let (_, normal, _) =
+                    crate::nodes::plane::surface_point_and_normal(face, None, 0.0, 0.0)
+                        .expect("face normal");
+                (normal[2] - 1.0).abs() < 1.0e-9
+            })
+            .expect("a +Z face")
+    }
+
+    fn untrim(part: &Arc<Part>, faces: Vec<usize>, boundary: &str) -> Result<Part, String> {
+        let faces: Vec<_> =
+            faces.iter().map(|i| serde_json::json!({"id": format!("face:{i}")})).collect();
+        crate::nodes::testing::run(
+            "surface_untrim",
+            serde_json::json!({"faces": faces, "boundary": boundary}),
+            &[("shape", part)],
+        )
+        .part
+    }
+
+    /// Trimmed keeps the top face exactly as it is: one sheet with its hole, area
+    /// 400 - 9 pi mm², and it stays in place at z = 10.
+    #[test]
+    fn untrim_trimmed_top_face_keeps_its_hole_and_place() {
+        let holed = holed_block();
+        let top = top_face(&body(&holed));
+        let part = untrim(&holed, vec![top], "trimmed").expect("trimmed top");
+        assert_eq!(part.bodies.len(), 1);
+        let body = &part.bodies[0].body;
+        let brep = body.brep();
+        assert!(!brep.is_solid(), "a trimmed face is a sheet");
+        assert_eq!(brep.faces().count(), 1);
+        close(area(brep), 400.0 - 9.0 * std::f64::consts::PI, 1.0e-3);
+        let (lo, hi) = body.bounds().expect("bounds");
+        close(lo[2], 10.0, 1.0e-4);
+        close(hi[2], 10.0, 1.0e-4);
+        close(lo[0], 0.0, 1.0e-4);
+        close(hi[0], 20.0, 1.0e-4);
+        close(hi[1], 20.0, 1.0e-4);
+    }
+
+    /// Outline keeps the outer edge and drops the hole: area 400 mm².
+    #[test]
+    fn untrim_outline_top_face_drops_its_hole() {
+        let holed = holed_block();
+        let top = top_face(&body(&holed));
+        let part = untrim(&holed, vec![top], "outline").expect("outline top");
+        let brep = part.bodies[0].body.brep();
+        assert!(!brep.is_solid(), "an outline is a sheet");
+        assert_eq!(brep.faces().count(), 1);
+        close(area(brep), 400.0, 1.0e-3);
+    }
+
+    /// A face that is a sheet already copies as it is, and its outline fills its hole.
+    #[test]
+    fn untrim_reads_a_sheet_as_it_reads_a_solid() {
+        let holed = holed_block();
+        let top = top_face(&body(&holed));
+        let sheet = Arc::new(untrim(&holed, vec![top], "trimmed").expect("trimmed top"));
+        for (boundary, expected) in
+            [("trimmed", 400.0 - 9.0 * std::f64::consts::PI), ("outline", 400.0)]
+        {
+            let part = untrim(&sheet, vec![0], boundary).expect(boundary);
+            close(area(part.bodies[0].body.brep()), expected, 1.0e-3);
+        }
+    }
+
+    /// Natural is the whole underlying surface with no holes: 400 mm², the same as the
+    /// behaviour before the boundary setting existed.
+    #[test]
+    fn untrim_natural_top_face_is_the_whole_surface() {
+        let holed = holed_block();
+        let top = top_face(&body(&holed));
+        let part = untrim(&holed, vec![top], "natural").expect("natural top");
+        let brep = part.bodies[0].body.brep();
+        assert!(!brep.is_solid());
+        close(area(brep), 400.0, 1.0e-3);
+    }
+
+    /// The hole's wall, trimmed: one sheet, area 2 pi r h = 2 pi 3 10 = 60 pi mm², in place
+    /// (x and y from 7 to 13, z from 0 to 10).
+    #[test]
+    fn untrim_trimmed_cylinder_wall_is_one_sheet_in_place() {
+        let holed = holed_block();
+        let wall = body(&holed)
+            .faces()
+            .position(|face| matches!(face.surface(), Surface::Cylinder(_)))
+            .expect("hole wall");
+        let part = untrim(&holed, vec![wall], "trimmed").expect("trimmed wall");
+        assert_eq!(part.bodies.len(), 1);
+        let body = &part.bodies[0].body;
+        let brep = body.brep();
+        assert!(!brep.is_solid());
+        assert_eq!(brep.faces().count(), 1);
+        close(area(brep), 2.0 * std::f64::consts::PI * 3.0 * 10.0, 1.0e-3);
+        let (lo, hi) = body.bounds().expect("bounds");
+        close(lo[0], 7.0, 1.0e-4);
+        close(hi[0], 13.0, 1.0e-4);
+        close(lo[1], 7.0, 1.0e-4);
+        close(hi[1], 13.0, 1.0e-4);
+        close(lo[2], 0.0, 1.0e-4);
+        close(hi[2], 10.0, 1.0e-4);
+    }
+
+    /// A face with no hole has nothing for outline to remove: its outline is the face itself.
+    #[test]
+    fn untrim_outline_of_a_face_without_holes_is_the_face() {
+        let holed = holed_block();
+        let wall = body(&holed)
+            .faces()
+            .position(|face| matches!(face.surface(), Surface::Cylinder(_)))
+            .expect("hole wall");
+        let part = untrim(&holed, vec![wall], "outline").expect("outline wall");
+        let brep = part.bodies[0].body.brep();
+        assert!(!brep.is_solid());
+        close(area(brep), 2.0 * std::f64::consts::PI * 3.0 * 10.0, 1.0e-3);
+    }
+
+    /// Two picked faces trimmed give two sheets, one per face.
+    #[test]
+    fn untrim_two_picked_faces_give_two_sheets() {
+        let holed = holed_block();
+        let brep = body(&holed);
+        let top = top_face(&brep);
+        let wall = brep
+            .faces()
+            .position(|face| matches!(face.surface(), Surface::Cylinder(_)))
+            .expect("hole wall");
+        let part = untrim(&holed, vec![top, wall], "trimmed").expect("two faces");
+        assert_eq!(part.bodies.len(), 2, "one sheet per picked face");
+        for body in &part.bodies {
+            assert!(!body.body.brep().is_solid());
+        }
+    }
+
+    /// A boundary that is not one of the three is an error, not a silent default.
+    #[test]
+    fn untrim_unknown_boundary_is_an_error() {
+        let holed = holed_block();
+        let top = top_face(&body(&holed));
+        let error = untrim(&holed, vec![top], "bogus").expect_err("unknown boundary");
+        assert!(error.contains("unknown boundary"), "{error}");
     }
 }

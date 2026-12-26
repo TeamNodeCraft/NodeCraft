@@ -102,6 +102,11 @@ pub enum Command {
         open_editor: Option<bool>,
     },
     ScriptEditorState,
+    PhysicsRun {
+        body: Option<String>,
+        target: Option<[f64; 3]>,
+        tolerance_mm: f64,
+    },
     State,
 }
 
@@ -692,6 +697,21 @@ fn handle(mut stream: TcpStream, tx: Sender<Request>, ctx: egui::Context) {
             }
         },
         "/script/state" => Command::ScriptEditorState,
+        "/physics/run" => {
+            let v: serde_json::Value =
+                serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+            let body_filter = v.get("body").and_then(serde_json::Value::as_str).map(str::to_owned);
+            let target = v.get("target").and_then(serde_json::Value::as_array).and_then(|arr| {
+                if arr.len() >= 3 {
+                    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+                } else {
+                    None
+                }
+            });
+            let tolerance_mm =
+                v.get("toleranceMm").and_then(serde_json::Value::as_f64).unwrap_or(10.0);
+            Command::PhysicsRun { body: body_filter, target, tolerance_mm }
+        }
         "/state" => Command::State,
         _ => {
             let _ = respond(&mut stream, 404, "{\"ok\":false,\"error\":\"unknown endpoint\"}");

@@ -31,6 +31,8 @@ pub struct DockMetrics {
     /// Gap between a dock and the edge of its panel.
     pub edge_offset: f32,
     pub background_radius: f32,
+    /// Full height of a divider between blocks of rows, including the space
+    /// around its line.
     pub search_separator: f32,
     pub grip_height: f32,
 }
@@ -41,11 +43,11 @@ impl DockMetrics {
         width: 44.0,
         icon_size: 19.0,
         row_padding: 8.0,
-        gap: 10.0,
+        gap: 2.0,
         padding: 8.0,
         edge_offset: 12.0,
         background_radius: 20.0,
-        search_separator: 5.0,
+        search_separator: 17.0,
         grip_height: 24.0,
     };
 
@@ -227,9 +229,11 @@ pub fn icon_button(
         svg.into_bytes(),
     )
     .fit_to_exact_size(Vec2::splat(metrics.icon_size));
-    let image_response =
-        ui.put(Rect::from_center_size(rect.center(), Vec2::splat(metrics.icon_size)), image);
-    let response = response.union(image_response).on_hover_text(item.label);
+    // Paint inside the row already allocated. Laying the image out with
+    // `ui.put` would move the cursor to the icon's edge, so rows would overlap
+    // and no dock would match its metrics.
+    image.paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(metrics.icon_size)));
+    let response = response.on_hover_text(item.label);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -283,8 +287,38 @@ mod tests {
         let horizontal_size = horizontal.dock_size(3);
         assert_eq!(vertical_size.x, horizontal_size.y);
         assert_eq!(vertical_size.y, horizontal_size.x);
-        assert_eq!(horizontal.content_length(3), 3.0 * 35.0 + 2.0 * 10.0);
-        assert_eq!(horizontal.dock_length(3), 3.0 * 35.0 + 2.0 * 10.0 + 16.0);
+        assert_eq!(horizontal.content_length(3), 3.0 * 35.0 + 2.0 * vertical.gap);
+        assert_eq!(horizontal.dock_length(3), 3.0 * 35.0 + 2.0 * vertical.gap + 16.0);
+    }
+
+    /// Rows drawn with `icon_button` must be as long as the metrics say.
+    #[test]
+    fn drawn_rows_match_the_metrics() {
+        let metrics = DockMetrics::DEFAULT;
+        let style = DockStyle {
+            background: Color32::BLACK,
+            border: Color32::BLACK,
+            accent: Color32::BLACK,
+            text: Color32::BLACK,
+            icon: Color32::BLACK,
+            icon_hover: Color32::BLACK,
+            active_icon: Color32::BLACK,
+            shadow: Color32::BLACK,
+        };
+        let mut drawn = 0.0;
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let top = ui.cursor().top();
+            for index in 0..3 {
+                if index > 0 {
+                    ui.add_space(metrics.gap);
+                }
+                icon_button(ui, metrics, style, DockItem::new("Box", "box", b"<svg></svg>"));
+            }
+            drawn = ui.cursor().top() - top;
+        });
+        out.textures_delta.clear();
+        assert!((drawn - metrics.content_length(3)).abs() < 0.5, "drew {drawn}");
     }
 
     #[test]

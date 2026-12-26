@@ -9,7 +9,7 @@ use nodecraft_solidcore::{Brep, SolidBody};
 
 use super::{BuiltinNode, NodeView, PartEval, section_sketch};
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
-use crate::{Part, RequestIndex, SketchOutput};
+use crate::{Part, RequestIndex};
 
 const BODY_NAME: &str = "Network Surface";
 const MIN_SAMPLES: usize = 4;
@@ -50,7 +50,8 @@ impl BuiltinNode for NetworkSurfaceNode {
                     section.from
                 )
             })?;
-            let poly = extract_world_polyline(&sketch)
+            let poly = sketch
+                .world_path()
                 .map_err(|e| format!("Network Surface u_curve {}: {e}", section.from))?;
             u_polylines.push(poly);
         }
@@ -64,7 +65,8 @@ impl BuiltinNode for NetworkSurfaceNode {
                     section.from
                 )
             })?;
-            let poly = extract_world_polyline(&sketch)
+            let poly = sketch
+                .world_path()
                 .map_err(|e| format!("Network Surface v_curve {}: {e}", section.from))?;
             v_polylines.push(poly);
         }
@@ -204,96 +206,6 @@ fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn extract_world_polyline(sketch: &SketchOutput) -> Result<Vec<[f64; 3]>, String> {
-    if let Some(pts) = sketch.path_3d_world() {
-        let cleaned = dedup_polyline(pts);
-        if cleaned.len() >= 2 {
-            return Ok(cleaned);
-        }
-    }
-
-    let mut pieces: Vec<Vec<[f64; 3]>> = Vec::new();
-    for (idx, curve) in sketch.sketch.curves.iter().enumerate() {
-        if curve.construction || curve.centerline {
-            continue;
-        }
-        let raw = sketch.sketch.polyline(idx);
-        if raw.len() < 2 {
-            continue;
-        }
-        let world: Vec<[f64; 3]> = raw.into_iter().map(|p| sketch.point(p.x, p.y)).collect();
-        pieces.push(world);
-    }
-
-    if pieces.is_empty() {
-        return Err("curve contains no geometry.".into());
-    }
-
-    // Chain pieces end-to-end into one continuous polyline.
-    let mut chained = pieces.remove(0);
-    while !pieces.is_empty() {
-        let tail = *chained.last().expect("non-empty");
-        let head = chained[0];
-        let mut best_idx = 0;
-        let mut best_dist = f64::INFINITY;
-        let mut best_mode = 0u8; // 0: append forward, 1: append rev, 2: prepend rev, 3: prepend fwd
-
-        for (i, piece) in pieces.iter().enumerate() {
-            let p_start = piece[0];
-            let p_end = *piece.last().expect("non-empty");
-            let candidates = [
-                (dist3(tail, p_start), 0u8),
-                (dist3(tail, p_end), 1u8),
-                (dist3(head, p_start), 2u8),
-                (dist3(head, p_end), 3u8),
-            ];
-            for (d, mode) in candidates {
-                if d < best_dist {
-                    best_dist = d;
-                    best_idx = i;
-                    best_mode = mode;
-                }
-            }
-        }
-
-        let mut next = pieces.remove(best_idx);
-        match best_mode {
-            0 => chained.extend_from_slice(&next[1..]),
-            1 => {
-                next.reverse();
-                chained.extend_from_slice(&next[1..]);
-            }
-            2 => {
-                next.reverse();
-                next.pop();
-                next.extend(chained);
-                chained = next;
-            }
-            _ => {
-                next.pop();
-                next.extend(chained);
-                chained = next;
-            }
-        }
-    }
-
-    let cleaned = dedup_polyline(chained);
-    if cleaned.len() < 2 {
-        return Err("curve has fewer than 2 distinct points.".into());
-    }
-    Ok(cleaned)
-}
-
-fn dedup_polyline(pts: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
-    let mut out: Vec<[f64; 3]> = Vec::with_capacity(pts.len());
-    for p in pts {
-        if out.last().map_or(true, |prev| dist3(*prev, p) > 1.0e-7) {
-            out.push(p);
-        }
-    }
-    out
 }
 
 /// Arc-length parameterized polyline for fast evaluation at any `t in [0, 1]`.
@@ -762,6 +674,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::SketchOutput;
     use crate::node_task::{ExactNodeTask, TaskResult};
     use crate::nodes::{
         ExportInput, InputSection, InputState, NodeDiagnostic, ProfileInput, StepImport, UnionRun,

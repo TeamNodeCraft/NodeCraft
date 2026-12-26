@@ -52,7 +52,13 @@ impl BuiltinNode for Look {
                 face_origins: body.face_origins.clone(),
             })
             .collect();
-        Ok(Part { bodies, sketches: source.sketches.clone(), datums: source.datums.clone() })
+        Ok(Part {
+            bodies,
+            sketches: source.sketches.clone(),
+            datums: source.datums.clone(),
+            physics: source.physics.clone(),
+            optics: source.optics.clone(),
+        })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

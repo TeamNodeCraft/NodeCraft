@@ -1,10 +1,10 @@
-//! Fillet: round selected edges of one exact body through `OpsSession::blend`.
+//! Fillet: round selected edges of every exact body through `OpsSession::blend`.
 //!
 //! The blend itself stays `node_task::run_edge_session`: it proves the input
 //! body, validates the `EdgeTreatment` from the contract fields, resolves the
-//! tangent chain and calls `OpsSession`. This module owns the node-shaped
-//! parts: the shape input, the no-edges pass-through, the one-body requirement,
-//! warning collection and the placement/display behaviour.
+//! tangent chain and calls `OpsSession`. The body loop, the edge selection, the
+//! pass-through and the warnings are `nodes::blend_bodies`, shared with Chamfer
+//! and Variable Fillet.
 
 use super::{BuiltinNode, NodeView, PartEval};
 use crate::node_task::ExactNodeTask;
@@ -19,29 +19,13 @@ impl BuiltinNode for Fillet {
     }
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        let Some(source_part) = ctx.input_part(&["shape"])? else {
+        let Some(source) = ctx.input_part(&["shape"])? else {
             return Err("Fillet has no shape input".into());
         };
-        let mut solids = source_part.realized_bodies()?;
-        if solids.len() != 1 {
-            if !super::has_edges(node.values) {
-                return Ok((*source_part).clone());
-            }
-            return Err(format!("Fillet requires exactly one solid body, got {}", solids.len()));
-        }
-        let source = solids.pop().expect("one solid body");
-        // A fresh edge node has no selected edges yet (and no wired SelectEdges):
-        // pass the input through until the user picks edges or wires a query.
-        let Some(mut values) = super::merge_edge_values(node.values, ctx, source.brep()) else {
-            return Ok((*source_part).clone());
-        };
-        values["mode"] = serde_json::json!("fillet");
-        let result = ctx.execute_warned(ExactNodeTask::Fillet { body: source, values })?;
-        let crate::node_task::TaskResult { output, warnings } = result;
-        // The warned task is the same one the display/operand path uses; keep the
-        // blend's user-facing warnings on this node instead of dropping them.
-        ctx.warn(warnings);
-        super::edge_blend_part(output, "fillet", node.id, source_part.bodies.first())
+        let values = |edges: &[usize]| super::edge_treatment_values(node.values, "fillet", edges);
+        super::blend_bodies(node, "Fillet", ctx, &source, false, |body, edges| {
+            ExactNodeTask::Fillet { body, values: values(edges) }
+        })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -54,15 +38,11 @@ impl BuiltinNode for Fillet {
 
     fn body_layout(
         &self,
-        node: NodeView<'_>,
+        _node: NodeView<'_>,
         inputs: &[(&str, Vec<String>)],
     ) -> Option<Vec<String>> {
-        let input = super::input_layout(inputs, "shape")?;
-        if super::has_edges(node.values) {
-            Some(vec![node.id.to_owned()])
-        } else {
-            Some(input.to_vec())
-        }
+        // One body per input body, in the same order, whether it was blended or not.
+        super::input_layout(inputs, "shape").map(<[String]>::to_vec)
     }
 }
 
@@ -189,5 +169,579 @@ mod tests {
             output.response.node_reports.contains_key("sel"),
             "SelectEdges publishes node_report"
         );
+    }
+
+    /// Fillet, Chamfer and Variable Fillet run one shared body loop (`nodes::blend_bodies`), so
+    /// the multi-body tests below run all three. Each entry is the node type and the
+    /// cross-section area its size-2 treatment takes off a square edge.
+    const TREATMENTS: [(&str, f64); 3] = [
+        ("fillet", (1.0 - std::f64::consts::FRAC_PI_4) * 4.0),
+        ("chamfer", 2.0),
+        ("variable_fillet", (1.0 - std::f64::consts::FRAC_PI_4) * 4.0),
+    ];
+
+    /// Values that ask one of the [`TREATMENTS`] for size 2.
+    fn size_two(kind: &str) -> serde_json::Value {
+        if kind == "variable_fillet" {
+            serde_json::json!({"startRadius": 2, "endRadius": 2})
+        } else {
+            serde_json::json!({"length": 2})
+        }
+    }
+
+    fn node(id: &str, node_type: &str, values: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"id": id, "type": node_type, "cache": {"key": id}, "values": values})
+    }
+
+    fn block(id: &str, size: [f64; 3]) -> serde_json::Value {
+        node(
+            id,
+            "primitive",
+            serde_json::json!({
+                "primitiveType": "box", "length": size[0], "width": size[1], "height": size[2]
+            }),
+        )
+    }
+
+    /// A graph that asks for every node, with links that all feed `shape` ports.
+    fn graph(nodes: &[serde_json::Value], links: &[(&str, &str)]) -> Request {
+        let targets: Vec<&serde_json::Value> = nodes.iter().map(|node| &node["id"]).collect();
+        let connections: Vec<serde_json::Value> = links
+            .iter()
+            .map(|(from, to)| {
+                serde_json::json!({"from": from, "to": to, "in": "shape", "out": "shape"})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": targets, "meshTargets": [], "binaryMesh": false,
+            "nodes": nodes, "connections": connections
+        }))
+        .expect("blend request")
+    }
+
+    fn run(nodes: &[serde_json::Value], links: &[(&str, &str)]) -> crate::EngineOutput {
+        crate::evaluate_exact(graph(nodes, links), crate::EngineCache::new(), None)
+    }
+
+    fn volumes(output: &crate::EngineOutput, id: &str) -> Vec<f64> {
+        output.exact_parts[id].bodies.iter().map(|body| volume(&body.brep)).collect()
+    }
+
+    /// World bounds of each body, placement applied.
+    fn bounds(output: &crate::EngineOutput, id: &str) -> Vec<([f64; 3], [f64; 3])> {
+        output.exact_parts[id]
+            .bodies
+            .iter()
+            .map(|body| {
+                nodecraft_exact::realize_brep(&body.brep, &body.placement)
+                    .expect("placed body")
+                    .bounds()
+                    .expect("bounds")
+            })
+            .collect()
+    }
+
+    fn assert_volumes(actual: &[f64], expected: &[f64], context: &str) {
+        assert_eq!(actual.len(), expected.len(), "{context}: body count, volumes {actual:?}");
+        for (body, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1.0e-3,
+                "{context}: body {body} volume {actual}, expected {expected}"
+            );
+        }
+    }
+
+    /// Box -> Linear Pattern (3) -> SelectEdges (vertical) -> blend treats the four 20 mm
+    /// uprights of every copy, in place, and the copies still share one B-rep.
+    #[test]
+    fn a_wired_selection_treats_every_pattern_copy() {
+        for (kind, area) in TREATMENTS {
+            let output = run(
+                &[
+                    block("box", [40.0, 30.0, 20.0]),
+                    node(
+                        "row",
+                        "linearpattern",
+                        serde_json::json!({"count": [3, 1, 1], "spacing": [60, 0, 0]}),
+                    ),
+                    node("sel", "selectedges", serde_json::json!({"mode": "vertical"})),
+                    node("blend", kind, size_two(kind)),
+                ],
+                &[("box", "row"), ("row", "sel"), ("sel", "blend")],
+            );
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            assert!(!output.response.node_warnings.contains_key("blend"), "{kind}");
+            let expected = 24_000.0 - 4.0 * area * 20.0;
+            assert_volumes(&volumes(&output, "blend"), &[expected; 3], kind);
+            for (copy, (lo, hi)) in bounds(&output, "blend").into_iter().enumerate() {
+                let centre = 60.0 * copy as f64;
+                assert!((lo[0] - (centre - 20.0)).abs() < 1.0e-4, "{kind} copy {copy}: {lo:?}");
+                assert!((hi[0] - (centre + 20.0)).abs() < 1.0e-4, "{kind} copy {copy}: {hi:?}");
+            }
+            assert_eq!(
+                output.response.node_reports["sel"]["matched_edges"], 12,
+                "the report counts the edges the {kind} consumed"
+            );
+            let bodies = &output.exact_parts["blend"].bodies;
+            for body in &bodies[1..] {
+                assert!(
+                    std::sync::Arc::ptr_eq(&bodies[0].brep, &body.brep),
+                    "{kind}: copies of one body are blended once"
+                );
+                assert_eq!(bodies[0].key, body.key, "{kind}: and share one display plan");
+            }
+        }
+    }
+
+    fn moved(id: &str, values: serde_json::Value) -> serde_json::Value {
+        node(id, "translate", values)
+    }
+
+    /// Two different bodies: each is searched in its placed position, so a box turned on its
+    /// side offers the edges that are vertical now, and a body with no match is handed on
+    /// untouched. Names, colours and provenance stay with their body.
+    #[test]
+    fn a_wired_selection_is_resolved_on_each_placed_body() {
+        for (kind, area) in TREATMENTS {
+            let output = run(
+                &[
+                    block("upright", [40.0, 30.0, 20.0]),
+                    block("bar", [40.0, 30.0, 20.0]),
+                    moved("turned", serde_json::json!({"pos": [100, 0, 0], "rot": [0, 90, 0]})),
+                    node("ball", "primitive", serde_json::json!({"primitiveType": "sphere"})),
+                    moved("aside", serde_json::json!({"pos": [0, 200, 0]})),
+                    node("part", "combine", serde_json::json!({})),
+                    node("sel", "selectedges", serde_json::json!({"mode": "vertical"})),
+                    node("blend", kind, size_two(kind)),
+                ],
+                &[
+                    ("bar", "turned"),
+                    ("ball", "aside"),
+                    ("upright", "part"),
+                    ("turned", "part"),
+                    ("aside", "part"),
+                    ("part", "sel"),
+                    ("sel", "blend"),
+                ],
+            );
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            let ball = volumes(&output, "ball")[0];
+            assert_volumes(
+                &volumes(&output, "blend"),
+                &[24_000.0 - 4.0 * area * 20.0, 24_000.0 - 4.0 * area * 40.0, ball],
+                kind,
+            );
+            assert_eq!(output.response.node_reports["sel"]["matched_edges"], 8, "{kind}");
+
+            let (before, after) = (&output.exact_parts["sel"], &output.exact_parts["blend"]);
+            for (body, (was, is)) in
+                bounds(&output, "sel").iter().zip(bounds(&output, "blend")).enumerate()
+            {
+                for axis in 0..3 {
+                    assert!((was.0[axis] - is.0[axis]).abs() < 1.0e-6, "{kind} body {body} moved");
+                    assert!((was.1[axis] - is.1[axis]).abs() < 1.0e-6, "{kind} body {body} moved");
+                }
+            }
+            for (body, source) in ["upright", "bar", "ball"].iter().enumerate() {
+                let chain = &after.bodies[body].provenance;
+                assert_eq!(chain.first().map(String::as_str), Some(*source), "{kind}: {chain:?}");
+                assert_eq!(chain.last().map(String::as_str), Some("blend"), "{kind}: {chain:?}");
+                let made = after.bodies[body]
+                    .face_origins
+                    .iter()
+                    .filter(|origin| origin.as_deref() == Some("blend"))
+                    .count();
+                assert_eq!(made, if body == 2 { 0 } else { 4 }, "{kind}: faces made on {source}");
+            }
+            assert_eq!(after.bodies[2].key, before.bodies[2].key, "{kind}: untouched body");
+            assert_ne!(after.bodies[0].key, before.bodies[0].key, "{kind}: new geometry");
+        }
+    }
+
+    /// Everything a body carries besides its geometry survives the blend, on every body.
+    #[test]
+    fn each_body_keeps_its_name_colour_and_material() {
+        for (kind, _) in TREATMENTS {
+            let request = graph(
+                &[
+                    block("box", [40.0, 30.0, 20.0]),
+                    node("steel", "part", serde_json::json!({"partName": "Bracket"})),
+                    node(
+                        "row",
+                        "linearpattern",
+                        serde_json::json!({"count": [2, 1, 1], "spacing": [60, 0, 0]}),
+                    ),
+                    node("sel", "selectedges", serde_json::json!({"mode": "vertical"})),
+                    node("blend", kind, size_two(kind)),
+                ],
+                &[("box", "steel"), ("steel", "row"), ("row", "sel"), ("sel", "blend")],
+            );
+            let mut eval = crate::Eval::new(&request, None);
+            let part = eval.evaluate_part("blend").expect("blended part");
+            assert_eq!(part.bodies.len(), 2, "{kind}");
+            for (body, source) in part.bodies.iter().zip(&eval.parts["sel"].bodies) {
+                assert!(source.name.as_deref().is_some_and(|name| name.contains("Bracket")));
+                assert_eq!(body.name, source.name, "{kind}");
+                assert_eq!(body.color, source.color, "{kind}");
+                assert_eq!(body.material, source.material, "{kind}");
+                assert_eq!(body.placement, source.placement, "{kind}");
+                let painted = body.body.brep().face_colors();
+                assert!(source.color.is_some() && painted.len() >= 6, "{kind}: {painted:?}");
+            }
+        }
+    }
+
+    /// A wired query that matches nothing is not the same as an unconfigured node: the shape
+    /// is unchanged, and the node says why. With nothing picked or wired it stays silent.
+    #[test]
+    fn a_selection_that_matches_nothing_warns_and_no_selection_does_not() {
+        for (kind, _) in TREATMENTS {
+            for copies in [1, 3] {
+                let row = serde_json::json!({"count": [copies, 1, 1], "spacing": [60, 0, 0]});
+                let wired = run(
+                    &[
+                        block("box", [40.0, 30.0, 20.0]),
+                        node("row", "linearpattern", row.clone()),
+                        node("sel", "selectedges", serde_json::json!({"mode": "concave"})),
+                        node("blend", kind, size_two(kind)),
+                    ],
+                    &[("box", "row"), ("row", "sel"), ("sel", "blend")],
+                );
+                assert!(wired.response.node_errors.is_empty(), "{:?}", wired.response.node_errors);
+                assert_volumes(&volumes(&wired, "blend"), &vec![24_000.0; copies], kind);
+                let warnings =
+                    wired.response.node_warnings.get("blend").cloned().unwrap_or_default();
+                assert_eq!(warnings.len(), 1, "{kind} x{copies}: {warnings:?}");
+                assert!(warnings[0].contains("matches no edge"), "{kind}: {warnings:?}");
+                assert_eq!(wired.response.node_reports["sel"]["matched_edges"], 0);
+
+                let fresh = run(
+                    &[
+                        block("box", [40.0, 30.0, 20.0]),
+                        node("row", "linearpattern", row),
+                        node("blend", kind, size_two(kind)),
+                    ],
+                    &[("box", "row"), ("row", "blend")],
+                );
+                assert!(fresh.response.node_errors.is_empty(), "{:?}", fresh.response.node_errors);
+                assert!(!fresh.response.node_warnings.contains_key("blend"), "{kind} x{copies}");
+                assert_volumes(&volumes(&fresh, "blend"), &vec![24_000.0; copies], kind);
+            }
+        }
+    }
+
+    /// A feature reads the selection node directly on its input. One further up the wire used to
+    /// be ignored without a word; a selection another feature already took is not meant for it.
+    #[test]
+    fn a_selection_that_does_not_reach_the_node_warns() {
+        let sel = || node("sel", "selectedges", serde_json::json!({"mode": "vertical"}));
+        let size = [40.0, 30.0, 20.0];
+        for (kind, _) in TREATMENTS {
+            let blocked = run(
+                &[
+                    block("box", size),
+                    sel(),
+                    node("paint", "look", serde_json::json!({})),
+                    node("blend", kind, size_two(kind)),
+                ],
+                &[("box", "sel"), ("sel", "paint"), ("paint", "blend")],
+            );
+            assert!(blocked.response.node_errors.is_empty(), "{:?}", blocked.response.node_errors);
+            assert_volumes(&volumes(&blocked, "blend"), &[24_000.0], kind);
+            let warnings = blocked.response.node_warnings.get("blend").cloned().unwrap_or_default();
+            assert_eq!(warnings.len(), 1, "{kind}: {warnings:?}");
+            assert!(warnings[0].contains("wire sel directly"), "{kind}: {warnings:?}");
+
+            let taken = run(
+                &[
+                    block("box", size),
+                    sel(),
+                    node("first", kind, size_two(kind)),
+                    node("blend", kind, size_two(kind)),
+                ],
+                &[("box", "sel"), ("sel", "first"), ("first", "blend")],
+            );
+            assert!(taken.response.node_errors.is_empty(), "{:?}", taken.response.node_errors);
+            assert!(taken.response.node_warnings.is_empty(), "{:?}", taken.response.node_warnings);
+        }
+    }
+
+    fn picked_row(kind: &str, edges: serde_json::Value) -> crate::EngineOutput {
+        let mut values = size_two(kind);
+        values["edges"] = edges;
+        run(
+            &[
+                block("box", [40.0, 30.0, 20.0]),
+                node(
+                    "row",
+                    "linearpattern",
+                    serde_json::json!({"count": [3, 1, 1], "spacing": [60, 0, 0]}),
+                ),
+                node("blend", kind, values),
+            ],
+            &[("box", "row"), ("row", "blend")],
+        )
+    }
+
+    /// The viewport saves a multi-body pick as `body:B:edge:N`: each one goes to its own body.
+    #[test]
+    fn viewport_picks_treat_the_body_they_name() {
+        let brep = crate::scx_test_box([-20.0, -15.0, 0.0], [20.0, 15.0, 20.0]);
+        let vertical =
+            crate::nodes::select_topo::query_edges(&brep, &serde_json::json!({"mode": "vertical"}));
+        let (first, second) = (vertical[0], vertical[1]);
+        for (kind, area) in TREATMENTS {
+            let output = picked_row(
+                kind,
+                serde_json::json!([
+                    {"id": format!("body:1:edge:{first}")},
+                    {"id": format!("body:2:edge:{first}")},
+                    {"id": format!("body:2:edge:{second}")}
+                ]),
+            );
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            assert_volumes(
+                &volumes(&output, "blend"),
+                &[24_000.0, 24_000.0 - area * 20.0, 24_000.0 - 2.0 * area * 20.0],
+                kind,
+            );
+        }
+    }
+
+    /// A pick that does not say which of several bodies it is on, or names one the Part does
+    /// not have, is an error on the node, never a guess.
+    #[test]
+    fn a_pick_without_a_usable_body_is_an_error() {
+        for (kind, _) in TREATMENTS {
+            for (edges, expected) in [
+                (serde_json::json!([{"id": "edge:0"}]), "which of the 3 bodies"),
+                (serde_json::json!([{"ordinal": 0}]), "which of the 3 bodies"),
+                (serde_json::json!([{"id": "body:7:edge:0"}]), "names body 7"),
+                (serde_json::json!([{"id": "body:x:edge:0"}]), "body:x:edge:0"),
+                (serde_json::json!([{"id": "body:1:edge:99"}]), "body:1"),
+            ] {
+                let output = picked_row(kind, edges.clone());
+                let error = output.response.node_errors.get("blend").cloned().unwrap_or_default();
+                assert!(error.contains(expected), "{kind} {edges}: {error:?}");
+            }
+        }
+    }
+
+    /// Every copy fails or none does: a 3 mm square post cannot take a 2 mm treatment on all
+    /// four uprights, so the node reports that body instead of handing on the block alone.
+    #[test]
+    fn one_body_failing_names_it_and_blends_nothing() {
+        for (kind, _) in TREATMENTS {
+            let output = run(
+                &[
+                    block("block", [40.0, 30.0, 20.0]),
+                    block("post", [3.0, 3.0, 20.0]),
+                    moved("aside", serde_json::json!({"pos": [60, 0, 0]})),
+                    node("part", "combine", serde_json::json!({})),
+                    node("sel", "selectedges", serde_json::json!({"mode": "vertical"})),
+                    node("blend", kind, size_two(kind)),
+                ],
+                &[
+                    ("block", "part"),
+                    ("post", "aside"),
+                    ("aside", "part"),
+                    ("part", "sel"),
+                    ("sel", "blend"),
+                ],
+            );
+            let error = output.response.node_errors.get("blend").cloned().unwrap_or_default();
+            assert!(error.contains("body:1"), "{kind}: {error:?}");
+            assert_volumes(&volumes(&output, "blend"), &[24_000.0, 180.0], kind);
+        }
+    }
+
+    /// A two-distance chamfer measures its first distance on the face that looks up in the
+    /// world, so a body lying on its side may not be blended in its own frame.
+    #[test]
+    fn a_two_distance_chamfer_reads_up_from_the_world_on_turned_copies() {
+        let chamfer = serde_json::json!({
+            "chamferType": "two-distance", "length": 4, "distance2": 1, "tangentChain": false
+        });
+        let output = run(
+            &[
+                block("box", [40.0, 30.0, 20.0]),
+                moved("turned", serde_json::json!({"pos": [100, 0, 0], "rot": [90, 0, 0]})),
+                node("part", "combine", serde_json::json!({})),
+                node("sel", "selectedges", serde_json::json!({"mode": "topmost"})),
+                node("blend", "chamfer", chamfer),
+            ],
+            &[
+                ("box", "turned"),
+                ("box", "part"),
+                ("turned", "part"),
+                ("part", "sel"),
+                ("sel", "blend"),
+            ],
+        );
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        for (body, width) in [(0usize, 30.0), (1, 20.0)] {
+            let placed = &output.exact_parts["blend"].bodies[body];
+            let brep =
+                nodecraft_exact::realize_brep(&placed.brep, &placed.placement).expect("placed");
+            let (_, hi) = brep.bounds().expect("bounds");
+            let top: Vec<_> = brep
+                .inner()
+                .vertices()
+                .map(|vertex| vertex.point())
+                .filter(|point| (point.z - hi[2]).abs() < 1.0e-4)
+                .collect();
+            let span = |axis: fn(&nodecraft_solidcore::scx_num::vector3d::Point3) -> f64| {
+                top.iter().map(axis).fold(f64::MIN, f64::max)
+                    - top.iter().map(axis).fold(f64::MAX, f64::min)
+            };
+            assert!((span(|p| p.x) - 32.0).abs() < 1.0e-6, "body {body}: 4 mm in on the top face");
+            assert!((span(|p| p.y) - (width - 8.0)).abs() < 1.0e-6, "body {body}: {top:?}");
+        }
+    }
+
+    /// The worker path answers the wired query itself (`ParallelPartEval`); it must treat the
+    /// same bodies, and warn the same way, as the serial walk.
+    #[test]
+    fn parallel_evaluation_treats_the_same_bodies() {
+        let mut nodes = Vec::new();
+        let mut links = Vec::new();
+        let ids: Vec<[String; 4]> = ["vertical", "horizontal", "concave"]
+            .iter()
+            .map(|mode| ["box", "row", "sel", "blend"].map(|part| format!("{part}-{mode}")))
+            .collect();
+        for (mode, [solid, row, sel, blend]) in
+            ["vertical", "horizontal", "concave"].iter().zip(&ids)
+        {
+            nodes.extend([
+                block(solid, [40.0, 30.0, 20.0]),
+                node(
+                    row,
+                    "linearpattern",
+                    serde_json::json!({"count": [2, 1, 1], "spacing": [60, 0, 0]}),
+                ),
+                node(sel, "selectedges", serde_json::json!({"mode": mode})),
+                node(blend, "chamfer", serde_json::json!({"length": 2})),
+            ]);
+            links.extend([
+                serde_json::json!({"from": solid, "to": row, "in": "shape", "out": "shape"}),
+                serde_json::json!({"from": row, "to": sel, "in": "shape", "out": "shape"}),
+                serde_json::json!({"from": sel, "to": blend, "in": "shape", "out": "shape"}),
+            ]);
+        }
+        let targets: Vec<&String> = ids.iter().map(|ids| &ids[3]).collect();
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1, "targets": targets, "meshTargets": [], "binaryMesh": false,
+            "nodes": nodes, "connections": links
+        }))
+        .expect("parallel request");
+        let order = crate::evaluation_order_for_targets(&request);
+        let mut parallel = crate::Eval::new(&request, None);
+        let ran = parallel.try_evaluate_exact_parallel(&order);
+        assert!(ran || crate::kernel_pool::shared_pool().workers() <= 1);
+        let mut serial = crate::Eval::new(&request, None);
+        for id in &order {
+            serial.evaluate_part_only(id);
+        }
+        for eval in [&parallel, &serial] {
+            assert!(eval.errors.is_empty(), "{:?}", eval.errors);
+            for [_, _, _, blend] in &ids {
+                let volumes: Vec<f64> = eval.parts[blend]
+                    .bodies
+                    .iter()
+                    .map(|body| body.body.volume().expect("volume"))
+                    .collect();
+                let warned = eval.warnings.contains_key(blend);
+                if blend.ends_with("concave") {
+                    assert_volumes(&volumes, &[24_000.0; 2], blend);
+                    assert!(warned, "{blend} must warn");
+                } else {
+                    assert!(volumes.iter().all(|volume| *volume < 23_900.0), "{blend} {volumes:?}");
+                    assert!((volumes[0] - volumes[1]).abs() < 1.0e-6, "{blend} {volumes:?}");
+                    assert!(!warned, "{blend}: {:?}", eval.warnings.get(blend));
+                }
+            }
+        }
+    }
+
+    /// The displayed mesh shows the rounds on every copy and at that copy's place. The enclosed
+    /// volume of one copy's triangles is taken from the triangles right of the copy before it.
+    #[test]
+    fn the_displayed_mesh_shows_every_blended_copy() {
+        let mut request = graph(
+            &[
+                block("box", [40.0, 30.0, 20.0]),
+                node(
+                    "row",
+                    "linearpattern",
+                    serde_json::json!({"count": [3, 1, 1], "spacing": [60, 0, 0]}),
+                ),
+                node("sel", "selectedges", serde_json::json!({"mode": "vertical"})),
+                node("blend", "chamfer", serde_json::json!({"length": 2})),
+            ],
+            &[("box", "row"), ("row", "sel"), ("sel", "blend")],
+        );
+        request.mesh_targets = Some(vec!["blend".to_owned()]);
+        let output = crate::evaluate(request, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let mesh = &output.meshes["blend"].mesh;
+        let mut enclosed = [0.0_f64; 3];
+        for face in &mesh.faces {
+            let [a, b, c] = face.map(|vertex| mesh.vertices[vertex as usize].map(f64::from));
+            let copy = ((a[0] + b[0] + c[0]) / 3.0 / 60.0).round() as usize;
+            enclosed[copy] += (a[0] * (b[1] * c[2] - b[2] * c[1])
+                - a[1] * (b[0] * c[2] - b[2] * c[0])
+                + a[2] * (b[0] * c[1] - b[1] * c[0]))
+                / 6.0;
+        }
+        for (copy, enclosed) in enclosed.into_iter().enumerate() {
+            let expected = 24_000.0 - 4.0 * 2.0 * 20.0;
+            assert!((enclosed - expected).abs() < 0.1, "copy {copy}: {enclosed}, not {expected}");
+        }
+    }
+
+    /// A mirrored copy is not a rigid placement, so it is blended as placed geometry.
+    #[test]
+    fn a_mirrored_copy_is_blended_too() {
+        for (kind, area) in TREATMENTS {
+            let output = run(
+                &[
+                    block("box", [40.0, 30.0, 20.0]),
+                    moved("right", serde_json::json!({"pos": [50, 0, 0]})),
+                    node(
+                        "pair",
+                        "mirror",
+                        serde_json::json!({"plane": "yz", "offset": 0, "combine": true}),
+                    ),
+                    node("sel", "selectedges", serde_json::json!({"mode": "vertical"})),
+                    node("blend", kind, size_two(kind)),
+                ],
+                &[("box", "right"), ("right", "pair"), ("pair", "sel"), ("sel", "blend")],
+            );
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            assert_volumes(&volumes(&output, "blend"), &[24_000.0 - 4.0 * area * 20.0; 2], kind);
+            for (body, (was, is)) in
+                bounds(&output, "sel").iter().zip(bounds(&output, "blend")).enumerate()
+            {
+                assert!((was.0[0] - is.0[0]).abs() < 1.0e-6, "{kind} body {body} moved");
+                assert!((was.1[0] - is.1[0]).abs() < 1.0e-6, "{kind} body {body} moved");
+            }
+        }
+    }
+
+    /// Picks saved while the input had several bodies still work after the bodies are joined
+    /// into one: the saved centre finds the edge.
+    #[test]
+    fn a_pick_saved_on_a_second_body_survives_joining_the_bodies() {
+        for (kind, area) in TREATMENTS {
+            let mut values = size_two(kind);
+            values["edges"] =
+                serde_json::json!([{"id": "body:1:edge:3", "center": [20.0, 15.0, 0.0]}]);
+            let output = run(
+                &[block("box", [40.0, 30.0, 20.0]), node("blend", kind, values)],
+                &[("box", "blend")],
+            );
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            assert_volumes(&volumes(&output, "blend"), &[24_000.0 - area * 20.0], kind);
+        }
     }
 }

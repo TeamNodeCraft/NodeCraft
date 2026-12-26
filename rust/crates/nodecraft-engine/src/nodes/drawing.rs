@@ -80,6 +80,20 @@ impl BuiltinNode for DrawingNode {
         super::input_layout(inputs, "shape").map(<[String]>::to_vec)
     }
 
+    fn data_outputs(
+        &self,
+        node: NodeView<'_>,
+        part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        let views = nodecraft_node_contract::resolve_choice_value("drawing", node.values, "views")?;
+        let scale = contract_number("drawing", node.values, "scale");
+        let title = contract_text("drawing", node.values, "title");
+        let overrides = DrawingLayoutOverrides::from_node_values(node.values);
+        let report = generate_drawing_with_overrides(part, views, scale, &title, &overrides)?;
+        Ok(report.data_outputs().into_iter().collect())
+    }
+
     fn node_report(
         &self,
         node: NodeView<'_>,

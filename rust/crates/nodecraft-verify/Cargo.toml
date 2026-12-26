@@ -1,0 +1,17 @@
+[package]
+name = "nodecraft-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rule-driven CAD verification above scx and nodecraft-physics: certificates, 3D violating witnesses, and feature-level provenance attribution"
+
+[dependencies]
+nodecraft-physics = { path = "../nodecraft-physics" }
+nodecraft-protocol = { path = "../nodecraft-protocol" }
+nodecraft-solidcore = { path = "../nodecraft-solidcore" }
+rapier3d-f64 = { version = "0.36.1", features = ["enhanced-determinism"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+nodecraft-layers = { path = "../nodecraft-layers" }

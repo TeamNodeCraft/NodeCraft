@@ -17,6 +17,7 @@ egui-wgpu = "0.36"
 wgpu = "30"
 glyphon = "0.12"
 bytemuck = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 serde_json = "1"

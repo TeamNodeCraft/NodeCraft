@@ -4,7 +4,7 @@ use nodecraft_solidcore::{
     Brep, OpKind, ScxSession, SessionError, SolidBody, Validation, map_scx_error, validation,
 };
 use scx_boolean::BooleanOp;
-use scx_brep::FaceId;
+use scx_brep::{Changes, EntityChanges, FaceId, Origin, Tracked};
 use scx_make::loft::{Loft, Section, StationEnds, loft, sweep_stations};
 use scx_num::frame::Frame;
 use scx_num::units::Length;
@@ -23,7 +23,21 @@ fn apart(a: &SolidBody, b: &SolidBody) -> Result<bool, SessionError> {
         && blo[2] - tb <= ahi[2] + ta))
 }
 
-/// Boolean two solid bodies; `None` when the result is empty.
+/// Whether an operation left its first body as it was. That another body lies along it in
+/// places is recorded with the changes, but is not one.
+fn keeps_body(changes: &Changes) -> bool {
+    fn kept<I: Tracked>(changes: &EntityChanges<I>) -> bool {
+        changes.replaced.is_empty()
+            && changes.created.is_empty()
+            && changes.merged.is_empty()
+            && changes.removed.is_empty()
+            && changes.split.is_empty()
+    }
+    kept(&changes.faces) && kept(&changes.edges) && kept(&changes.vertices)
+}
+
+/// Boolean two solid bodies; `None` when the result is empty, and `a` itself when it is a
+/// subtraction that removes nothing.
 pub fn boolean_outcome(
     session: &mut ScxSession,
     a: &SolidBody,
@@ -39,6 +53,9 @@ pub fn boolean_outcome(
     let done = session
         .with_cx(|cx| scx_boolean::boolean(a.brep().inner(), b.brep().inner(), op, cx))
         .map_err(|error| map_scx_error(OpKind::Boolean, error.kind(), &error))?;
+    if op == BooleanOp::Subtract && keeps_body(&done.changes) {
+        return Ok(Some(a.clone()));
+    }
     if done.body.faces().len() == 0 {
         return Ok(None);
     }
@@ -68,7 +85,14 @@ pub fn union_all(
             scx_boolean::boolean_all(first.brep().inner(), &rest_inners, BooleanOp::Union, cx)
         })
         .map_err(|error| map_scx_error(OpKind::Boolean, error.kind(), &error))?;
-    let carried = first.brep().carry_changes(done.body, &done.changes, &rest_wraps);
+    let carried = match rest_wraps.as_slice() {
+        [second] => first.brep().carry_changes(done.body, &done.changes, &[second]),
+        _ => {
+            let sources: Vec<&Brep> = bodies.iter().map(SolidBody::brep).collect();
+            let faces: Vec<FaceId> = done.body.faces().map(|face| face.id()).collect();
+            carry_from(session, Brep::new(done.body), faces, &sources)?
+        }
+    };
     let solid = SolidBody::from_result(carried, false);
     if validation() == Validation::EachStep {
         solid.prove()?;
@@ -76,9 +100,40 @@ pub fn union_all(
     Ok(solid)
 }
 
+/// [`Brep::with_metadata_from`] on this session.
+fn carry_from(
+    session: &mut ScxSession,
+    body: Brep,
+    faces: Vec<FaceId>,
+    sources: &[&Brep],
+) -> Result<Brep, SessionError> {
+    session
+        .with_cx(|cx| body.with_metadata_from(faces, sources, cx))
+        .map_err(|error| map_scx_error(OpKind::Boolean, error.kind(), &error))
+}
+
+/// The faces of a Boolean's result that a tool made or was merged into.
+fn faces_from_tools(changes: &Changes) -> Vec<FaceId> {
+    let by_tool = |origin: &Origin| matches!(origin, Origin::Operand(body, _) if body.index() > 0);
+    let created = changes
+        .faces
+        .created
+        .iter()
+        .filter(|(_, origins)| origins.iter().any(by_tool))
+        .map(|(face, _)| *face);
+    let merged = changes
+        .faces
+        .merged
+        .iter()
+        .filter(|merge| merge.taken.iter().any(by_tool))
+        .map(|merge| merge.survivor);
+    created.chain(merged).collect()
+}
+
 /// Subtract many tool bodies from `target` in one `scx_boolean::boolean_all` call.
 ///
-/// Returns `Ok(None)` when the subtraction removes the entire target body.
+/// Returns `Ok(None)` when the subtraction removes the entire target body, and `target` itself
+/// when it removes nothing.
 pub fn subtract_all(
     session: &mut ScxSession,
     target: &SolidBody,
@@ -94,10 +149,21 @@ pub fn subtract_all(
             scx_boolean::boolean_all(target.brep().inner(), &tool_inners, BooleanOp::Subtract, cx)
         })
         .map_err(|error| map_scx_error(OpKind::Boolean, error.kind(), &error))?;
+    if keeps_body(&done.changes) {
+        return Ok(Some(target.clone()));
+    }
     if done.body.faces().len() == 0 {
         return Ok(None);
     }
-    let carried = target.brep().carry_changes(done.body, &done.changes, &tool_wraps);
+    let carried = match tool_wraps.as_slice() {
+        [tool] => target.brep().carry_changes(done.body, &done.changes, &[tool]),
+        // The kernel cuts with one body made of all the tools, so only the target's own faces
+        // are named by the caller's ids.
+        _ => {
+            let own = target.brep().carry_changes(done.body, &done.changes, &[]);
+            carry_from(session, own, faces_from_tools(&done.changes), &tool_wraps)?
+        }
+    };
     let solid = SolidBody::from_result(carried, false);
     if validation() == Validation::EachStep {
         solid.prove()?;
@@ -342,4 +408,136 @@ pub fn sweep_profile_stations(
         .with_cx(|cx| sweep_stations(&sides, stations, StationEnds::Capped, cx))
         .map_err(|error| format!("sweep_stations: {error}"))?;
     Ok(Brep::new(made.body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: [f32; 3] = [1.0, 0.0, 0.0];
+    const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+    const BLUE: [f32; 3] = [0.0, 0.0, 1.0];
+
+    /// A box: where it starts, its size and its colour.
+    #[derive(Clone, Copy)]
+    struct Block([f64; 3], [f64; 3], Option<[f32; 3]>);
+
+    impl Block {
+        fn body(self) -> SolidBody {
+            let brep = crate::scx_test_box(self.0, self.1);
+            SolidBody::new(match self.2 {
+                Some(colour) => brep.with_uniform_color(colour),
+                None => brep,
+            })
+        }
+
+        /// Whether `p` lies on this box's boundary.
+        fn holds(self, p: [f64; 3]) -> bool {
+            let near = |a: f64, b: f64| (a - b).abs() < 1.0e-6;
+            let hi = [0, 1, 2].map(|i| self.0[i] + self.1[i]);
+            (0..3).all(|i| p[i] > self.0[i] - 1.0e-6 && p[i] < hi[i] + 1.0e-6)
+                && (0..3).any(|i| near(p[i], self.0[i]) || near(p[i], hi[i]))
+        }
+    }
+
+    /// Each face's inner point with its colour, in face order.
+    fn colours(body: &SolidBody) -> Vec<([f64; 3], Option<[f32; 3]>)> {
+        let brep = body.brep();
+        brep.faces()
+            .map(|face| {
+                let p = face.inner_point().expect("a point inside the face");
+                ([p.x, p.y, p.z], brep.face_colors().get(&face.id()).copied())
+            })
+            .collect()
+    }
+
+    /// Unions `blocks` and expects each face to keep the colour of the block it came from.
+    fn union_keeps_colours(blocks: &[Block]) {
+        let bodies: Vec<_> = blocks.iter().map(|block| block.body()).collect();
+        let joined = union_all(&mut ScxSession::new(), &bodies).expect("union");
+        for (p, colour) in colours(&joined) {
+            let from = blocks.iter().find(|block| block.holds(p)).expect("a block's face");
+            assert_eq!(colour, from.2, "the face at {p:?}");
+        }
+    }
+
+    /// Posts that don't meet each other: the kernel copies them into one body and joins that.
+    #[test]
+    fn a_union_of_posts_on_a_plate_keeps_every_colour() {
+        union_keeps_colours(&[
+            Block([0.0, 0.0, 0.0], [60.0, 20.0, 5.0], Some(RED)),
+            Block([45.0, 5.0, 2.0], [7.0, 7.0, 12.0], Some(GREEN)),
+            Block([25.0, 5.0, 2.0], [8.0, 8.0, 14.0], None),
+            Block([5.0, 5.0, 2.0], [9.0, 9.0, 16.0], Some(BLUE)),
+        ]);
+    }
+
+    /// Bodies that all meet in a row: the kernel joins them in pairs, then the pairs.
+    #[test]
+    fn a_union_of_a_row_of_bodies_keeps_every_colour() {
+        union_keeps_colours(&[
+            Block([0.0, 0.0, 0.0], [20.0, 20.0, 20.0], None),
+            Block([15.0, 1.0, 1.0], [20.0, 17.0, 17.0], Some(RED)),
+            Block([30.0, 2.0, 2.0], [20.0, 14.0, 14.0], Some(GREEN)),
+            Block([45.0, 3.0, 3.0], [20.0, 11.0, 11.0], Some(BLUE)),
+        ]);
+    }
+
+    /// Tops at one height become one face, which keeps the first body's colour however small
+    /// a part of the face that body made, as it does when two bodies are joined.
+    #[test]
+    fn a_face_merged_from_several_bodies_keeps_the_first_ones_colour() {
+        let blocks = [
+            Block([0.0, 0.0, 0.0], [2.0, 2.0, 10.0], Some(RED)),
+            Block([1.0, 0.5, 1.0], [60.0, 40.0, 9.0], Some(GREEN)),
+            Block([50.0, 1.0, 2.0], [30.0, 30.0, 8.0], Some(BLUE)),
+        ];
+        let bodies = blocks.map(Block::body);
+        let joined = union_all(&mut ScxSession::new(), &bodies).expect("union");
+        let tops: Vec<_> =
+            colours(&joined).into_iter().filter(|(p, _)| (p[2] - 10.0).abs() < 1.0e-6).collect();
+        assert_eq!(tops.len(), 1, "one top: {tops:?}");
+        assert_eq!(tops[0].1, Some(RED));
+    }
+
+    /// Saved face picks are positions in the face order, so colour must not change it.
+    #[test]
+    fn painting_the_bodies_does_not_change_the_unions_faces() {
+        let blocks = [
+            Block([0.0, 0.0, 0.0], [60.0, 20.0, 5.0], Some(RED)),
+            Block([45.0, -5.0, 2.0], [7.0, 30.0, 12.0], Some(GREEN)),
+            Block([5.0, -5.0, 2.0], [9.0, 30.0, 16.0], Some(BLUE)),
+        ];
+        let places = |blocks: [Block; 3]| -> Vec<[f64; 3]> {
+            let joined = union_all(&mut ScxSession::new(), &blocks.map(Block::body));
+            colours(&joined.expect("union")).into_iter().map(|(p, _)| p).collect()
+        };
+        assert_eq!(places(blocks), places(blocks.map(|block| Block(block.0, block.1, None))));
+    }
+
+    /// The walls each tool cut take that tool's colour, the body keeps its own, and a tool
+    /// that only touches the body leaves nothing behind.
+    #[test]
+    fn cuts_by_several_painted_tools_take_their_own_tools_colour() {
+        for plate_colour in [Some(RED), None] {
+            let plate = Block([0.0, 0.0, 0.0], [60.0, 20.0, 5.0], plate_colour);
+            let tools = [
+                Block([45.0, 5.0, -1.0], [7.0, 7.0, 12.0], Some(GREEN)),
+                Block([5.0, 5.0, 2.0], [9.0, 9.0, 16.0], Some(BLUE)),
+                Block([20.0, 2.0, 5.0], [16.0, 16.0, 3.0], Some(GREEN)),
+            ];
+            let cut = subtract_all(&mut ScxSession::new(), &plate.body(), &tools.map(Block::body))
+                .expect("subtract")
+                .expect("some of the plate is left");
+            assert_eq!(cut.brep().faces().len(), 6 + 4 + 5);
+            for (p, colour) in colours(&cut) {
+                let from = if plate.holds(p) {
+                    plate
+                } else {
+                    *tools.iter().find(|tool| tool.holds(p)).expect("a tool's face")
+                };
+                assert_eq!(colour, from.2, "the face at {p:?}");
+            }
+        }
+    }
 }

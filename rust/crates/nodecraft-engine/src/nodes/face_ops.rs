@@ -15,7 +15,6 @@ use scx_surface::Surface;
 use scx_surfacing::fill::{Continuity, PatchSpec, patch_edges};
 
 use super::{BuiltinNode, NodeView, PartEval};
-use crate::face_ref::{parse_face_references, resolve_face_references};
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
 use crate::{Part, RequestIndex};
 
@@ -54,22 +53,15 @@ impl BuiltinNode for DeleteFaceNode {
             return Err("Delete Face has no shape input".into());
         };
         let solids = source.realized_bodies()?;
-        let references = match solids.first() {
-            Some(first) => super::merge_face_references(node.values, ctx, first.brep())?,
-            None => parse_face_references(node.values)?,
-        };
+        let selected = super::selected_body_faces("Delete Face", node.values, ctx, &source)?;
         // No selected faces is a pass-through until the user picks faces.
-        if references.is_empty() {
+        let Some(selected) = super::treated(selected) else {
             return Ok((*source).clone());
-        }
+        };
 
         let heal = field_bool("delete_face", node.values, "heal", false);
-        let body_faces: Vec<usize> =
-            solids.iter().map(|solid| solid.brep().faces().count()).collect();
-        let per_body_faces = resolve_face_references(&references, &body_faces)?;
-
         let mut bodies = Vec::with_capacity(solids.len());
-        for (index, (body, faces)) in solids.into_iter().zip(per_body_faces).enumerate() {
+        for (index, (body, faces)) in solids.into_iter().zip(selected).enumerate() {
             let source_inst = source.bodies.get(index);
             if faces.is_empty() {
                 bodies.push(crate::BodyInstance {
@@ -192,7 +184,7 @@ impl BuiltinNode for DeleteFaceNode {
             });
         }
 
-        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -226,13 +218,10 @@ impl BuiltinNode for ReplaceFaceNode {
         };
 
         let solids = source.realized_bodies()?;
-        let references = match solids.first() {
-            Some(first) => super::merge_face_references(node.values, ctx, first.brep())?,
-            None => parse_face_references(node.values)?,
-        };
-        if references.is_empty() {
+        let selected = super::selected_body_faces("Replace Face", node.values, ctx, &source)?;
+        let Some(selected) = super::treated(selected) else {
             return Ok((*source).clone());
-        }
+        };
 
         let flip = field_bool("replace_face", node.values, "flip", false);
         let surface_bodies = surface_part.realized_bodies()?;
@@ -241,12 +230,8 @@ impl BuiltinNode for ReplaceFaceNode {
             return Err("Replace Face surface input contains no surface body or datum plane".into());
         }
 
-        let body_faces: Vec<usize> =
-            solids.iter().map(|solid| solid.brep().faces().count()).collect();
-        let per_body_faces = resolve_face_references(&references, &body_faces)?;
-
         let mut bodies = Vec::with_capacity(solids.len());
-        for (index, (body, faces)) in solids.into_iter().zip(per_body_faces).enumerate() {
+        for (index, (body, faces)) in solids.into_iter().zip(selected).enumerate() {
             let source_inst = source.bodies.get(index);
             if faces.is_empty() {
                 bodies.push(crate::BodyInstance {
@@ -398,7 +383,7 @@ impl BuiltinNode for ReplaceFaceNode {
             });
         }
 
-        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

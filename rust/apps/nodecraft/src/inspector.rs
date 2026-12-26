@@ -23,7 +23,8 @@ pub struct Output {
     pub choose_directory: bool,
     pub toggle_suppressed: bool,
     pub delete: bool,
-    pub section_order: Option<Vec<String>>,
+    /// A new order for the Loft's sections: the place each one has now.
+    pub section_order: Option<Vec<usize>>,
     pub begin_selection: Option<String>,
     pub toggle_sketch_edit: bool,
     pub choose_linked_part: bool,
@@ -248,25 +249,16 @@ fn primitive_specs(node: &GraphNode) -> Vec<FieldSpec> {
     specs
 }
 
-fn surface_loft_sections(ui: &mut Ui, sections: &[String], output: &mut Output) {
+/// The sections of a Loft in the order it runs through them, with buttons to move each.
+fn loft_sections(ui: &mut Ui, sections: &[String], output: &mut Output) {
     let theme = crate::theme::get();
     ui.label(egui::RichText::new("SECTIONS").size(9.0).color(theme.with_alpha(theme.muted, 190)));
-    if sections.is_empty() {
-        ui.label(
-            egui::RichText::new(
-                "Connect sketch or spline profiles to the Sections port, in order.",
-            )
-            .size(10.0)
-            .color(theme.with_alpha(theme.muted, 220)),
-        );
-        return;
-    }
-    let mut order = sections.to_vec();
+    let mut order: Vec<usize> = (0..sections.len()).collect();
     let mut changed = false;
     for index in 0..order.len() {
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new(format!("{}. {}", index + 1, order[index]))
+                egui::RichText::new(format!("{}. {}", index + 1, sections[order[index]]))
                     .size(11.0)
                     .color(theme.color(theme.text)),
             );
@@ -618,9 +610,11 @@ fn script_control_specs(node: &GraphNode) -> Vec<FieldSpec> {
         .collect()
 }
 
-/// Map the contract's neutral field metadata onto this egui inspector.
-fn contract_specs(node_type: &str) -> Option<Vec<FieldSpec>> {
-    let fields = nodecraft_node_contract::fields(node_type)?;
+/// Map the contract's neutral field metadata onto this egui inspector: the fields that `node`
+/// has with its values as they are. `None` for a type with a dedicated UI.
+fn contract_specs(node: &GraphNode) -> Option<Vec<FieldSpec>> {
+    nodecraft_node_contract::fields(&node.node_type)?;
+    let fields = nodecraft_node_contract::fields_for(&node.node_type, &node.values);
     Some(contract_field_specs(fields))
 }
 
@@ -646,7 +640,7 @@ fn known_specs(node: &GraphNode) -> Vec<FieldSpec> {
     if node.node_type == "math" {
         return math_specs(node);
     }
-    if let Some(specs) = contract_specs(&node.node_type) {
+    if let Some(specs) = contract_specs(node) {
         return specs;
     }
     match node.node_type.as_str() {
@@ -1680,7 +1674,8 @@ fn step_import_fields(
     if watch_changed {
         output.changes.push(Change { field: "watch".to_owned(), value: Value::Bool(watch) });
     }
-    let mut heal = node.values.get("heal").and_then(Value::as_bool).unwrap_or(true);
+    let mut heal =
+        nodecraft_node_contract::resolve_bool("stepimporter", &node.values, "heal").unwrap_or(true);
     if field_switch_row(ui, "Heal imported B-rep", &mut heal, None).changed() {
         output.changes.push(Change { field: "heal".to_owned(), value: Value::Bool(heal) });
     }
@@ -2539,10 +2534,17 @@ fn action_buttons(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
         }
         ui.add_space(6.0);
     }
+    if delete_button(ui, "Delete node") {
+        output.delete = true;
+    }
+}
+
+fn delete_button(ui: &mut Ui, label: &str) -> bool {
     let danger = egui::Color32::from_rgb(245, 132, 122);
-    if ui_shape::button(
+    let width = ui.available_width();
+    ui_shape::button(
         ui,
-        "Delete node",
+        label,
         width,
         30.0,
         egui::Color32::from_rgba_unmultiplied(80, 28, 26, 120),
@@ -2550,9 +2552,23 @@ fn action_buttons(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
         danger,
     )
     .clicked()
-    {
-        output.delete = true;
-    }
+}
+
+/// Settings of a selected canvas note. Returns true when it should be deleted.
+pub fn canvas_note(ui: &mut Ui, note: &mut nodecraft_session::CanvasNote) -> bool {
+    use nodecraft_session::NoteTextSize;
+    let choices = NoteTextSize::ALL.map(|size| (size.label().to_owned(), size.label().to_owned()));
+    let mut chosen = note.text_size.label().to_owned();
+    field_row(ui, "Text size", |ui, control_width| {
+        if draw_choice(ui, "note-text-size", &mut chosen, &choices, control_width)
+            && let Some(size) = NoteTextSize::ALL.into_iter().find(|size| size.label() == chosen)
+        {
+            note.text_size = size;
+        }
+    });
+    field_switch_row(ui, "Collapsed", &mut note.collapsed, Some("Show only the note's title"));
+    ui.add_space(12.0);
+    delete_button(ui, "Delete note")
 }
 
 fn script_name_field(ui: &mut Ui, node: &GraphNode, output: &mut Output) {
@@ -2725,8 +2741,9 @@ pub fn show(
             let _ = spline_points(ui, node, &mut output);
             ui.add_space(6.0);
         }
-        if node.node_type == "surfaceloft" {
-            surface_loft_sections(ui, sections, &mut output);
+        // Two sections make the same loft either way round.
+        if node.node_type == "loft" && sections.len() > 2 {
+            loft_sections(ui, sections, &mut output);
             ui.add_space(6.0);
         }
         if node.node_type == "look" {
@@ -3210,6 +3227,47 @@ mod tests {
     }
 
     #[test]
+    fn note_controls_collapse_and_delete() {
+        let ctx = egui::Context::default();
+        let original = nodecraft_session::CanvasNote::centred_at("n".into(), 0.0, 0.0);
+        let mut note = original.clone();
+        let mut deleted = false;
+        // Press down the right-hand edge, below the text size row, where the
+        // switch and then the delete button sit.
+        for step in 0..30 {
+            let pos = egui::pos2(236.0, FIELD_ROW_HEIGHT * 1.5 + 4.0 * step as f32);
+            for pressed in [None, Some(true), Some(false)] {
+                let event = match pressed {
+                    None => egui::Event::PointerMoved(pos),
+                    Some(pressed) => egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                };
+                let size = egui::vec2(248.0, 240.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events: vec![event],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    ui.set_width(size.x);
+                    if !note.collapsed {
+                        assert!(!canvas_note(ui, &mut note), "the switch comes first");
+                    } else {
+                        deleted |= canvas_note(ui, &mut note.clone());
+                    }
+                });
+                output.textures_delta.clear();
+            }
+        }
+        assert_eq!(note, nodecraft_session::CanvasNote { collapsed: true, ..original });
+        assert!(deleted);
+    }
+
+    #[test]
     fn switch_rows_leave_the_label_the_rest_of_the_row() {
         // The default inspector panel is 280 px wide with 16 px insets on each
         // side, so a field row gets 248 px.
@@ -3674,6 +3732,27 @@ mod tests {
         assert!(cone.iter().any(|spec| spec.key == "topRadius"));
     }
 
+    /// Some of a node's fields depend on its values, and the panel is where they are set.
+    #[test]
+    fn the_inspector_shows_the_fields_a_node_s_values_call_for() {
+        for (node_type, values) in [
+            ("extrude", serde_json::json!({"operation": "new"})),
+            ("extrude", serde_json::json!({"operation": "cut"})),
+            ("hole", serde_json::json!({"holeType": "counterbore"})),
+            ("hole", serde_json::json!({"holeType": "countersink"})),
+            ("plane", serde_json::json!({"mode": "along-path"})),
+        ] {
+            let specs = known_specs(&node(node_type, values.clone()));
+            let shown: Vec<_> = specs.iter().map(|spec| spec.key.as_str()).collect();
+            let fields = nodecraft_node_contract::fields_for(node_type, &values);
+            let expected: Vec<_> = fields.iter().map(|field| field.key).collect();
+            assert_eq!(shown, expected, "{node_type} {values}");
+        }
+        let cut = known_specs(&node("extrude", serde_json::json!({"operation": "cut"})));
+        let through = cut.iter().find(|spec| spec.key == "throughAll").expect("through all");
+        assert!(matches!(through.widget, Widget::Switch));
+    }
+
     #[test]
     fn cad_dimensions_have_no_inspector_upper_bound() {
         let specs = known_specs(&node(
@@ -3917,7 +3996,6 @@ mod tests {
                     "Moves and rotates the incoming shape. Select it in the graph or use the viewport gizmo.",
                 ),
             ),
-            ("surfaceloft", serde_json::json!({}), "Surface Loft", "Node", "VALUES", None),
             (
                 "circularpattern",
                 serde_json::json!({}),
@@ -3947,7 +4025,7 @@ mod tests {
                 "Offset Faces",
                 "Feature",
                 "OFFSET",
-                Some("Moves the selected faces along their normals."),
+                Some("Moves the selected faces along their normals or in any direction."),
             ),
             (
                 "groupinput",
@@ -4071,9 +4149,20 @@ mod tests {
                 "Extrude",
                 "Operation",
                 "EXTRUSION",
-                Some("Extrudes a sketch profile by the given amount."),
+                Some(
+                    "Extrudes a sketch or a picked face, as a new solid or to join or cut a part.",
+                ),
             ),
-            ("loft", serde_json::json!({}), "Loft", "Node", "VALUES", None),
+            (
+                "loft",
+                serde_json::json!({}),
+                "Loft",
+                "Node",
+                "VALUES",
+                Some(
+                    "Runs a solid or surface through two or more outlines or curves, along optional guide rails. Wire a point into top to end in a tip.",
+                ),
+            ),
             ("linkedpart", serde_json::json!({}), "Linkedpart", "Output", "VALUES", None),
             (
                 "time",

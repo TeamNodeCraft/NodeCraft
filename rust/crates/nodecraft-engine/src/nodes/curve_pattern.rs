@@ -29,12 +29,11 @@ impl BuiltinNode for CurvePattern {
         let Some(path_part) = ctx.input_part(&["path"])? else {
             return Err("Curve Pattern requires a path input.".into());
         };
-        let Some(sketch_inst) = path_part.sketches.first() else {
+        let Some(path_sketch) = super::first_curve("Curve Pattern path", &path_part, ctx) else {
             return Err(
                 "Curve Pattern path input contains no sketch, spline, or helix curve.".into()
             );
         };
-        let path_sketch = sketch_inst.realized();
 
         let count = count_values(node.values);
         let align_tangent = crate::contract_bool("curvepattern", node.values, "alignTangent");
@@ -63,7 +62,7 @@ impl BuiltinNode for CurvePattern {
             bodies.extend(instance.bodies);
             sketches.extend(instance.sketches);
         }
-        Ok(Part { bodies, sketches, datums: Vec::new() })
+        Ok(Part { bodies, sketches, datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

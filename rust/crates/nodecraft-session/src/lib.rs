@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,7 +141,8 @@ pub struct GraphInterface {
     pub outputs: Vec<String>,
 }
 
-/// Visual backdrop frame that organizes nodes under a named, coloured area.
+/// Visual backdrop frame that organizes nodes and notes under a named, coloured
+/// area.
 /// Purely organizational — never affects CAD evaluation hashes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,7 +154,10 @@ pub struct NodeGroup {
     pub color: String,
     #[serde(default)]
     pub nodes: Vec<String>,
-    /// Fallback position and size used when the frame has no member nodes yet.
+    /// Ids of the [`CanvasNote`]s in the frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// Fallback position and size used when the frame has no members yet.
     #[serde(default)]
     pub x: f64,
     #[serde(default)]
@@ -180,6 +184,91 @@ fn default_group_height() -> f64 {
     180.0
 }
 
+/// Body text size of a [`CanvasNote`]. Resizing a note re-wraps its text; only
+/// this setting changes how large the text is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoteTextSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl NoteTextSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Medium => "Medium",
+            Self::Large => "Large",
+        }
+    }
+
+    /// Text height in graph units, so the text scales with the canvas.
+    #[must_use]
+    pub const fn graph_units(self) -> f32 {
+        match self {
+            Self::Small => 12.0,
+            Self::Medium => 16.0,
+            Self::Large => 24.0,
+        }
+    }
+}
+
+/// A markdown note on the canvas, for recording how a graph was built.
+/// Documentation only — never affects CAD evaluation hashes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasNote {
+    pub id: String,
+    /// Markdown source, exactly as typed.
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default = "default_note_width")]
+    pub width: f64,
+    #[serde(default = "default_note_height")]
+    pub height: f64,
+    #[serde(default)]
+    pub text_size: NoteTextSize,
+    /// Show only the title. `width` and `height` still describe the open note,
+    /// so opening it again restores its size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+}
+
+impl CanvasNote {
+    /// An empty, open note of the default size centred on `(x, y)`.
+    #[must_use]
+    pub fn centred_at(id: String, x: f64, y: f64) -> Self {
+        let (width, height) = (default_note_width(), default_note_height());
+        Self {
+            id,
+            text: String::new(),
+            x: x - width * 0.5,
+            y: y - height * 0.5,
+            width,
+            height,
+            text_size: NoteTextSize::default(),
+            collapsed: false,
+        }
+    }
+}
+
+fn default_note_width() -> f64 {
+    280.0
+}
+
+fn default_note_height() -> f64 {
+    120.0
+}
+
 /// One reusable graph inside a document. Root graphs and local subgraphs use
 /// the same representation; evaluation flattens them into one DAG.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -199,6 +288,9 @@ pub struct GraphDefinition {
     pub connections: Vec<GraphConnection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<NodeGroup>,
+    /// Canvas notes, back to front.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<CanvasNote>,
 }
 
 fn default_graph_kind() -> String {
@@ -235,6 +327,7 @@ fn default_root_definition() -> GraphDefinition {
         nodes: Vec::new(),
         connections: Vec::new(),
         groups: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -667,6 +760,19 @@ pub enum Command {
     SetGroup {
         group: NodeGroup,
     },
+    AddNote {
+        note: CanvasNote,
+        /// Position in the back-to-front order; the front when absent. Undoing
+        /// a removal uses it to put the note back where it was.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    RemoveNote {
+        id: String,
+    },
+    SetNote {
+        note: CanvasNote,
+    },
 }
 
 /// Result of an edit or history movement.
@@ -675,6 +781,9 @@ pub struct Change {
     pub revision: u64,
     pub dirty_nodes: Vec<String>,
     pub changed: bool,
+    /// Every command was [`Command::is_layout_only`], so there is nothing to
+    /// evaluate.
+    pub layout_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -683,8 +792,31 @@ struct HistoryEntry {
     forward: Vec<Command>,
     inverse_groups: Vec<Vec<Command>>,
     dirty_nodes: Vec<String>,
+    layout_only: bool,
     coalesce_key: Option<String>,
     coalesced_at: Instant,
+}
+
+impl HistoryEntry {
+    /// Add a later edit of the same gesture. While every command only
+    /// overwrites a whole item, the last write and first inverse of each item
+    /// say everything, so a gesture of any length stays as small as one edit.
+    fn absorb(&mut self, commands: &[Command], inverse_groups: Vec<Vec<Command>>) {
+        self.forward.extend_from_slice(commands);
+        self.inverse_groups.extend(inverse_groups);
+        if !self.forward.iter().all(|command| command.overwritten_item().is_some()) {
+            return;
+        }
+        let mut seen = HashSet::new();
+        self.forward.reverse();
+        self.forward.retain(|command| seen.insert(command.overwritten_item()));
+        self.forward.reverse();
+        seen.clear();
+        for group in &mut self.inverse_groups {
+            group.retain(|command| seen.insert(command.overwritten_item()));
+        }
+        self.inverse_groups.retain(|group| !group.is_empty());
+    }
 }
 
 #[derive(Default)]
@@ -855,6 +987,18 @@ impl Session {
         coalesce_key: Option<&str>,
         coalesce_window: Duration,
     ) -> Result<Change, SessionError> {
+        let layout_only = commands.iter().all(Command::is_layout_only);
+        self.apply_transaction(commands, layout_only, scope, coalesce_key, coalesce_window)
+    }
+
+    fn apply_transaction(
+        &mut self,
+        commands: &[Command],
+        layout_only: bool,
+        scope: &str,
+        coalesce_key: Option<&str>,
+        coalesce_window: Duration,
+    ) -> Result<Change, SessionError> {
         let now = Instant::now();
         let previous_hashes = self.hashes.clone();
         let mut effects = ApplyEffects::default();
@@ -862,7 +1006,12 @@ impl Session {
         let inverse_groups =
             apply_command_batch(&mut self.present, &mut self.children, commands, &mut effects)?;
         if !effects.changed {
-            return Ok(Change { revision: self.revision, dirty_nodes: Vec::new(), changed: false });
+            return Ok(Change {
+                revision: self.revision,
+                dirty_nodes: Vec::new(),
+                changed: false,
+                layout_only,
+            });
         }
         let current_hashes = self.present.node_hashes_with_sources(&self.source_hashes);
         if structural {
@@ -891,8 +1040,8 @@ impl Session {
         let mut cumulative_dirty = dirty_nodes.clone();
         if merge {
             let entry = self.undo.last_mut().expect("coalesced history entry");
-            entry.forward.extend_from_slice(commands);
-            entry.inverse_groups.extend(inverse_groups);
+            entry.absorb(commands, inverse_groups);
+            entry.layout_only &= layout_only;
             entry.dirty_nodes.extend(dirty_nodes);
             entry.dirty_nodes.sort();
             entry.dirty_nodes.dedup();
@@ -904,6 +1053,7 @@ impl Session {
                 forward: commands.to_vec(),
                 inverse_groups,
                 dirty_nodes: dirty_nodes.clone(),
+                layout_only,
                 coalesce_key: key,
                 coalesced_at: now,
             });
@@ -915,7 +1065,12 @@ impl Session {
         self.hashed_sources.clone_from(&self.source_hashes);
         self.hashes = current_hashes.ok().map(Arc::new);
         self.revision += 1;
-        Ok(Change { revision: self.revision, dirty_nodes: cumulative_dirty, changed: true })
+        Ok(Change {
+            revision: self.revision,
+            dirty_nodes: cumulative_dirty,
+            changed: true,
+            layout_only,
+        })
     }
 
     /// Apply node commands to a definition body as one parent-document edit.
@@ -932,15 +1087,21 @@ impl Session {
             definition_id,
             &format!("definition:{definition_id}"),
             commands,
+            None,
+            Duration::ZERO,
         )
     }
 
     /// Apply definition-body commands under an explicit view/history scope.
+    /// They merge into the previous transaction by the same rule as
+    /// [`Self::apply_commands_scoped`].
     pub fn apply_definition_commands_scoped(
         &mut self,
         definition_id: &str,
         scope: &str,
         commands: &[Command],
+        coalesce_key: Option<&str>,
+        coalesce_window: Duration,
     ) -> Result<Change, SessionError> {
         let definition = self.present.definition(definition_id).cloned().ok_or_else(|| {
             SessionError::InvalidInput(format!("Missing graph definition {definition_id}."))
@@ -1017,6 +1178,8 @@ impl Session {
         if !change.changed {
             return Ok(change);
         }
+        // The parent only sees whole definitions; the body knows what changed.
+        let layout_only = change.layout_only;
         let mut updated = body.document().root.clone();
         updated.id = definition.id;
         updated.name = definition.name;
@@ -1048,20 +1211,26 @@ impl Session {
                 parent_commands.push(Command::RemoveDefinition { id: definition.id.clone() });
             }
         }
-        self.apply_commands_scoped(&parent_commands, scope, None, Duration::ZERO)
+        self.apply_transaction(&parent_commands, layout_only, scope, coalesce_key, coalesce_window)
     }
 
     /// Apply engine-derived model updates (resolved selection references) without
     /// creating an undo entry. The revision still advances so the next evaluation
     /// sees the new content hashes.
     pub fn apply_derived_commands(&mut self, commands: &[Command]) -> Result<Change, SessionError> {
+        let layout_only = commands.iter().all(Command::is_layout_only);
         let previous_hashes = self.hashes.clone();
         let mut effects = ApplyEffects::default();
         let structural = commands.iter().any(Command::is_structural);
         let applied_groups =
             apply_command_batch(&mut self.present, &mut self.children, commands, &mut effects)?;
         if !effects.changed {
-            return Ok(Change { revision: self.revision, dirty_nodes: Vec::new(), changed: false });
+            return Ok(Change {
+                revision: self.revision,
+                dirty_nodes: Vec::new(),
+                changed: false,
+                layout_only,
+            });
         }
         let current_hashes = self.present.node_hashes_with_sources(&self.source_hashes);
         if structural {
@@ -1081,7 +1250,7 @@ impl Session {
         self.hashed_sources.clone_from(&self.source_hashes);
         self.hashes = current_hashes.ok().map(Arc::new);
         self.revision += 1;
-        Ok(Change { revision: self.revision, dirty_nodes, changed: true })
+        Ok(Change { revision: self.revision, dirty_nodes, changed: true, layout_only })
     }
 
     pub fn undo(&mut self) -> Result<Option<Change>, SessionError> {
@@ -1111,11 +1280,12 @@ impl Session {
             &self.children,
             &effects.seeds,
         );
+        let layout_only = entry.layout_only;
         self.redo.push(entry);
         self.hashed_sources.clone_from(&self.source_hashes);
         self.hashes = current_hashes.ok().map(Arc::new);
         self.revision += 1;
-        Ok(Some(Change { revision: self.revision, dirty_nodes, changed: true }))
+        Ok(Some(Change { revision: self.revision, dirty_nodes, changed: true, layout_only }))
     }
 
     /// True when the next undo entry belongs to the root document rather than a
@@ -1208,11 +1378,12 @@ impl Session {
             &self.children,
             &effects.seeds,
         );
+        let layout_only = entry.layout_only;
         self.undo.push(entry);
         self.hashed_sources.clone_from(&self.source_hashes);
         self.hashes = current_hashes.ok().map(Arc::new);
         self.revision += 1;
-        Ok(Some(Change { revision: self.revision, dirty_nodes, changed: true }))
+        Ok(Some(Change { revision: self.revision, dirty_nodes, changed: true, layout_only }))
     }
 }
 
@@ -1228,6 +1399,34 @@ fn find_node_mut<'a>(
 }
 
 impl Command {
+    /// Only changes how the graph is laid out or annotated, never what it
+    /// evaluates to.
+    #[must_use]
+    pub fn is_layout_only(&self) -> bool {
+        matches!(
+            self,
+            Command::SetPosition { .. }
+                | Command::AddGroup { .. }
+                | Command::RemoveGroup { .. }
+                | Command::SetGroup { .. }
+                | Command::AddNote { .. }
+                | Command::RemoveNote { .. }
+                | Command::SetNote { .. }
+        )
+    }
+
+    /// The item this command replaces outright, whatever state it was in.
+    fn overwritten_item(&self) -> Option<(std::mem::Discriminant<Self>, String)> {
+        let id = match self {
+            Command::SetPosition { node, .. } => node,
+            Command::SetNote { note } => &note.id,
+            Command::SetGroup { group } => &group.id,
+            Command::SetDefinition { definition } => &definition.id,
+            _ => return None,
+        };
+        Some((std::mem::discriminant(self), id.clone()))
+    }
+
     fn is_structural(&self) -> bool {
         matches!(
             self,
@@ -1241,6 +1440,41 @@ impl Command {
                 | Command::SetRootDefinition { .. }
         )
     }
+}
+
+/// The commands that put the `removed` ones of `connections` back. A wire always goes on last
+/// in its port, and the order of a port's wires counts (a Loft runs through them), so a port
+/// that kept some wires gets all of them put on again, in the order they had.
+fn put_back_connections(
+    connections: &[GraphConnection],
+    removed: impl Fn(&GraphConnection) -> bool,
+) -> Vec<Command> {
+    let ports: HashSet<(&str, &str)> = connections
+        .iter()
+        .filter(|link| removed(link))
+        .map(|link| (link.to.as_str(), link.input.as_str()))
+        .collect();
+    let (mut take_off, mut put_on) = (Vec::new(), Vec::new());
+    for link in connections {
+        if !ports.contains(&(link.to.as_str(), link.input.as_str())) {
+            continue;
+        }
+        if !removed(link) {
+            take_off.push(Command::Disconnect {
+                from: link.from.clone(),
+                to: link.to.clone(),
+                input: link.input.clone(),
+            });
+        }
+        put_on.push(Command::Connect {
+            from: link.from.clone(),
+            to: link.to.clone(),
+            input: link.input.clone(),
+            out: link.out.clone(),
+        });
+    }
+    take_off.extend(put_on);
+    take_off
 }
 
 fn apply_one_command(
@@ -1363,7 +1597,7 @@ fn apply_one_command(
             }
             let input = if input.is_empty() { "shape".to_string() } else { input.clone() };
             let out = if out.is_empty() { "shape".to_string() } else { out.clone() };
-            // Only multi-input ports (combine, boolean a/b/shape, loft/surfaceloft sections, patch curves)
+            // Only multi-input ports (combine, boolean a/b/shape, loft sections, join_curves)
             // collect multiple connections; every other input port accepts a single wire.
             let collects_many =
                 document.nodes.iter().find(|node| &node.id == to).is_some_and(|node| {
@@ -1418,26 +1652,14 @@ fn apply_one_command(
         }
         Command::Disconnect { from, to, input } => {
             let input = if input.is_empty() { "shape".to_string() } else { input.clone() };
-            let removed: Vec<GraphConnection> = document
-                .connections
-                .iter()
-                .filter(|link| &link.from == from && &link.to == to && link.input == input)
-                .cloned()
-                .collect();
-            if removed.is_empty() {
+            let removed = |link: &GraphConnection| {
+                &link.from == from && &link.to == to && link.input == input
+            };
+            if !document.connections.iter().any(removed) {
                 return Ok(inverse);
             }
-            document
-                .connections
-                .retain(|link| !(&link.from == from && &link.to == to && link.input == input));
-            for link in removed {
-                inverse.push(Command::Connect {
-                    from: link.from,
-                    to: link.to,
-                    input: link.input,
-                    out: link.out,
-                });
-            }
+            inverse.extend(put_back_connections(&document.connections, removed));
+            document.connections.retain(|link| !removed(link));
             effects.seeds.insert(to.clone());
             effects.changed = true;
         }
@@ -1502,34 +1724,18 @@ fn apply_one_command(
                     "Graph Input/Output nodes cannot be deleted.".into(),
                 ));
             }
-            let incident: Vec<GraphConnection> = document
-                .connections
-                .iter()
-                .filter(|link| &link.from == id || &link.to == id)
-                .cloned()
-                .collect();
-            for link in &incident {
+            let incident = |link: &GraphConnection| &link.from == id || &link.to == id;
+            for link in document.connections.iter().filter(|link| incident(link)) {
                 if &link.to != id {
                     effects.seeds.insert(link.to.clone());
                 }
             }
+            let put_back = put_back_connections(&document.connections, incident);
             let node = document.nodes.remove(index);
-            document.connections.retain(|link| &link.from != id && &link.to != id);
-            for group in &mut document.groups {
-                if group.nodes.iter().any(|member| member == id) {
-                    inverse.push(Command::SetGroup { group: group.clone() });
-                    group.nodes.retain(|member| member != id);
-                }
-            }
+            document.connections.retain(|link| !incident(link));
+            leave_groups(document, id, |group| &mut group.nodes, &mut inverse);
             inverse.push(Command::AddNode { node });
-            for link in incident {
-                inverse.push(Command::Connect {
-                    from: link.from,
-                    to: link.to,
-                    input: link.input,
-                    out: link.out,
-                });
-            }
+            inverse.extend(put_back);
             effects.changed = true;
         }
         Command::AddGroup { group } => {
@@ -1567,8 +1773,61 @@ fn apply_one_command(
             document.groups[index] = group.clone();
             effects.changed = true;
         }
+        // Notes add no dirty seeds: they are not part of evaluation.
+        Command::AddNote { note, index } => {
+            if document.notes.iter().any(|item| item.id == note.id) {
+                return Err(SessionError::InvalidInput(format!(
+                    "Note {} already exists.",
+                    note.id
+                )));
+            }
+            inverse.push(Command::RemoveNote { id: note.id.clone() });
+            let front = document.notes.len();
+            document.notes.insert(index.unwrap_or(front).min(front), note.clone());
+            effects.changed = true;
+        }
+        Command::RemoveNote { id } => {
+            let index = note_index(document, id)?;
+            let note = document.notes.remove(index);
+            leave_groups(document, id, |group| &mut group.notes, &mut inverse);
+            inverse.push(Command::AddNote { note, index: Some(index) });
+            effects.changed = true;
+        }
+        Command::SetNote { note } => {
+            let index = note_index(document, &note.id)?;
+            if document.notes[index] == *note {
+                return Ok(inverse);
+            }
+            let previous = std::mem::replace(&mut document.notes[index], note.clone());
+            inverse.push(Command::SetNote { note: previous });
+            effects.changed = true;
+        }
     }
     Ok(inverse)
+}
+
+/// Take a deleted node or note out of its Frames; undo puts it back.
+fn leave_groups(
+    document: &mut GraphDocument,
+    id: &str,
+    members: fn(&mut NodeGroup) -> &mut Vec<String>,
+    inverse: &mut Vec<Command>,
+) {
+    for group in &mut document.groups {
+        let previous = group.clone();
+        members(group).retain(|member| member != id);
+        if *group != previous {
+            inverse.push(Command::SetGroup { group: previous });
+        }
+    }
+}
+
+fn note_index(document: &GraphDocument, id: &str) -> Result<usize, SessionError> {
+    document
+        .notes
+        .iter()
+        .position(|note| note.id == id)
+        .ok_or_else(|| SessionError::InvalidInput(format!("Note {id} does not exist.")))
 }
 
 fn apply_command_batch<'a>(
@@ -1783,6 +2042,7 @@ mod tests {
                 ],
                 interface: GraphInterface::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -1905,6 +2165,178 @@ mod tests {
         assert_eq!(redo.dirty_nodes, vec!["b", "c"]);
     }
 
+    fn note(id: &str) -> CanvasNote {
+        CanvasNote {
+            id: id.into(),
+            text: format!("# {id}\n\n- why it works"),
+            x: 10.0,
+            y: 20.0,
+            width: 280.0,
+            height: 120.0,
+            text_size: NoteTextSize::Medium,
+            collapsed: false,
+        }
+    }
+
+    #[test]
+    fn every_note_edit_undoes_and_redoes_in_place() {
+        let mut session = Session::new(document());
+        for id in ["back", "middle", "front"] {
+            session
+                .apply_commands(&[Command::AddNote { note: note(id), index: None }])
+                .expect("add");
+        }
+        let moved = CanvasNote { x: 400.0, ..note("middle") };
+        let resized = CanvasNote { width: 500.0, height: 300.0, ..moved.clone() };
+        let edited = CanvasNote { text: "new text\nsecond line".into(), ..resized.clone() };
+        let collapsed = CanvasNote { collapsed: true, ..edited.clone() };
+        for note in [moved, resized, edited, collapsed] {
+            session.apply_commands(&[Command::SetNote { note }]).expect("set");
+        }
+        session.apply_commands(&[Command::RemoveNote { id: "middle".into() }]).expect("remove");
+
+        // Eight edits: three adds, move, resize, text, collapse, delete.
+        let last = session.document().notes.clone();
+        assert_eq!(last.iter().map(|note| note.id.as_str()).collect::<Vec<_>>(), ["back", "front"]);
+        let mut states = vec![last];
+        while session.undo().expect("undo").is_some() {
+            states.push(session.document().notes.clone());
+        }
+        assert_eq!(states.len(), 9, "each edit is one undo step");
+        assert_eq!(
+            states[1].iter().map(|note| note.id.as_str()).collect::<Vec<_>>(),
+            ["back", "middle", "front"],
+            "undoing a delete restores the note between its neighbours"
+        );
+        assert!(states[1][1].collapsed);
+        assert_eq!((states[1][1].width, states[1][1].height), (500.0, 300.0));
+        assert_eq!(states[2][1], CanvasNote { collapsed: false, ..states[1][1].clone() });
+        assert_eq!(states[2][1].text, "new text\nsecond line");
+        assert_eq!(states[3][1].text, note("middle").text);
+        assert_eq!((states[4][1].width, states[4][1].x), (280.0, 400.0));
+        assert_eq!(states[5][1], note("middle"));
+        assert!(states[8].is_empty());
+
+        for expected in states.iter().rev().skip(1) {
+            session.redo().expect("redo").expect("change");
+            assert_eq!(&session.document().notes, expected);
+        }
+    }
+
+    #[test]
+    fn notes_never_change_hashes_or_dirty_any_node() {
+        let mut session = Session::new(document());
+        let before = session.document().node_hashes().expect("hashes");
+        for command in [
+            Command::AddNote { note: note("n"), index: None },
+            Command::SetNote { note: CanvasNote { text: "changed".into(), ..note("n") } },
+            Command::RemoveNote { id: "n".into() },
+        ] {
+            let change = session.apply_commands(&[command.clone()]).expect("edit");
+            assert!(change.changed);
+            assert!(change.dirty_nodes.is_empty(), "{command:?} dirtied {:?}", change.dirty_nodes);
+            assert_eq!(session.document().node_hashes().expect("hashes"), before);
+        }
+        let undo = session.undo().expect("undo").expect("change");
+        assert!(undo.dirty_nodes.is_empty());
+    }
+
+    fn frame(id: &str, nodes: &[&str], notes: &[&str]) -> NodeGroup {
+        let names = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        NodeGroup {
+            id: id.into(),
+            name: id.into(),
+            color: default_group_color(),
+            nodes: names(nodes),
+            notes: names(notes),
+            x: 0.0,
+            y: 0.0,
+            width: default_group_width(),
+            height: default_group_height(),
+        }
+    }
+
+    #[test]
+    fn deleting_a_member_leaves_its_frames_and_undo_rejoins_them() {
+        let mut graph = document();
+        // A note may have the same id as a node; the two are separate members.
+        graph.notes = vec![note("a"), note("n")];
+        graph.groups =
+            vec![frame("inner", &["a"], &["a"]), frame("outer", &["a", "b"], &["n", "a"])];
+        for (command, inner, outer) in [
+            (Command::RemoveNote { id: "a".into() }, (1, 0), (2, 1)),
+            (Command::RemoveNote { id: "n".into() }, (1, 1), (2, 1)),
+            (Command::RemoveNode { id: "a".into() }, (0, 1), (1, 2)),
+        ] {
+            let mut session = Session::new(graph.clone());
+            let before = session.document().clone();
+            session.apply_commands(&[command.clone()]).expect("delete");
+            let sizes: Vec<_> = session
+                .document()
+                .groups
+                .iter()
+                .map(|group| (group.nodes.len(), group.notes.len()))
+                .collect();
+            assert_eq!(sizes, [inner, outer], "{command:?}");
+            session.undo().expect("undo").expect("change");
+            assert_eq!(session.document().groups, before.groups, "{command:?}");
+            assert_eq!(session.document().notes, before.notes, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn frames_never_change_hashes_and_their_edits_are_layout_only() {
+        let mut parent = Session::new(document()).document().clone();
+        parent.notes = vec![note("n")];
+        let mut body = GraphDefinition { id: "feature".into(), ..parent.root.clone() };
+        body.name = "Feature".into();
+        parent.definitions.push(body);
+        parent.nodes.push(node("g", "graph", serde_json::json!({"definition": "feature"}), 0.0));
+        let mut session = Session::new(parent);
+        let start = session.document().clone();
+        let hashes = start.node_hashes().expect("hashes");
+        let edits = [
+            Command::AddGroup { group: frame("f", &["a"], &[]) },
+            Command::SetGroup { group: frame("f", &["a"], &["n"]) },
+            Command::RemoveGroup { id: "f".into() },
+        ];
+        for command in &edits {
+            assert!(command.is_layout_only());
+            let in_root = session.apply_commands(&[command.clone()]).expect("edit");
+            let in_graph =
+                session.apply_definition_commands("feature", &[command.clone()]).expect("edit");
+            for change in [in_root, in_graph] {
+                assert!(change.changed && change.layout_only, "{command:?}");
+                assert!(change.dirty_nodes.is_empty(), "{command:?} {:?}", change.dirty_nodes);
+            }
+            assert_eq!(session.document().node_hashes().expect("hashes"), hashes);
+            assert_eq!(
+                crate::store::document_hash(session.document()),
+                crate::store::document_hash(&start),
+                "the cached flat graph is still valid"
+            );
+        }
+        while let Some(change) = session.undo().expect("undo") {
+            assert!(change.layout_only && change.dirty_nodes.is_empty());
+        }
+        assert_eq!(session.document(), &start);
+    }
+
+    #[test]
+    fn missing_and_duplicate_notes_are_errors_that_change_nothing() {
+        let mut session = Session::new(document());
+        session.apply_commands(&[Command::AddNote { note: note("n"), index: None }]).expect("add");
+        let before = session.document().clone();
+        for command in [
+            Command::AddNote { note: note("n"), index: None },
+            Command::SetNote { note: note("missing") },
+            Command::RemoveNote { id: "missing".into() },
+        ] {
+            assert!(session.apply_commands(&[command]).is_err());
+            assert_eq!(session.document(), &before);
+        }
+    }
+
     #[test]
     fn cycles_are_rejected() {
         let mut graph = document();
@@ -1971,6 +2403,7 @@ mod transaction_tests {
                 connections: vec![],
                 interface: GraphInterface::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -2024,6 +2457,7 @@ mod transaction_tests {
             }],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let json = serde_json::to_string(&document).expect("serialize");
         let reloaded: GraphDocument = serde_json::from_str(&json).expect("deserialize");
@@ -2045,6 +2479,7 @@ mod transaction_tests {
             nodes: Vec::new(),
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         document.definitions.push(definition.clone());
         document.definitions.push(definition);
@@ -2058,6 +2493,7 @@ mod transaction_tests {
             nodes: Vec::new(),
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         let mut second = first.clone();
         second.id = "two".into();
@@ -2078,6 +2514,7 @@ mod transaction_tests {
             nodes: Vec::new(),
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         document.definitions.push(crate::GraphDefinition {
             id: "outer".into(),
@@ -2087,6 +2524,7 @@ mod transaction_tests {
             nodes: Vec::new(),
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let mut session = Session::new(document);
         let colliding = crate::GraphDefinition {
@@ -2097,6 +2535,7 @@ mod transaction_tests {
             nodes: Vec::new(),
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         session
             .apply_definition_commands(
@@ -2135,6 +2574,7 @@ mod transaction_tests {
             nodes: Vec::new(),
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let mut session = Session::new(document);
         let inner = crate::GraphDefinition {
@@ -2153,6 +2593,7 @@ mod transaction_tests {
             }],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         session
             .apply_definition_commands(
@@ -2199,6 +2640,7 @@ mod transaction_tests {
             }],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let mut session = Session::new(document);
         session
@@ -2252,6 +2694,7 @@ mod transaction_tests {
             }],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let mut session = Session::new(document);
         session
@@ -2297,6 +2740,7 @@ mod transaction_tests {
             nodes: Vec::new(),
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         session.apply_commands(&[Command::AddDefinition { definition }]).expect("add definition");
         assert!(session.document().definition("feature").is_some());
@@ -2390,6 +2834,7 @@ mod transaction_tests {
             }],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let mut session = Session::new(document);
         session
@@ -2413,6 +2858,8 @@ mod transaction_tests {
                     field: "defEdit".into(),
                     value: serde_json::json!(2),
                 }],
+                None,
+                Duration::ZERO,
             )
             .unwrap();
         session
@@ -2495,6 +2942,7 @@ mod transaction_tests {
             }],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let mut session = Session::new(document.clone());
         let before = session.document().node_hashes().unwrap()["g"];
@@ -2560,13 +3008,11 @@ mod transaction_tests {
     }
 
     #[test]
-    fn surfaceloft_sections_accept_multiple_connections() {
+    fn loft_sections_accept_multiple_connections() {
         let mut graph = GraphDocument::new("root");
-        for (id, node_type, values) in [
-            ("a", "sketch", json!({})),
-            ("b", "sketch", json!({})),
-            ("c", "surfaceloft", json!({"sections": []})),
-        ] {
+        for (id, node_type, values) in
+            [("a", "sketch", json!({})), ("b", "sketch", json!({})), ("c", "loft", json!({}))]
+        {
             graph.nodes.push(GraphNode {
                 expressions: Default::default(),
                 id: id.into(),
@@ -2595,6 +3041,64 @@ mod transaction_tests {
             }])
             .expect("second section");
         assert_eq!(session.document().connections.len(), 2);
+    }
+
+    /// The order of a port's wires is the order of a Loft's sections, so undo has to put a
+    /// removed wire back where it was, not last.
+    #[test]
+    fn undo_puts_a_ports_wires_back_in_their_order() {
+        let mut graph = GraphDocument::new("root");
+        for (id, node_type) in
+            [("a", "sketch"), ("b", "sketch"), ("c", "sketch"), ("d", "script"), ("l", "loft")]
+        {
+            graph.nodes.push(GraphNode {
+                expressions: Default::default(),
+                id: id.into(),
+                node_type: node_type.into(),
+                values: json!({}),
+                suppressed: false,
+                x: 0.0,
+                y: 0.0,
+            });
+        }
+        // One node may hold two places of a port, by two of its outputs.
+        for (from, out) in
+            [("d", "one"), ("a", "sketch"), ("b", "sketch"), ("d", "two"), ("c", "sketch")]
+        {
+            graph.connections.push(GraphConnection {
+                from: from.into(),
+                to: "l".into(),
+                input: "sections".into(),
+                out: out.into(),
+            });
+        }
+        let mut session = Session::new(graph);
+        let wires = |session: &Session| -> Vec<(String, String)> {
+            let links = session.document().connections.iter();
+            links.map(|link| (link.from.clone(), link.out.clone())).collect()
+        };
+        let before = wires(&session);
+        let off = |from: &str| Command::Disconnect {
+            from: from.into(),
+            to: "l".into(),
+            input: "sections".into(),
+        };
+        for commands in [
+            vec![off("a")],
+            vec![off("d")],
+            vec![off("a"), off("b"), off("c")],
+            vec![Command::RemoveNode { id: "b".into() }],
+            vec![Command::RemoveNode { id: "l".into() }],
+        ] {
+            session.apply_commands(&commands).expect("remove");
+            let after = wires(&session);
+            assert!(after.len() < before.len(), "{commands:?}");
+            session.undo().expect("undo");
+            assert_eq!(wires(&session), before, "{commands:?}");
+            session.redo().expect("redo");
+            assert_eq!(wires(&session), after, "{commands:?}");
+            session.undo().expect("undo");
+        }
     }
 
     #[test]
@@ -2664,6 +3168,71 @@ mod transaction_tests {
     }
 
     #[test]
+    fn a_long_gesture_is_one_small_undo_step() {
+        let mut session = Session::new(document());
+        let note = CanvasNote::centred_at("n".into(), 0.0, 0.0);
+        session
+            .apply_commands(&[Command::AddNote { note: note.clone(), index: None }])
+            .expect("add");
+        let before = session.document().clone();
+        for step in 1..=300 {
+            let x = f64::from(step);
+            session
+                .apply_commands_scoped(
+                    &[
+                        Command::SetPosition { node: "a".into(), x, y: 0.0 },
+                        Command::SetNote { note: CanvasNote { x, ..note.clone() } },
+                    ],
+                    "root",
+                    Some("gesture:1"),
+                    Duration::MAX,
+                )
+                .expect("drag");
+            // The user stops moving for an hour without letting go.
+            let entry = session.undo.last_mut().expect("entry");
+            entry.coalesced_at -= Duration::from_secs(3600);
+        }
+        let after = session.document().clone();
+        let entry = session.undo.last().expect("entry");
+        assert_eq!(session.undo.len(), 2, "the add and the drag");
+        assert_eq!((entry.forward.len(), entry.inverse_groups.len()), (2, 2));
+
+        assert!(session.undo().expect("undo").expect("change").layout_only);
+        assert_eq!(session.document(), &before);
+        assert!(session.redo().expect("redo").expect("change").layout_only);
+        assert_eq!(session.document(), &after);
+    }
+
+    #[test]
+    fn definition_edits_merge_by_key_and_report_layout_only() {
+        let mut graph = GraphDocument::new("feature").root;
+        graph.id = "feature".into();
+        graph.name = "Feature".into();
+        graph.nodes = document().root.nodes;
+        let mut parent = GraphDocument::new("parent");
+        parent.definitions.push(graph);
+        let mut session = Session::new(parent);
+        let before = session.document().clone();
+        let mut edit = |command: Command, key: Option<&str>| {
+            session
+                .apply_definition_commands_scoped("feature", "view", &[command], key, Duration::MAX)
+                .expect("edit")
+        };
+        for x in [10.0, 20.0, 30.0] {
+            let moved = Command::SetPosition { node: "a".into(), x, y: 0.0 };
+            assert!(edit(moved, Some("gesture:1")).layout_only);
+        }
+        let value = Command::SetValue { node: "a".into(), field: "length".into(), value: json!(9) };
+        assert!(!edit(value, None).layout_only);
+
+        assert!(!session.undo().expect("undo").expect("change").layout_only);
+        assert_eq!(session.document().definition("feature").expect("graph").nodes[0].x, 30.0);
+        assert!(session.undo().expect("undo").expect("change").layout_only);
+        assert_eq!(session.document(), &before);
+        assert!(!session.has_undo());
+    }
+
+    #[test]
     fn redo_replays_the_forward_transaction() {
         let mut session = Session::new(document());
         session
@@ -2727,6 +3296,7 @@ mod transaction_tests {
                 connections: Vec::new(),
                 interface: GraphInterface::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -2797,6 +3367,7 @@ mod transaction_tests {
                 connections: Vec::new(),
                 interface: GraphInterface::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),

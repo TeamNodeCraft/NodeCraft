@@ -16,14 +16,15 @@ impl BuiltinNode for Combine {
     }
 
     fn evaluate(&self, _node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        let mut bodies = Vec::new();
-        let mut sketches = Vec::new();
+        let mut combined: Option<Part> = None;
         let mut first_error: Option<String> = None;
         for operand in ctx.input_parts("shape") {
             match operand {
                 Ok(part) => {
-                    bodies.extend(part.bodies.clone());
-                    sketches.extend(part.sketches.clone());
+                    combined = Some(match combined {
+                        Some(acc) => super::physics::merge_physics_parts(&acc, &part),
+                        None => (*part).clone(),
+                    });
                 }
                 // A failed import inside a Combine must not poison the other,
                 // successfully imported operands.
@@ -35,12 +36,18 @@ impl BuiltinNode for Combine {
         if let Some(error) = &first_error {
             ctx.record_error(format!("Combine has failed operands: {error}"));
         }
-        if bodies.is_empty() && sketches.is_empty() {
+        let Some(mut out) = combined else {
+            return Err(first_error
+                .map(|error| format!("Combine has failed operands: {error}"))
+                .unwrap_or_else(|| "Combine Part has no inputs".into()));
+        };
+        if out.bodies.is_empty() && out.sketches.is_empty() {
             return Err(first_error
                 .map(|error| format!("Combine has failed operands: {error}"))
                 .unwrap_or_else(|| "Combine Part has no inputs".into()));
         }
-        Ok(Part { bodies, sketches, datums: Vec::new() })
+        out.datums.clear();
+        Ok(out)
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

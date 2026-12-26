@@ -1,0 +1,13 @@
+[package]
+name = "nodecraft-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust rigid-body dynamics, articulated joints, kinematic collision sweeps, and MJCF/URDF robotics export built on rapier3d-f64"
+
+[dependencies]
+nodecraft-protocol = { path = "../nodecraft-protocol" }
+rapier3d-f64 = { version = "0.36.1", features = ["enhanced-determinism"] }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

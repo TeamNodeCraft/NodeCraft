@@ -929,40 +929,58 @@ mod tests {
         assert_eq!(part_body_layout(&document, "mirror"), Some(vec!["box".to_owned()]));
     }
 
-    /// Fillet follows its source layout until edges are selected, then the
-    /// blend is one new body. The rule lives on the node; this pins it through
-    /// the registry.
+    /// Fillet and Chamfer give one body per source body, in order, with or without selected
+    /// edges. The rule lives on the node; this pins it through the registry.
     #[test]
-    fn fillet_body_layout_is_the_source_until_edges_are_selected() {
-        assert!(nodecraft_engine::nodes::handles("fillet"));
-        let mut document = GraphDocument::new("fillet-layout");
-        document.nodes = vec![
-            node("box", "primitive", serde_json::json!({"primitiveType": "box"})),
-            node("fillet", "fillet", serde_json::json!({})),
-        ];
-        document.connections = vec![link("box", "fillet")];
-        assert_eq!(part_body_layout(&document, "fillet"), Some(vec!["box".to_owned()]));
+    fn edge_blend_body_layout_is_the_source_layout() {
+        for kind in ["fillet", "chamfer"] {
+            assert!(nodecraft_engine::nodes::handles(kind));
+            let mut document = GraphDocument::new("blend-layout");
+            document.nodes = vec![
+                node("box", "primitive", serde_json::json!({"primitiveType": "box"})),
+                node("post", "primitive", serde_json::json!({"primitiveType": "box"})),
+                node("part", "combine", serde_json::json!({})),
+                node("blend", kind, serde_json::json!({})),
+            ];
+            document.connections =
+                vec![link("box", "part"), link("post", "part"), link("part", "blend")];
+            let source = Some(vec!["box".to_owned(), "post".to_owned()]);
+            assert_eq!(part_body_layout(&document, "blend"), source, "{kind}");
 
-        document.nodes[1].values = serde_json::json!({"edges": [{"ordinal": 0}]});
-        assert_eq!(part_body_layout(&document, "fillet"), Some(vec!["fillet".to_owned()]));
+            document.nodes[3].values = serde_json::json!({"edges": [{"id": "body:1:edge:0"}]});
+            assert_eq!(part_body_layout(&document, "blend"), source, "{kind}");
+        }
     }
 
-    /// Chamfer follows its source layout until edges are selected, then the
-    /// bevel is one new body. The rule lives on the node; this pins it through
-    /// the registry.
+    /// A blend does not hide the merge above it: moving one operand of a union moves only part
+    /// of the blended body, so no whole-body preview may be offered.
     #[test]
-    fn chamfer_body_layout_is_the_source_until_edges_are_selected() {
-        assert!(nodecraft_engine::nodes::handles("chamfer"));
-        let mut document = GraphDocument::new("chamfer-layout");
-        document.nodes = vec![
-            node("box", "primitive", serde_json::json!({"primitiveType": "box"})),
-            node("chamfer", "chamfer", serde_json::json!({})),
-        ];
-        document.connections = vec![link("box", "chamfer")];
-        assert_eq!(part_body_layout(&document, "chamfer"), Some(vec!["box".to_owned()]));
-
-        document.nodes[1].values = serde_json::json!({"edges": [{"ordinal": 0}]});
-        assert_eq!(part_body_layout(&document, "chamfer"), Some(vec!["chamfer".to_owned()]));
+    fn an_edge_blend_keeps_the_unknown_layout_of_a_merged_source() {
+        for kind in ["fillet", "chamfer"] {
+            let mut document = GraphDocument::new("blend-of-union");
+            document.nodes = vec![
+                node("a", "primitive", serde_json::json!({"primitiveType": "box"})),
+                node("move", "translate", serde_json::json!({"x": 10.0})),
+                node("b", "primitive", serde_json::json!({"primitiveType": "box"})),
+                node("union", "boolean", serde_json::json!({"mode": "union"})),
+                node("blend", kind, serde_json::json!({"edges": [{"ordinal": 0}]})),
+            ];
+            let port = |from: &str, to: &str, input: &str| GraphConnection {
+                input: input.into(),
+                ..link(from, to)
+            };
+            document.connections = vec![
+                link("a", "move"),
+                port("move", "union", "a"),
+                port("b", "union", "b"),
+                link("union", "blend"),
+            ];
+            assert_eq!(
+                preview_body_scope(&document, "move", "blend"),
+                Some(PreviewBodyScope::Unknown),
+                "{kind}"
+            );
+        }
     }
 
     /// A multi-body shell keeps the source layout: one shelled body per input

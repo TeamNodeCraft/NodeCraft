@@ -12,19 +12,162 @@ use serde_json::Value;
 
 use super::{PRIMITIVE_TYPES, resolve_choice};
 
-/// The tool-dock category a node type is listed under.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One tool-dock button. A node's placement names exactly one section; which
+/// buttons the dock shows is decided by the active [`DockMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DockSection {
     Create,
-    Axis,
     Modify,
-    Boolean,
-    Pattern,
-    Organise,
-    Animate,
+    BooleanPattern,
+    Assemble,
+    Analyse,
+    Logic,
     Io,
-    Maths,
-    Scripts,
+    HolesRibs,
+    Curves,
+    Surfaces,
+    SurfaceEdit,
+    SheetWeld,
+    Hardware,
+    Drivers,
+    Animate,
+}
+
+impl DockSection {
+    /// Every section, shared ones first.
+    pub const ALL: [Self; 15] = [
+        Self::Create,
+        Self::Modify,
+        Self::BooleanPattern,
+        Self::Assemble,
+        Self::Analyse,
+        Self::Logic,
+        Self::Io,
+        Self::HolesRibs,
+        Self::Curves,
+        Self::Surfaces,
+        Self::SurfaceEdit,
+        Self::SheetWeld,
+        Self::Hardware,
+        Self::Drivers,
+        Self::Animate,
+    ];
+
+    /// Sections every mode shows, in the same leading slots, so these buttons
+    /// never move when the mode changes.
+    pub const SHARED: [Self; 7] = [
+        Self::Create,
+        Self::Modify,
+        Self::BooleanPattern,
+        Self::Assemble,
+        Self::Analyse,
+        Self::Logic,
+        Self::Io,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Create => "Create",
+            Self::Modify => "Modify",
+            Self::BooleanPattern => "Boolean & Pattern",
+            Self::Assemble => "Assemble",
+            Self::Analyse => "Analyse",
+            Self::Logic => "Logic",
+            Self::Io => "Input / Output",
+            Self::HolesRibs => "Holes & Ribs",
+            Self::Curves => "Curves",
+            Self::Surfaces => "Surfaces",
+            Self::SurfaceEdit => "Surface Edit",
+            Self::SheetWeld => "Sheet & Weld",
+            Self::Hardware => "Hardware & Gears",
+            Self::Drivers => "Drivers",
+            Self::Animate => "Animate",
+        }
+    }
+}
+
+/// The tool dock's working mode. Each mode is its own dock: the shared
+/// sections followed by the mode's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DockMode {
+    #[default]
+    Cad,
+    Surfacing,
+    Fabrication,
+    Motion,
+}
+
+impl DockMode {
+    pub const ALL: [Self; 4] = [Self::Cad, Self::Surfacing, Self::Fabrication, Self::Motion];
+
+    /// Stable key stored in the app settings.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Cad => "cad",
+            Self::Surfacing => "surfacing",
+            Self::Fabrication => "fabrication",
+            Self::Motion => "motion",
+        }
+    }
+
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+
+    /// Short uppercase label on the dock's mode badge.
+    #[must_use]
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Cad => "CAD",
+            Self::Surfacing => "SURF",
+            Self::Fabrication => "FAB",
+            Self::Motion => "MOT",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cad => "CAD",
+            Self::Surfacing => "Surfacing",
+            Self::Fabrication => "Fabrication",
+            Self::Motion => "Motion",
+        }
+    }
+
+    /// The sections this mode adds below the shared ones.
+    #[must_use]
+    pub const fn own_sections(self) -> &'static [DockSection] {
+        match self {
+            Self::Cad => &[DockSection::HolesRibs],
+            Self::Surfacing => {
+                &[DockSection::Curves, DockSection::Surfaces, DockSection::SurfaceEdit]
+            }
+            Self::Fabrication => {
+                &[DockSection::HolesRibs, DockSection::SheetWeld, DockSection::Hardware]
+            }
+            Self::Motion => &[DockSection::Drivers, DockSection::Animate],
+        }
+    }
+
+    /// Every section in dock order.
+    pub fn sections(self) -> impl Iterator<Item = DockSection> {
+        DockSection::SHARED.into_iter().chain(self.own_sections().iter().copied())
+    }
+
+    #[must_use]
+    pub fn shows(self, section: DockSection) -> bool {
+        self.sections().any(|candidate| candidate == section)
+    }
+
+    /// The first mode whose dock shows `section`.
+    #[must_use]
+    pub fn first_showing(section: DockSection) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.shows(section))
+    }
 }
 
 /// Where a node type's icon key comes from.
@@ -54,10 +197,14 @@ pub enum DescriptionKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DockPlacement {
     pub section: DockSection,
-    /// Group heading inside the section. Empty means "no heading".
+    /// Group inside the section's menu. A divider separates groups; the name is
+    /// not drawn.
     pub group: &'static str,
     /// Order inside the group. Lower values come first.
     pub order: u16,
+    /// Name of the submenu that holds this entry. `None` lists it directly in
+    /// the section's menu. Entries sharing a name share one submenu row.
+    pub submenu: Option<&'static str>,
     /// The entry owns a split submenu (the default Solid item).
     pub split: bool,
     /// Primitive selector for a primitive-family entry.
@@ -92,7 +239,8 @@ pub struct NodeMetadata {
     /// includes data inputs beyond [`crate::NodeDescriptor::inputs`] (or pure
     /// data nodes without a geometry descriptor).
     pub input_ports: Option<&'static [&'static str]>,
-    /// Optional explicit output port names.
+    /// Output port names, first the node's main output. `None` leaves them to the
+    /// node's descriptor or its values; readers go through [`output_ports`].
     pub output_ports: Option<&'static [&'static str]>,
 }
 
@@ -153,6 +301,15 @@ const fn with_ports(
     metadata
 }
 
+/// Output ports only, for a node whose inputs [`crate::descriptor`] (or its values) already names.
+const fn with_outputs(
+    mut metadata: NodeMetadata,
+    output_ports: &'static [&'static str],
+) -> NodeMetadata {
+    metadata.output_ports = Some(output_ports);
+    metadata
+}
+
 const fn with_section(mut metadata: NodeMetadata, section: &'static str) -> NodeMetadata {
     metadata.section = Some(section);
     metadata
@@ -189,7 +346,16 @@ const fn docked(
     split: bool,
     primitive: Option<&'static str>,
 ) -> NodeMetadata {
-    metadata.dock = Some(DockPlacement { section, group, order, split, primitive });
+    metadata.dock = Some(DockPlacement { section, group, order, submenu: None, split, primitive });
+    metadata
+}
+
+/// Move a docked entry into the named submenu of its section's menu.
+const fn in_submenu(mut metadata: NodeMetadata, submenu: &'static str) -> NodeMetadata {
+    if let Some(mut dock) = metadata.dock {
+        dock.submenu = Some(submenu);
+        metadata.dock = Some(dock);
+    }
     metadata
 }
 
@@ -210,8 +376,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             IconKind::Primitive,
         ),
         DockSection::Create,
-        "",
-        10,
+        "Solids",
+        0,
         true,
         Some("box"),
     ),
@@ -256,10 +422,10 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Axis",
             "Creates a parametric construction axis from world axes, two points, two planes, an edge, or a planar/curved face.",
         ),
-        DockSection::Axis,
-        "Axes",
-        10,
-        false,
+        DockSection::Create,
+        "Datums",
+        30,
+        true,
         None,
     ),
     docked(
@@ -270,10 +436,10 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Plane",
             "Creates a 3D reference plane (world XY/XZ/YZ, on a face, tangent to a curved face, midplane, or along a path). Move or rotate it with Transform.",
         ),
-        DockSection::Axis,
-        "Planes",
-        20,
-        false,
+        DockSection::Create,
+        "Datums",
+        31,
+        true,
         None,
     ),
     docked(
@@ -300,7 +466,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Modify,
         "",
-        5,
+        2,
         false,
         None,
     ),
@@ -312,9 +478,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Mirror",
             "Reflects the incoming shape across a world plane.",
         ),
-        DockSection::Pattern,
+        DockSection::BooleanPattern,
         "",
-        0,
+        2,
         false,
         None,
     ),
@@ -329,9 +495,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             ),
             "SHAPES",
         ),
-        DockSection::Organise,
-        "",
-        0,
+        DockSection::Assemble,
+        "Parts",
+        1,
         false,
         None,
     ),
@@ -352,7 +518,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             ),
             DescriptionKind::BooleanMode,
         ),
-        DockSection::Boolean,
+        DockSection::BooleanPattern,
         "",
         0,
         false,
@@ -366,7 +532,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Split",
             "Splits a solid by a plane or tool sheet, or imprints tool edges onto it.",
         ),
-        DockSection::Boolean,
+        DockSection::BooleanPattern,
         "",
         1,
         false,
@@ -401,7 +567,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Modify,
         "",
-        1,
+        6,
         false,
         None,
     ),
@@ -415,7 +581,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Modify,
         "",
-        2,
+        4,
         false,
         None,
     ),
@@ -429,7 +595,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Modify,
         "",
-        3,
+        7,
         false,
         None,
     ),
@@ -440,13 +606,13 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
                 "offsetfaces",
                 "Feature",
                 "Offset Faces",
-                "Moves the selected faces along their normals.",
+                "Moves the selected faces along their normals or in any direction.",
             ),
             "OFFSET",
         ),
         DockSection::Modify,
         "",
-        4,
+        9,
         false,
         None,
     ),
@@ -460,7 +626,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Modify,
         "",
-        6,
+        8,
         false,
         None,
     ),
@@ -472,9 +638,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Hole",
             "Drills a simple, counterbored, or countersunk hole.",
         ),
-        DockSection::Modify,
+        DockSection::HolesRibs,
         "",
-        7,
+        0,
         false,
         None,
     ),
@@ -486,9 +652,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Thicken",
             "Thickens a sheet into a solid or offsets its surface along face normals.",
         ),
-        DockSection::Modify,
+        DockSection::SurfaceEdit,
         "",
-        7,
+        6,
         false,
         None,
     ),
@@ -500,9 +666,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Sheet to Solid",
             "Sews open sheet bodies into a closed solid or thickens them.",
         ),
-        DockSection::Modify,
+        DockSection::SurfaceEdit,
         "",
-        8,
+        7,
         false,
         None,
     ),
@@ -513,12 +679,12 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
                 "extrude",
                 "Operation",
                 "Extrude",
-                "Extrudes a sketch profile by the given amount.",
+                "Extrudes a sketch or a picked face, as a new solid or to join or cut a part.",
             ),
             "EXTRUSION",
         ),
         DockSection::Create,
-        "Features",
+        "Build",
         20,
         false,
         None,
@@ -532,8 +698,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Revolves a sketch profile around an axis by the given angle.",
         ),
         DockSection::Create,
-        "Features",
-        23,
+        "Build",
+        21,
         false,
         None,
     ),
@@ -546,8 +712,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Sweeps a sketch profile along a path curve.",
         ),
         DockSection::Create,
-        "Features",
-        24,
+        "Build",
+        23,
         false,
         None,
     ),
@@ -560,23 +726,24 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Sweeps a solid or hollow circular pipe directly along any path curve (sketch, spline, or helix).",
         ),
         DockSection::Create,
-        "Features",
-        25,
+        "Build",
+        24,
         false,
         None,
     ),
     docked(
-        with_section(plain("loft", "loft", "Node", "Loft", ""), "VALUES"),
+        with_section(
+            plain(
+                "loft",
+                "loft",
+                "Node",
+                "Loft",
+                "Runs a solid or surface through two or more outlines or curves, along optional guide rails. Wire a point into top to end in a tip.",
+            ),
+            "VALUES",
+        ),
         DockSection::Create,
-        "Features",
-        21,
-        false,
-        None,
-    ),
-    docked(
-        with_section(plain("surfaceloft", "surfaceloft", "Node", "Surface Loft", ""), "VALUES"),
-        DockSection::Create,
-        "Features",
+        "Build",
         22,
         false,
         None,
@@ -589,9 +756,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Scatter",
             "Repeats a shape across a seeded area.",
         ),
-        DockSection::Pattern,
+        DockSection::BooleanPattern,
         "",
-        2,
+        7,
         false,
         None,
     ),
@@ -603,9 +770,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Circular Pattern",
             "Repeats a shape around an axis.",
         ),
-        DockSection::Pattern,
+        DockSection::BooleanPattern,
         "",
-        1,
+        4,
         false,
         None,
     ),
@@ -617,7 +784,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Linear Pattern",
             "Repeats a shape in a linear or 3D grid array.",
         ),
-        DockSection::Pattern,
+        DockSection::BooleanPattern,
         "",
         3,
         false,
@@ -631,90 +798,114 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Create,
         "Sketch",
-        0,
+        10,
         false,
         None,
     ),
-    docked(
-        plain("spline", "spline", "Curve", "Spline", ""),
-        DockSection::Create,
-        "Sketch",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "helix",
-            "helix",
-            "Curve",
-            "Helix",
-            "Creates a 3D helical or conical spiral curve path.",
+    in_submenu(
+        docked(
+            plain("spline", "spline", "Curve", "Spline", ""),
+            DockSection::Create,
+            "Sketch",
+            14,
+            false,
+            None,
         ),
-        DockSection::Create,
-        "Sketch",
-        2,
-        false,
-        None,
+        "Profiles & Curves",
     ),
-    docked(
-        with_ports(
+    in_submenu(
+        docked(
             plain(
-                "pattern2d",
-                "pattern2d",
-                "Sketch",
-                "Pattern 2D",
-                "Generates a 2D Voronoi, hex, triangular, square, or radial cellular sketch clipped to an arbitrary boundary profile (with holes).",
+                "helix",
+                "helix",
+                "Curve",
+                "Helix",
+                "Creates a 3D helical or conical spiral curve path.",
             ),
-            &["boundary", "plane", "points", "count", "radius", "inset", "cornerRadius", "seed"],
-            &["sketch"],
+            DockSection::Create,
+            "Sketch",
+            15,
+            false,
+            None,
         ),
-        DockSection::Create,
-        "Sketch",
-        3,
-        false,
-        None,
+        "Profiles & Curves",
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "pattern2d",
+                    "pattern2d",
+                    "Sketch",
+                    "Pattern 2D",
+                    "Generates a 2D Voronoi, hex, triangular, square, or radial cellular sketch clipped to an arbitrary boundary profile (with holes).",
+                ),
+                &[
+                    "boundary",
+                    "plane",
+                    "points",
+                    "count",
+                    "radius",
+                    "inset",
+                    "cornerRadius",
+                    "seed",
+                ],
+                &["sketch"],
+            ),
+            DockSection::Create,
+            "Sketch",
+            12,
+            false,
+            None,
+        ),
+        "Profiles & Curves",
     ),
     with_ports(
         plain("voronoi", "pattern2d", "Sketch", "Pattern 2D", "Legacy alias for Pattern 2D."),
         &["boundary", "plane", "points", "count", "radius", "inset", "cornerRadius", "seed"],
         &["sketch"],
     ),
-    docked(
-        with_ports(
-            plain(
-                "profile2d",
-                "profile2d",
-                "Sketch",
-                "Profile 2D",
-                "Parametric 2D sketch primitives (rectangle, circle/ring, slot/stadium, tapered link, polygon) with optional inner holes.",
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "profile2d",
+                    "profile2d",
+                    "Sketch",
+                    "Profile 2D",
+                    "Parametric 2D sketch primitives (rectangle, circle/ring, slot/stadium, tapered link, polygon) with optional inner holes.",
+                ),
+                &["plane", "width", "height", "radius", "radiusB", "innerRadius", "cornerRadius"],
+                &["sketch"],
             ),
-            &["plane", "width", "height", "radius", "radiusB", "innerRadius", "cornerRadius"],
-            &["sketch"],
+            DockSection::Create,
+            "Sketch",
+            11,
+            false,
+            None,
         ),
-        DockSection::Create,
-        "Sketch",
-        2,
-        false,
-        None,
+        "Profiles & Curves",
     ),
-    docked(
-        with_ports(
-            plain(
-                "offsetcurve",
-                "offsetcurve",
-                "Sketch",
-                "Offset Curve",
-                "Offsets closed 2D sketch loops inward or outward and optionally rounds polygon corners.",
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "offsetcurve",
+                    "offsetcurve",
+                    "Sketch",
+                    "Offset Curve",
+                    "Offsets closed 2D sketch loops inward or outward and optionally rounds polygon corners.",
+                ),
+                &["profile", "distance", "cornerRadius"],
+                &["sketch"],
             ),
-            &["profile", "distance", "cornerRadius"],
-            &["sketch"],
+            DockSection::Create,
+            "Sketch",
+            13,
+            false,
+            None,
         ),
-        DockSection::Create,
-        "Sketch",
-        4,
-        false,
-        None,
+        "Profiles & Curves",
     ),
     docked(
         with_ports(
@@ -728,9 +919,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "pos"],
             &["shape", "pos", "x", "y", "z"],
         ),
-        DockSection::Axis,
-        "Points",
-        30,
+        DockSection::Create,
+        "Datums",
+        32,
         false,
         None,
     ),
@@ -746,9 +937,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "pos", "rot"],
             &["plane"],
         ),
-        DockSection::Axis,
-        "Frames",
-        40,
+        DockSection::Create,
+        "Datums",
+        33,
         false,
         None,
     ),
@@ -770,59 +961,68 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         false,
         None,
     ),
-    docked(
-        with_ports(
-            plain(
-                "selectbody",
-                "selectbody",
-                "Modify",
-                "Select Body",
-                "Extracts one or more bodies from a multi-body part by index, name, size, or elevation.",
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "selectbody",
+                    "selectbody",
+                    "Modify",
+                    "Select Body",
+                    "Extracts one or more bodies from a multi-body part by index, name, size, or elevation.",
+                ),
+                &["shape", "index"],
+                &["shape"],
             ),
-            &["shape", "index"],
-            &["shape"],
+            DockSection::Modify,
+            "",
+            20,
+            false,
+            None,
         ),
-        DockSection::Modify,
         "Select",
-        1,
-        false,
-        None,
     ),
-    docked(
-        with_ports(
-            plain(
-                "selectfaces",
-                "selectfaces",
-                "Modify",
-                "Select Faces",
-                "Parametrically queries faces by normal, surface kind, area, or elevation for downstream features.",
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "selectfaces",
+                    "selectfaces",
+                    "Modify",
+                    "Select Faces",
+                    "Parametrically queries faces by normal, surface kind, area, or elevation for downstream features.",
+                ),
+                &["shape", "tolerance"],
+                &["shape", "faces", "count"],
             ),
-            &["shape", "tolerance"],
-            &["shape"],
+            DockSection::Modify,
+            "",
+            21,
+            false,
+            None,
         ),
-        DockSection::Modify,
         "Select",
-        2,
-        false,
-        None,
     ),
-    docked(
-        with_ports(
-            plain(
-                "selectedges",
-                "selectedges",
-                "Modify",
-                "Select Edges",
-                "Parametrically queries edges by convexity, orientation, radius range, or elevation for fillets and chamfers.",
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "selectedges",
+                    "selectedges",
+                    "Modify",
+                    "Select Edges",
+                    "Parametrically queries edges by convexity, orientation, radius range, or elevation for fillets and chamfers.",
+                ),
+                &["shape", "minRadius", "maxRadius"],
+                &["shape", "edges", "count"],
             ),
-            &["shape", "minRadius", "maxRadius"],
-            &["shape"],
+            DockSection::Modify,
+            "",
+            22,
+            false,
+            None,
         ),
-        DockSection::Modify,
         "Select",
-        3,
-        false,
-        None,
     ),
     docked(
         with_ports(
@@ -836,9 +1036,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "quantity"],
             &["shape"],
         ),
-        DockSection::Organise,
-        "Assembly",
-        1,
+        DockSection::Assemble,
+        "Parts",
+        0,
         false,
         None,
     ),
@@ -854,9 +1054,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["parent", "child", "parentFrame", "childFrame", "angle", "travel"],
             &["shape"],
         ),
-        DockSection::Organise,
-        "Assembly",
-        2,
+        DockSection::Assemble,
+        "Joints",
+        10,
         false,
         None,
     ),
@@ -872,12 +1072,12 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "density"],
             &[
                 "shape", "mass", "volume", "area", "sizeX", "sizeY", "sizeZ", "minZ", "maxZ",
-                "comX", "comY", "comZ",
+                "comX", "comY", "comZ", "bbox", "com",
             ],
         ),
-        DockSection::Organise,
-        "Inspect",
-        1,
+        DockSection::Analyse,
+        "",
+        0,
         false,
         None,
     ),
@@ -891,11 +1091,11 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
                 "Detects solid overlaps and checks minimum clearance between parts, reporting collisions and pass/fail data.",
             ),
             &["a", "b", "minClearance"],
-            &["shape", "collisions", "minDistance", "passed"],
+            &["shape", "collisions", "minDistance", "passed", "interfering"],
         ),
-        DockSection::Organise,
-        "Inspect",
-        2,
+        DockSection::Analyse,
+        "",
+        1,
         false,
         None,
     ),
@@ -911,9 +1111,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "minToolRadius", "minWall", "maxDepthRatio"],
             &["shape", "issues", "passed"],
         ),
-        DockSection::Organise,
-        "Inspect",
-        3,
+        DockSection::Analyse,
+        "",
+        2,
         false,
         None,
     ),
@@ -929,9 +1129,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "path", "count", "start", "end"],
             &["shape"],
         ),
-        DockSection::Pattern,
+        DockSection::BooleanPattern,
         "",
-        4,
+        5,
         false,
         None,
     ),
@@ -947,9 +1147,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "points", "z"],
             &["shape"],
         ),
-        DockSection::Pattern,
+        DockSection::BooleanPattern,
         "",
-        5,
+        6,
         false,
         None,
     ),
@@ -967,7 +1167,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Modify,
         "",
-        9,
+        10,
         false,
         None,
     ),
@@ -983,27 +1183,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["frame", "length"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Manufacture",
-        30,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "pocket",
-                "pocket",
-                "Feature",
-                "CNC Pocket",
-                "Cuts a weight-relief pocket from a 2D profile with wall inset and machinable tool corner radius.",
-            ),
-            &["shape", "profile", "depth", "wall", "cornerRadius"],
-            &["shape"],
-        ),
-        DockSection::Modify,
+        DockSection::Hardware,
         "",
-        10,
+        0,
         false,
         None,
     ),
@@ -1019,9 +1201,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "profile", "thickness", "height"],
             &["shape"],
         ),
-        DockSection::Modify,
+        DockSection::HolesRibs,
         "",
-        11,
+        2,
         false,
         None,
     ),
@@ -1037,9 +1219,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "frame", "diameter", "innerDiameter", "height", "x", "y", "z", "gussets"],
             &["shape"],
         ),
-        DockSection::Modify,
+        DockSection::HolesRibs,
         "",
-        12,
+        3,
         false,
         None,
     ),
@@ -1057,7 +1239,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         ),
         DockSection::Modify,
         "",
-        13,
+        3,
         false,
         None,
     ),
@@ -1073,9 +1255,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "mate", "toolRadius", "depth", "fingerCount", "tabWidth"],
             &["shape"],
         ),
-        DockSection::Modify,
+        DockSection::SheetWeld,
         "",
-        14,
+        4,
         false,
         None,
     ),
@@ -1091,9 +1273,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "leg1", "leg2", "crown"],
             &["shape"],
         ),
-        DockSection::Modify,
+        DockSection::SheetWeld,
         "",
-        15,
+        2,
         false,
         None,
     ),
@@ -1118,9 +1300,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             ],
             &["shape", "flat", "bendAllowance"],
         ),
-        DockSection::Create,
-        "Manufacture",
-        31,
+        DockSection::SheetWeld,
+        "",
+        0,
         false,
         None,
     ),
@@ -1136,9 +1318,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["path", "outerDiameter", "wallThickness", "minBendRadius"],
             &["shape", "cutLength", "bends"],
         ),
-        DockSection::Create,
-        "Manufacture",
-        32,
+        DockSection::SheetWeld,
+        "",
+        1,
         false,
         None,
     ),
@@ -1154,9 +1336,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["path", "diameter", "minBendRadius", "slackPercent"],
             &["shape", "wireLength", "valid"],
         ),
-        DockSection::Create,
-        "Manufacture",
-        33,
+        DockSection::SheetWeld,
+        "",
+        3,
         false,
         None,
     ),
@@ -1172,9 +1354,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["frame", "teeth", "module", "thickness", "boreDiameter"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Manufacture",
-        34,
+        DockSection::Hardware,
+        "",
+        1,
         false,
         None,
     ),
@@ -1190,9 +1372,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["curve", "shape", "samples"],
             &["sketch"],
         ),
-        DockSection::Create,
-        "Sketch",
-        5,
+        DockSection::Curves,
+        "",
+        0,
         false,
         None,
     ),
@@ -1203,14 +1385,14 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
                 "patch",
                 "Surface",
                 "Boundary Patch",
-                "Caps a closed 2D profile with a planar or domed boundary patch, optionally thickened to a solid.",
+                "Fills a closed curve, or every open rim of a surface, with a flat, domed or smooth patch, optionally thickened to a solid.",
             ),
             &["profile", "bulge", "thickness"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Surface",
-        1,
+        DockSection::Surfaces,
+        "",
+        0,
         false,
         None,
     ),
@@ -1218,7 +1400,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         with_ports(
             plain(
                 "parametric_surface",
-                "surfaceloft",
+                "surface",
                 "Surface",
                 "Parametric Surface",
                 "Generates an exact NURBS surface from a preset, custom UV equations X/Y/Z(u, v), or a 3D control-point grid.",
@@ -1226,8 +1408,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["amplitude", "width", "depth", "thickness"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Surface",
+        DockSection::Surfaces,
+        "",
         2,
         false,
         None,
@@ -1236,7 +1418,7 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
         with_ports(
             plain(
                 "network_surface",
-                "surfaceloft",
+                "surface",
                 "Surface",
                 "Network / Coons Surface",
                 "Interpolates an exact NURBS surface across U and V boundary/interior curves (Coons patch or Gordon network).",
@@ -1244,9 +1426,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["u_curves", "v_curves", "thickness"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Surface",
-        3,
+        DockSection::Surfaces,
+        "",
+        1,
         false,
         None,
     ),
@@ -1262,8 +1444,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["profile", "distance"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Surface",
+        DockSection::Surfaces,
+        "",
         4,
         false,
         None,
@@ -1280,8 +1462,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["profile", "axis", "angle"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Surface",
+        DockSection::Surfaces,
+        "",
         5,
         false,
         None,
@@ -1298,8 +1480,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["profile", "path", "twist", "scale"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Surface",
+        DockSection::Surfaces,
+        "",
         6,
         false,
         None,
@@ -1316,9 +1498,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "tool"],
             &["shape"],
         ),
-        DockSection::Modify,
-        "Surface",
-        1,
+        DockSection::SurfaceEdit,
+        "",
+        0,
         false,
         None,
     ),
@@ -1329,14 +1511,14 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
                 "patch",
                 "Surface",
                 "Untrim Surface",
-                "Recovers the full natural untrimmed NURBS surface domain of selected faces.",
+                "Copies the selected faces as surfaces: the whole surface under each, its outline, or its outline and holes.",
             ),
             &["shape"],
             &["shape"],
         ),
-        DockSection::Modify,
-        "Surface",
-        2,
+        DockSection::SurfaceEdit,
+        "",
+        1,
         false,
         None,
     ),
@@ -1352,9 +1534,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "distance"],
             &["shape"],
         ),
-        DockSection::Modify,
-        "Surface",
-        3,
+        DockSection::SurfaceEdit,
+        "",
+        2,
         false,
         None,
     ),
@@ -1370,9 +1552,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape"],
             &["shape"],
         ),
-        DockSection::Modify,
-        "Surface",
-        4,
+        DockSection::SurfaceEdit,
+        "",
+        3,
         false,
         None,
     ),
@@ -1388,9 +1570,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "surface"],
             &["shape"],
         ),
-        DockSection::Modify,
-        "Surface",
-        5,
+        DockSection::SurfaceEdit,
+        "",
+        4,
         false,
         None,
     ),
@@ -1407,8 +1589,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape"],
         ),
         DockSection::Modify,
-        "Edge",
-        4,
+        "",
+        5,
         false,
         None,
     ),
@@ -1419,14 +1601,14 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
                 "projectcurve",
                 "Curve",
                 "Intersection Curve",
-                "Computes exact 3D intersection curves where two bodies or surfaces meet.",
+                "Finds the exact curves where two bodies meet, or the outline where a plane cuts a body.",
             ),
             &["a", "b"],
             &["sketch"],
         ),
-        DockSection::Create,
-        "Sketch",
-        6,
+        DockSection::Curves,
+        "",
+        1,
         false,
         None,
     ),
@@ -1442,9 +1624,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "param"],
             &["sketch"],
         ),
-        DockSection::Create,
-        "Sketch",
-        7,
+        DockSection::Curves,
+        "",
+        2,
         false,
         None,
     ),
@@ -1460,9 +1642,45 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["a", "b", "tension"],
             &["sketch"],
         ),
-        DockSection::Create,
-        "Sketch",
-        8,
+        DockSection::Curves,
+        "",
+        3,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "join_curves",
+                "joincurves",
+                "Curve",
+                "Join Curves",
+                "Joins touching curves into one path, or into an outline when they close.",
+            ),
+            &["curves", "gap"],
+            &["sketch"],
+        ),
+        DockSection::Curves,
+        "",
+        4,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "blend_surface",
+                "blendsurface",
+                "Surface",
+                "Blend Surface",
+                "Bridges the edges of two surfaces or solids with a smooth surface.",
+            ),
+            &["a", "b", "tension"],
+            &["shape"],
+        ),
+        DockSection::Surfaces,
+        "",
+        7,
         false,
         None,
     ),
@@ -1479,8 +1697,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape"],
         ),
         DockSection::Create,
-        "Features",
-        27,
+        "Solids",
+        1,
         false,
         None,
     ),
@@ -1496,9 +1714,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "profile", "depth"],
             &["shape"],
         ),
-        DockSection::Modify,
-        "Surface",
-        6,
+        DockSection::SurfaceEdit,
+        "",
+        5,
         false,
         None,
     ),
@@ -1514,9 +1732,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape", "diameter", "pitch", "length"],
             &["shape"],
         ),
-        DockSection::Create,
-        "Features",
-        28,
+        DockSection::HolesRibs,
+        "",
+        4,
         false,
         None,
     ),
@@ -1571,20 +1789,24 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             ],
             &["j1", "j2", "j3", "j4", "j5", "j6", "reachable", "error"],
         ),
-        DockSection::Organise,
-        "Assembly",
-        5,
+        DockSection::Assemble,
+        "Joints",
+        11,
         false,
         None,
     ),
     docked(
         with_section(
-            plain(
-                "exporter",
-                "export",
-                "Output",
-                "Export STEP",
-                "Writes the connected shape to a STEP file on disk.",
+            with_ports(
+                plain(
+                    "exporter",
+                    "export",
+                    "Output",
+                    "Export STEP",
+                    "Writes the connected shape to a STEP file on disk.",
+                ),
+                &["shape"],
+                &[],
             ),
             "OUTPUT FILE",
         ),
@@ -1610,9 +1832,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
     ),
     docked(
         plain("graph", "graph", "Graph", "Graph", ""),
-        DockSection::Organise,
-        "",
-        1,
+        DockSection::Logic,
+        "Graph",
+        30,
         false,
         None,
     ),
@@ -1640,9 +1862,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &[],
             &["time", "phase", "frame"],
         ),
-        DockSection::Animate,
-        "Drivers",
-        1,
+        DockSection::Drivers,
+        "",
+        0,
         false,
         None,
     ),
@@ -1658,9 +1880,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["time"],
             &["value"],
         ),
-        DockSection::Animate,
-        "Drivers",
-        2,
+        DockSection::Drivers,
+        "",
+        1,
         false,
         None,
     ),
@@ -1676,9 +1898,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["time"],
             &["value"],
         ),
-        DockSection::Animate,
-        "Drivers",
-        3,
+        DockSection::Drivers,
+        "",
+        2,
         false,
         None,
     ),
@@ -1695,8 +1917,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape"],
         ),
         DockSection::Animate,
-        "Scene Graph",
-        1,
+        "",
+        0,
         false,
         None,
     ),
@@ -1713,8 +1935,132 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["shape"],
         ),
         DockSection::Animate,
-        "Scene Graph",
-        2,
+        "",
+        1,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "rigidbody",
+            "box",
+            "Physics",
+            "Rigid Body",
+            "Marks the incoming Part as a rigid body (dynamic, fixed, or kinematic) with density, friction, and collider shape.",
+        ),
+        DockSection::Animate,
+        "Physics",
+        10,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "physics",
+            "physics",
+            "Physics",
+            "Physics",
+            "Configures gravity, ground plane, and solver substeps for live Rapier simulation and kinematic collision sweeps.",
+        ),
+        DockSection::Animate,
+        "Physics",
+        20,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "simcheck",
+            "clearance",
+            "Physics",
+            "Track / Sim Check",
+            "Tracks a dynamic body across a physics run, draws its 3D motion trail, and checks whether it lands within tolerance of a target.",
+        ),
+        DockSection::Animate,
+        "Physics",
+        30,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "motionplan",
+                "keyframe",
+                "Physics",
+                "Motion Plan",
+                "Collision-free RRT-Connect and physics-optimized (CEM) motion planner that outputs dynamic joint trajectory channels.",
+            ),
+            &["time", "scene"],
+            &["j1", "j2", "j3", "j4", "j5", "j6"],
+        ),
+        DockSection::Animate,
+        "Physics",
+        40,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "optical_material",
+            "look",
+            "Optics",
+            "Optical Material",
+            "Assigns glass/mirror/diffuser optical properties (IOR, Abbe dispersion, absorption, roughness) while passing the cached B-Rep through.",
+        ),
+        DockSection::Analyse,
+        "Optics",
+        10,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "light_source",
+                "point",
+                "Optics",
+                "Light Source",
+                "Emits collimated, point, cone, or slit spectral ray bundles (Mono, RGB, or full 400-680 nm spectrum) into an optical simulation.",
+            ),
+            &["frame"],
+            &["shape"],
+        ),
+        DockSection::Analyse,
+        "Optics",
+        20,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "optical_screen",
+                "plane",
+                "Optics",
+                "Optical Screen",
+                "Virtual optical sensor and lumia projection screen that captures GPU caustic irradiance maps and spot diagrams.",
+            ),
+            &["frame"],
+            &["shape"],
+        ),
+        DockSection::Analyse,
+        "Optics",
+        30,
+        false,
+        None,
+    ),
+    docked(
+        plain(
+            "optical_sim",
+            "clearance",
+            "Optics",
+            "Optical Sim",
+            "Runs Rust + WGSL GPU spectral ray tracing over the mesh sidecar (Snell, Fresnel, TIR, dispersion) while passing exact B-Reps downstream.",
+        ),
+        DockSection::Analyse,
+        "Optics",
+        40,
         false,
         None,
     ),
@@ -1726,8 +2072,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Look",
             "Applies a colour to every body in the incoming Part. The geometry is unchanged.",
         ),
-        DockSection::Organise,
-        "",
+        DockSection::Assemble,
+        "Parts",
         2,
         false,
         None,
@@ -1740,9 +2086,27 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Frame",
             "Wraps nodes inside a named, coloured visual frame on the canvas.",
         ),
-        DockSection::Organise,
-        "",
-        3,
+        DockSection::Logic,
+        "Graph",
+        31,
+        false,
+        None,
+    ),
+    docked(
+        with_ports(
+            plain(
+                "note",
+                "note",
+                "Organise",
+                "Note",
+                "A markdown note card on the canvas, for writing down how and why a graph was built. It never affects the result.",
+            ),
+            &[],
+            &[],
+        ),
+        DockSection::Logic,
+        "Graph",
+        32,
         false,
         None,
     ),
@@ -1754,8 +2118,8 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             "Parameters",
             "Named key/value parameters (numbers, XY/XYZ/XYZW vectors, bools, text, lists) or loaded JSON config with one orange output port per key.",
         ),
-        DockSection::Maths,
-        "Parameters",
+        DockSection::Logic,
+        "Values",
         0,
         false,
         None,
@@ -1772,9 +2136,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["a", "b", "x", "y", "z", "w", "angle", "t"],
             &["vec", "x", "y", "z", "w"],
         ),
-        DockSection::Maths,
-        "Maths",
-        1,
+        DockSection::Logic,
+        "Values",
+        11,
         false,
         None,
     ),
@@ -1790,139 +2154,194 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             &["value"],
             &["value"],
         ),
-        DockSection::Maths,
-        "Maths",
-        2,
+        DockSection::Logic,
+        "Values",
+        12,
         false,
         None,
     ),
-    docked(
-        plain(
-            "valuelist",
-            "valuelist",
-            "Data",
-            "Value List",
-            "Holds an editable list or JSON array, or relays and previews an upstream list live.",
-        ),
-        DockSection::Maths,
-        "List",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "range",
-            "range",
-            "Data",
-            "Range",
-            "Generates a numeric list by count (linspace), step increment, or seeded random.",
-        ),
-        DockSection::Maths,
-        "List",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "listop",
-            "listtransform",
-            "Data",
-            "List Transform",
-            "Unary list transforms and reductions (reverse, flatten, graft, transpose, sort, unique, stats).",
-        ),
-        DockSection::Maths,
-        "List",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "liststep",
-            "liststep",
-            "Data",
-            "List Step",
-            "Single-parameter list operations (get item, shift, chunk, repeat, cull Nth, take, drop).",
-        ),
-        DockSection::Maths,
-        "List",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "listslice",
-            "listslice",
-            "Data",
-            "List Slice",
-            "Extracts a sub-list by start + count or start + end.",
-        ),
-        DockSection::Maths,
-        "List",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "listcombine",
-            "listcombine",
-            "Data",
-            "List Combine",
-            "Combines two lists via join, zip, weave, or boolean mask filter.",
-        ),
-        DockSection::Maths,
-        "List",
-        5,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "listdispatch",
-            "listdispatch",
-            "Data",
-            "List Dispatch",
-            "Splits one list into two outputs (A and B) by boolean mask or split index.",
-        ),
-        DockSection::Maths,
-        "List",
-        6,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "populate",
-                "populate",
-                "Data",
-                "Populate",
-                "Generates a deterministic 2D list of [x, y] points inside any wired boundary sketch (or fallback circle).",
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "valuelist",
+                    "valuelist",
+                    "Data",
+                    "Value List",
+                    "Holds an editable list or JSON array, or relays and previews an upstream list live.",
+                ),
+                &["list"],
+                &["list"],
             ),
-            &["boundary", "count", "radius", "seed"],
-            &["points"],
+            DockSection::Logic,
+            "Values",
+            20,
+            false,
+            None,
         ),
-        DockSection::Maths,
         "List",
-        7,
-        false,
-        None,
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "range",
+                    "range",
+                    "Data",
+                    "Range",
+                    "Generates a numeric list by count (linspace), step increment, or seeded random.",
+                ),
+                &["start", "end", "n", "seed"],
+                &["list"],
+            ),
+            DockSection::Logic,
+            "Values",
+            21,
+            false,
+            None,
+        ),
+        "List",
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "listop",
+                    "listtransform",
+                    "Data",
+                    "List Transform",
+                    "Unary list transforms and reductions (reverse, flatten, graft, transpose, sort, unique, stats).",
+                ),
+                &["list"],
+                &["list"],
+            ),
+            DockSection::Logic,
+            "Values",
+            22,
+            false,
+            None,
+        ),
+        "List",
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "liststep",
+                    "liststep",
+                    "Data",
+                    "List Step",
+                    "Single-parameter list operations (get item, shift, chunk, repeat, cull Nth, take, drop).",
+                ),
+                &["list", "n"],
+                &["list"],
+            ),
+            DockSection::Logic,
+            "Values",
+            23,
+            false,
+            None,
+        ),
+        "List",
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "listslice",
+                    "listslice",
+                    "Data",
+                    "List Slice",
+                    "Extracts a sub-list by start + count or start + end.",
+                ),
+                &["list", "start", "end"],
+                &["list"],
+            ),
+            DockSection::Logic,
+            "Values",
+            24,
+            false,
+            None,
+        ),
+        "List",
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "listcombine",
+                    "listcombine",
+                    "Data",
+                    "List Combine",
+                    "Combines two lists via join, zip, weave, or boolean mask filter.",
+                ),
+                &["a", "b"],
+                &["list"],
+            ),
+            DockSection::Logic,
+            "Values",
+            25,
+            false,
+            None,
+        ),
+        "List",
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "listdispatch",
+                    "listdispatch",
+                    "Data",
+                    "List Dispatch",
+                    "Splits one list into two outputs (A and B) by boolean mask or split index.",
+                ),
+                &["list", "key"],
+                &["a", "b"],
+            ),
+            DockSection::Logic,
+            "Values",
+            26,
+            false,
+            None,
+        ),
+        "List",
+    ),
+    in_submenu(
+        docked(
+            with_ports(
+                plain(
+                    "populate",
+                    "populate",
+                    "Data",
+                    "Populate",
+                    "Generates a deterministic 2D list of [x, y] points inside any wired boundary sketch (or fallback circle).",
+                ),
+                &["boundary", "count", "radius", "seed"],
+                &["points"],
+            ),
+            DockSection::Logic,
+            "Values",
+            27,
+            false,
+            None,
+        ),
+        "List",
     ),
     docked(
-        plain(
-            "math",
-            "maths",
-            "Maths",
-            "Math",
-            "Evaluates a formula over wired numbers or nested lists.",
+        with_outputs(
+            plain(
+                "math",
+                "maths",
+                "Maths",
+                "Math",
+                "Evaluates a formula over wired numbers or nested lists.",
+            ),
+            &["value"],
         ),
-        DockSection::Maths,
-        "Maths",
-        0,
+        DockSection::Logic,
+        "Values",
+        10,
         false,
         None,
     ),
@@ -1937,9 +2356,9 @@ pub const NODE_METADATA: &[NodeMetadata] = &[
             ),
             "New Script",
         ),
-        DockSection::Scripts,
-        "",
-        0,
+        DockSection::Logic,
+        "Graph",
+        40,
         false,
         None,
     ),
@@ -2001,6 +2420,63 @@ pub fn metadata(node_type: &str) -> Option<&'static NodeMetadata> {
 /// Every metadata row.
 pub fn metadata_rows() -> impl Iterator<Item = &'static NodeMetadata> {
     NODE_METADATA.iter()
+}
+
+/// What a wire from an output port carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputPortKind {
+    /// The node's Part, sketch or datum.
+    Geometry,
+    /// A face or edge query, read by the `faces`/`edges` input of a feature.
+    Selection,
+    /// Numbers, points, text or lists. It can drive any field and any data node.
+    Data,
+}
+
+/// The output ports of `node_type`, in card order: the one port table for every
+/// node whose ports do not depend on its values.
+///
+/// `None` for the nodes whose ports are stored in the document (`parameters`,
+/// `script`, `group`, `graph` and the group markers) and for an unknown type.
+#[must_use]
+pub fn output_ports(node_type: &str) -> Option<&'static [&'static str]> {
+    if matches!(
+        node_type,
+        "parameters"
+            | "script"
+            | "keyframe"
+            | "motionplan"
+            | "group"
+            | "graph"
+            | "groupinput"
+            | "groupoutput"
+    ) {
+        return None;
+    }
+    let row = metadata(node_type)?;
+    Some(row.output_ports.unwrap_or_else(|| {
+        match crate::descriptor(node_type).map(|descriptor| descriptor.output) {
+            Some(crate::ValueKind::Sketch) => &["sketch"],
+            Some(crate::ValueKind::Plane) => &["plane"],
+            Some(crate::ValueKind::Axis) => &["axis"],
+            _ => &["shape"],
+        }
+    }))
+}
+
+/// What the output `port` of `node_type` carries, or `None` when that node type
+/// has no such port (or its ports are stored in the document).
+#[must_use]
+pub fn output_port_kind(node_type: &str, port: &str) -> Option<OutputPortKind> {
+    if !output_ports(node_type)?.contains(&port) {
+        return None;
+    }
+    Some(match port {
+        _ if crate::is_data_node(node_type) => OutputPortKind::Data,
+        "shape" | "sketch" | "plane" | "axis" | "flat" => OutputPortKind::Geometry,
+        "faces" | "edges" => OutputPortKind::Selection,
+        _ => OutputPortKind::Data,
+    })
 }
 
 /// The primitive-kind metadata for a `primitiveType` selector.
@@ -2128,9 +2604,100 @@ pub fn description(node_type: &str, values: &Value) -> Option<String> {
     }
 }
 
+/// Accent palette hint for an on-card pill badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardBadgeAccent {
+    /// Warm data-flow accent (orange) for data / math / conversion nodes.
+    Data,
+    /// Primary geometry accent (blue) for modeling nodes.
+    Geometry,
+}
+
+/// Optional on-card pill badge declared by a node's contract (for example
+/// `convert` showing its active swizzle `.XZY` and output type `XYZ`).
+///
+/// The canvas renders any `CardBadge` generically without branching on node
+/// types, so each node's contract owns what appears on its tile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardBadge {
+    pub primary: String,
+    pub secondary: Option<String>,
+    pub accent: CardBadgeAccent,
+}
+
+/// Resolve the optional on-card pill badge for `node_type` and its current
+/// `values`, or `None` when the node should show its standard center icon.
+#[must_use]
+pub fn card_badge(node_type: &str, values: &Value) -> Option<CardBadge> {
+    match node_type {
+        "convert" => {
+            let raw_swizzle = crate::resolve_text("convert", values, "swizzle")
+                .unwrap_or(std::borrow::Cow::Borrowed("x"));
+            let trimmed = raw_swizzle.trim().trim_start_matches('.');
+            let primary = if trimmed.is_empty() {
+                ".X".to_owned()
+            } else {
+                format!(".{}", trimmed.to_ascii_uppercase())
+            };
+            let target =
+                match resolve_choice("convert", values, "targetType").as_deref().unwrap_or("float")
+                {
+                    "int" => "INT",
+                    "xy" => "XY",
+                    "xyz" => "XYZ",
+                    "xyzw" => "XYZW",
+                    _ => "FLOAT",
+                };
+            Some(CardBadge {
+                primary,
+                secondary: Some(target.to_owned()),
+                accent: CardBadgeAccent::Data,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn convert_card_badge_formats_swizzle_and_target_type() {
+        assert_eq!(
+            card_badge("convert", &serde_json::json!({})),
+            Some(CardBadge {
+                primary: ".X".to_owned(),
+                secondary: Some("FLOAT".to_owned()),
+                accent: CardBadgeAccent::Data,
+            })
+        );
+        assert_eq!(
+            card_badge("convert", &serde_json::json!({"targetType": "xyz", "swizzle": "xzy"})),
+            Some(CardBadge {
+                primary: ".XZY".to_owned(),
+                secondary: Some("XYZ".to_owned()),
+                accent: CardBadgeAccent::Data,
+            })
+        );
+        assert_eq!(
+            card_badge("convert", &serde_json::json!({"targetType": "float", "swizzle": ".len"})),
+            Some(CardBadge {
+                primary: ".LEN".to_owned(),
+                secondary: Some("FLOAT".to_owned()),
+                accent: CardBadgeAccent::Data,
+            })
+        );
+        assert_eq!(
+            card_badge("convert", &serde_json::json!({"targetType": "xyzw", "swizzle": "euler"})),
+            Some(CardBadge {
+                primary: ".EULER".to_owned(),
+                secondary: Some("XYZW".to_owned()),
+                accent: CardBadgeAccent::Data,
+            })
+        );
+        assert_eq!(card_badge("translate", &serde_json::json!({})), None);
+    }
 
     /// Every contract node type has one metadata row. The engine has a
     /// companion test for its registry ids.
@@ -2143,6 +2710,45 @@ mod tests {
                 descriptor.node_type
             );
         }
+    }
+
+    /// Search and the docks only reach nodes through a mode's sections, so a
+    /// section no mode shows would hide its nodes.
+    #[test]
+    fn every_docked_node_is_in_a_mode_and_no_section_is_empty() {
+        for row in metadata_rows() {
+            let Some(dock) = row.dock else { continue };
+            assert!(DockSection::ALL.contains(&dock.section), "{} not in ALL", row.node_type);
+            assert!(
+                !(dock.split && dock.submenu.is_some()),
+                "{} would nest a submenu inside a submenu",
+                row.node_type
+            );
+            assert!(
+                DockMode::first_showing(dock.section).is_some(),
+                "{} is in {:?}, which no dock mode shows",
+                row.node_type,
+                dock.section
+            );
+        }
+        for section in DockSection::ALL {
+            assert!(
+                metadata_rows().any(|row| row.dock.is_some_and(|dock| dock.section == section)),
+                "{section:?} has no nodes"
+            );
+        }
+    }
+
+    #[test]
+    fn dock_modes_share_leading_slots_and_never_repeat_a_section() {
+        for mode in DockMode::ALL {
+            let sections: Vec<DockSection> = mode.sections().collect();
+            assert!(sections.starts_with(&DockSection::SHARED), "{mode:?} moves a shared button");
+            let unique: std::collections::HashSet<_> = sections.iter().collect();
+            assert_eq!(unique.len(), sections.len(), "{mode:?} repeats a section");
+            assert_eq!(DockMode::from_key(mode.key()), Some(mode));
+        }
+        assert_eq!(DockMode::from_key(""), None);
     }
 
     #[test]
@@ -2225,9 +2831,127 @@ mod tests {
         assert_eq!(script.section_title(), "SCRIPT");
         assert_eq!(
             script.dock.map(|dock| (dock.section, dock.group, dock.order)),
-            Some((DockSection::Scripts, "", 0))
+            Some((DockSection::Logic, "Graph", 40))
         );
         assert!(description("script", &serde_json::json!({})).is_some());
+    }
+
+    #[test]
+    fn output_ports_cover_every_node_with_fixed_ports() {
+        let ports = |node_type: &str| output_ports(node_type).unwrap_or_default().join(" ");
+        for (node_type, expected) in [
+            (
+                "measure",
+                "shape mass volume area sizeX sizeY sizeZ minZ maxZ comX comY comZ bbox com",
+            ),
+            ("clearance", "shape collisions minDistance passed interfering"),
+            ("point", "shape pos x y z"),
+            ("time", "time phase frame"),
+            ("wave", "value"),
+            ("keyframe", ""),
+            ("motionplan", ""),
+            ("selectedges", "shape edges count"),
+            ("selectfaces", "shape faces count"),
+            ("sketch", "sketch"),
+            ("projectcurve", "sketch"),
+            ("spline", "sketch"),
+            ("helix", "sketch"),
+            ("plane", "plane"),
+            ("axis", "axis"),
+            ("frame", "plane"),
+            ("exporter", ""),
+            ("note", ""),
+            ("linkedpart", "shape"),
+            ("primitive", "shape"),
+            ("valuelist", "list"),
+            ("range", "list"),
+            ("listop", "list"),
+            ("liststep", "list"),
+            ("listslice", "list"),
+            ("listcombine", "list"),
+            ("listdispatch", "a b"),
+            ("math", "value"),
+        ] {
+            assert_eq!(ports(node_type), expected, "{node_type}");
+        }
+        for row in metadata_rows() {
+            let stored = matches!(
+                row.node_type,
+                "parameters"
+                    | "script"
+                    | "keyframe"
+                    | "motionplan"
+                    | "group"
+                    | "graph"
+                    | "groupinput"
+                    | "groupoutput"
+            );
+            assert_eq!(output_ports(row.node_type).is_none(), stored, "{}", row.node_type);
+        }
+    }
+
+    #[test]
+    fn output_ports_carry_geometry_a_selection_or_data() {
+        for (node_type, port, kind) in [
+            ("measure", "shape", Some(OutputPortKind::Geometry)),
+            ("measure", "volume", Some(OutputPortKind::Data)),
+            ("measure", "bbox", Some(OutputPortKind::Data)),
+            ("measure", "vol", None),
+            ("sheetmetal", "flat", Some(OutputPortKind::Geometry)),
+            ("selectedges", "edges", Some(OutputPortKind::Selection)),
+            ("selectedges", "count", Some(OutputPortKind::Data)),
+            ("listdispatch", "a", Some(OutputPortKind::Data)),
+            ("parameters", "width", None),
+        ] {
+            assert_eq!(output_port_kind(node_type, port), kind, "{node_type}.{port}");
+        }
+    }
+
+    /// Every wire saved in `examples/` and `samples/` starts at a port of [`output_ports`], or
+    /// at `shape`, the name every geometry output also answers to.
+    #[test]
+    fn saved_wires_start_at_contract_output_ports() {
+        fn check(value: &Value, file: &std::path::Path, checked: &mut usize) {
+            let Value::Object(object) = value else {
+                if let Value::Array(items) = value {
+                    items.iter().for_each(|item| check(item, file, checked));
+                }
+                return;
+            };
+            if let (Some(Value::Array(nodes)), Some(Value::Array(wires))) =
+                (object.get("nodes"), object.get("connections"))
+            {
+                for wire in wires {
+                    let source = nodes.iter().find(|node| node["id"] == wire["from"]);
+                    let kind = source.and_then(|node| node["type"].as_str()).unwrap_or_default();
+                    let port = wire["out"].as_str().unwrap_or("shape");
+                    let Some(ports) = output_ports(kind) else { continue };
+                    assert!(
+                        ports.contains(&port) || port == "shape",
+                        "{}: {kind}.{port} is not one of {ports:?}",
+                        file.display()
+                    );
+                    *checked += 1;
+                }
+            }
+            object.values().for_each(|item| check(item, file, checked));
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        if !root.join("examples").is_dir() {
+            eprintln!("skipped: this checkout has no examples");
+            return;
+        }
+        let mut checked = 0;
+        for folder in ["examples", "samples"] {
+            let Ok(entries) = std::fs::read_dir(root.join(folder)) else { continue };
+            for path in entries.flatten().map(|entry| entry.path()) {
+                if path.extension().is_some_and(|extension| extension == "nodecraft") {
+                    let text = std::fs::read_to_string(&path).expect("read example");
+                    check(&serde_json::from_str(&text).expect("example JSON"), &path, &mut checked);
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} saved wires checked");
     }
 
     #[test]

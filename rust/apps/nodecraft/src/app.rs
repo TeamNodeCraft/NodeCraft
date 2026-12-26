@@ -113,10 +113,25 @@ struct InspectorAnimation {
     to: f32,
 }
 
+/// Nodes and notes on their way to a new layout.
 struct LayoutAnimation {
-    start: HashMap<String, (f64, f64)>,
-    end: HashMap<String, (f64, f64)>,
+    nodes: Vec<Slide>,
+    notes: Vec<Slide>,
+    gesture: u64,
     started: Instant,
+}
+
+struct Slide {
+    id: String,
+    from: (f64, f64),
+    to: (f64, f64),
+}
+
+impl Slide {
+    fn at(&self, eased: f64) -> (String, f64, f64) {
+        let ((x0, y0), (x1, y1)) = (self.from, self.to);
+        (self.id.clone(), x0 + (x1 - x0) * eased, y0 + (y1 - y0) * eased)
+    }
 }
 
 struct NodePositionAnimation {
@@ -607,6 +622,10 @@ enum NodeActivation {
     EditDrawing,
     /// BOM nodes swap the node canvas for the interactive Bill of Materials viewer.
     EditBom,
+    /// Keyframe nodes swap the node canvas for the interactive Keyframe Curve Editor.
+    EditKeyframe,
+    /// MotionPlan nodes swap the node canvas for the interactive Motion Planner Editor.
+    EditMotionPlan,
     /// Everything else becomes the explicit edit target and reveals its inspector.
     EditNode,
 }
@@ -620,6 +639,8 @@ fn node_activation(node_type: &str) -> NodeActivation {
         "graph" => NodeActivation::EnterGraph,
         "drawing" => NodeActivation::EditDrawing,
         "bom" => NodeActivation::EditBom,
+        "keyframe" => NodeActivation::EditKeyframe,
+        "motionplan" => NodeActivation::EditMotionPlan,
         _ => NodeActivation::EditNode,
     }
 }
@@ -729,6 +750,23 @@ fn visible_datums_for_selection(
     for (node_id, part) in exact_parts {
         if !part.datums.is_empty() && visible_sources.contains(node_id.as_str()) {
             out.extend(part.datums.iter().copied());
+        }
+    }
+    out
+}
+
+/// Collect world-space 3D polylines for any curve/sketch node currently
+/// selected in the NodeEditor (or pinned as the viewer breakpoint), so
+/// selecting a spline/sketch shows it in the 3D viewport immediately.
+fn visible_curves_for_selection(
+    node_curves: &std::collections::BTreeMap<String, Vec<Vec<[f64; 3]>>>,
+    selected_nodes: &HashSet<String>,
+    viewer_breakpoint: Option<&str>,
+) -> Vec<Vec<[f64; 3]>> {
+    let mut out = Vec::new();
+    for (node_id, curves) in node_curves {
+        if selected_nodes.contains(node_id) || viewer_breakpoint == Some(node_id.as_str()) {
+            out.extend(curves.iter().cloned());
         }
     }
     out
@@ -932,8 +970,11 @@ pub struct NodeCraftApp {
     documents: DocumentStore,
     next_document_id: u64,
     selected_nodes: HashSet<String>,
+    selected_notes: HashSet<String>,
     selected_group: Option<String>,
     editing_group: Option<String>,
+    /// Whether a widget had the keyboard at the end of the last frame.
+    keyboard_was_wanted: bool,
     selected_connections: HashSet<ConnectionKey>,
     /// The node explicitly entered for editing. Selection alone never opens a
     /// gizmo; double-clicking a node sets this independent edit target.
@@ -957,6 +998,32 @@ pub struct NodeCraftApp {
     /// Target whose display mesh is currently shown. Picking is only valid when
     /// this is the explicit topology source for the active selection session.
     eval_target: Option<String>,
+    /// Live Rapier physics session built from the active target's `ExactPart`
+    /// when it carries `PhysicsAssembly` metadata.
+    physics_sim: Option<crate::physics_sim::PhysicsSession>,
+    /// `(exact_eval_rev, target_node)` for which `physics_sim` colliders were built.
+    physics_sim_key: Option<(u64, String)>,
+    /// Background worker building `PhysicsSession` (tessellation + VHACD) off the UI thread.
+    physics_build_pending: Option<(
+        (u64, String),
+        std::sync::mpsc::Receiver<Result<Option<crate::physics_sim::PhysicsSession>, String>>,
+    )>,
+    /// Background worker running RRT-Connect / CEM motion planning off the UI thread.
+    motion_plan_pending:
+        Option<(String, std::sync::mpsc::Receiver<nodecraft_physics::MotionPlanResult>)>,
+    /// Latest optical simulation result (3D spectral rays + GPU lumia/caustic screens).
+    optics_output: Option<crate::optics_sim::OpticsRunOutput>,
+    /// `(exact_eval_rev, target_node)` for which `optics_output` was solved.
+    optics_key: Option<(u64, String)>,
+    /// Background worker running WGSL GPU + Rayon CPU optics solve off the UI thread.
+    optics_pending: Option<(
+        (u64, String),
+        std::sync::mpsc::Receiver<Option<crate::optics_sim::OpticsRunOutput>>,
+    )>,
+    /// Cached egui texture for the active `optical_screen` lumia / caustic map.
+    optics_screen_tex: Option<(String, egui::TextureHandle)>,
+    /// `active_session_revision` last synced into `physics_sim`'s `AnimScene`.
+    physics_anim_rev: u64,
     /// Display-only input ghost for the selected feature.
     preview_ghost: Option<String>,
     /// Selected nodes outside the viewed closure that are evaluated for error
@@ -1120,7 +1187,9 @@ pub struct NodeCraftApp {
     /// ROI while cancelling cleanly restores the previous state.
     provenance_menu_saved_view: Option<(egui::Vec2, f32)>,
     provenance_menu_saved_trace: Option<(Option<String>, HashSet<String>)>,
-    provenance_menu_saved_selection: Option<(HashSet<String>, HashSet<ConnectionKey>)>,
+    /// Nodes, notes and cables.
+    provenance_menu_saved_selection:
+        Option<(HashSet<String>, HashSet<String>, HashSet<ConnectionKey>)>,
     provenance_menu_last_hovered: Option<String>,
     provenance_menu_trail: Vec<String>,
     tabs: Vec<DocumentTab>,
@@ -1154,8 +1223,12 @@ pub struct NodeCraftApp {
     tool_search_result_index: Option<usize>,
     tool_search_clear_due: Option<Instant>,
     tool_menu_index: Option<usize>,
-    /// Solid split menu: open the primitive list beside the main Create menu.
-    tool_solid_submenu_open: bool,
+    /// Active split submenu item label (`"Solid"`, `"Axis"`, `"Plane"`), if open.
+    tool_submenu: Option<tool_dock::OpenSubmenu>,
+    /// Whether the dock's mode popover is open.
+    tool_mode_menu_open: bool,
+    /// Active dock mode; decides which buttons sit below the shared ones.
+    tool_dock_mode: nodecraft_node_contract::DockMode,
     tool_dock_offset_y: f32,
     tool_dock_measured_height: f32,
     sketch_gui: SketchGui,
@@ -1176,6 +1249,12 @@ pub struct NodeCraftApp {
     bom_editor: Option<crate::bom_editor::BomEditorState>,
     /// Tab id and session generation when `bom_editor` was opened.
     bom_editor_scope: Option<(u64, u64)>,
+    keyframe_editor: Option<crate::keyframe_editor::KeyframeEditorState>,
+    /// Tab id and session generation when `keyframe_editor` was opened.
+    keyframe_editor_scope: Option<(u64, u64)>,
+    motion_plan_editor: Option<crate::motion_plan_editor::MotionPlanEditorState>,
+    /// Tab id and session generation when `motion_plan_editor` was opened.
+    motion_plan_editor_scope: Option<(u64, u64)>,
     control_requests: Receiver<control_server::Request>,
     last_pointer: Option<egui::Pos2>,
 }
@@ -1321,6 +1400,7 @@ fn nodecraft_graph_definition(
         nodes: definition.nodes.clone(),
         connections: definition.connections.clone(),
         groups: definition.groups.clone(),
+        notes: definition.notes.clone(),
     }
 }
 
@@ -1379,9 +1459,19 @@ fn cascade_removed_definitions(
     removed
 }
 
+/// Ids and titles of the listed notes, back to front.
+fn note_titles(document: &GraphDocument, ids: &[String]) -> Vec<(String, String)> {
+    let notes = document.notes.iter().filter(|note| ids.contains(&note.id));
+    notes
+        .map(|note| {
+            let title = nodecraft_node_canvas::note_text::title(&note.text);
+            (note.id.clone(), if title.is_empty() { "Empty note".to_owned() } else { title })
+        })
+        .collect()
+}
+
 fn commands_are_layout_only(commands: &[Command]) -> bool {
-    !commands.is_empty()
-        && commands.iter().all(|command| matches!(command, Command::SetPosition { .. }))
+    !commands.is_empty() && commands.iter().all(Command::is_layout_only)
 }
 
 /// The one suppression edit. Every toggle (node editor, inspector, control
@@ -1626,8 +1716,10 @@ impl NodeCraftApp {
             documents: DocumentStore::new(),
             next_document_id: 1,
             selected_nodes: HashSet::new(),
+            selected_notes: HashSet::new(),
             selected_group: None,
             editing_group: None,
+            keyboard_was_wanted: false,
             edit_target: None,
             selected_connections: HashSet::new(),
             viewer_breakpoint: None,
@@ -1637,6 +1729,15 @@ impl NodeCraftApp {
             selection_view_target: None,
             selection_node: None,
             eval_target: None,
+            physics_sim: None,
+            physics_sim_key: None,
+            physics_build_pending: None,
+            motion_plan_pending: None,
+            optics_output: None,
+            optics_key: None,
+            optics_pending: None,
+            optics_screen_tex: None,
+            physics_anim_rev: 0,
             preview_ghost: None,
             validation_selection: None,
             validation_next: 0,
@@ -1783,7 +1884,10 @@ impl NodeCraftApp {
             tool_search_result_index: None,
             tool_search_clear_due: None,
             tool_menu_index: None,
-            tool_solid_submenu_open: false,
+            tool_submenu: None,
+            tool_mode_menu_open: false,
+            tool_dock_mode: nodecraft_node_contract::DockMode::from_key(&settings.dock_mode)
+                .unwrap_or_default(),
             tool_dock_offset_y: settings.tool_dock_offset_y,
             tool_dock_measured_height: 0.0,
             sketch_gui: SketchGui::default(),
@@ -1795,6 +1899,10 @@ impl NodeCraftApp {
             drawing_editor_scope: None,
             bom_editor: None,
             bom_editor_scope: None,
+            keyframe_editor: None,
+            keyframe_editor_scope: None,
+            motion_plan_editor: None,
+            motion_plan_editor_scope: None,
             control_requests: control_server::start(cc.egui_ctx.clone()),
             last_pointer: None,
         };
@@ -1812,7 +1920,15 @@ impl NodeCraftApp {
         app
     }
 
+    /// Forget selected notes that an undo, or an edit in another view, removed.
+    fn prune_selected_notes(&mut self) {
+        let Some(session) = self.session.as_ref() else { return };
+        let notes = &session.document().notes;
+        self.selected_notes.retain(|id| notes.iter().any(|note| &note.id == id));
+    }
+
     fn remap_selection(&mut self) {
+        self.prune_selected_notes();
         let Some(session) = self.session.as_ref() else { return };
         let document = session.document();
         self.selected_nodes.retain(|id| document.nodes.iter().any(|node| &node.id == id));
@@ -2075,6 +2191,12 @@ impl NodeCraftApp {
         } else if let Some(editor) = &self.bom_editor {
             entries
                 .push(BreadcrumbEntry { label: editor.display_name.clone(), definition_id: None });
+        } else if let Some(editor) = &self.keyframe_editor {
+            entries
+                .push(BreadcrumbEntry { label: editor.display_name.clone(), definition_id: None });
+        } else if let Some(editor) = &self.motion_plan_editor {
+            entries
+                .push(BreadcrumbEntry { label: editor.display_name.clone(), definition_id: None });
         }
         entries
     }
@@ -2097,7 +2219,12 @@ impl NodeCraftApp {
             self.animation.set_scene(scene);
         }
         let frame = self.animation.snapshot();
-        if frame.revision != self.anim_applied_rev {
+        if self.physics_sim.is_some() {
+            if self.anim_applied_rev != u64::MAX {
+                self.anim_applied_rev = u64::MAX;
+                self.viewport.set_animation_overrides(std::collections::HashMap::new());
+            }
+        } else if frame.revision != self.anim_applied_rev {
             self.anim_applied_rev = frame.revision;
             self.viewport.set_animation_overrides(frame.body_overrides.clone());
         }
@@ -2111,7 +2238,7 @@ impl NodeCraftApp {
         editor_panel: Option<egui::Rect>,
         inspector_rect: egui::Rect,
     ) {
-        if !self.anim_frame.has_animation {
+        if self.physics_sim.is_none() && !self.anim_frame.has_animation {
             return;
         }
         let theme = crate::theme::get();
@@ -2119,6 +2246,205 @@ impl NodeCraftApp {
         let right_bound = (inspector_rect.left() - 16.0).max(left_bound + 240.0);
         let center_x = (left_bound + right_bound) * 0.5;
         let bar_y = viewport_rect.bottom() - 48.0;
+
+        if self.physics_sim.is_some() {
+            let mut next_plans: Option<Vec<nodecraft_display::PlanInstance>> = None;
+            let mut next_witness: Option<Vec<[f64; 3]>> = None;
+            egui::Area::new(egui::Id::new("animation-transport-bar"))
+                .order(POPUP_MENU_LAYER_ORDER)
+                .pivot(egui::Align2::CENTER_BOTTOM)
+                .fixed_pos(egui::pos2(center_x, bar_y))
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme.with_alpha(theme.popup, 240))
+                        .stroke(egui::Stroke::new(1.0, theme.color(theme.border_strong)))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                                let Some(sim) = self.physics_sim.as_mut() else { return };
+                                let mut t = sim.current_time as f32;
+                                let dur = sim.duration_sec.max(0.1) as f32;
+                                let frame_num = (sim.current_time * sim.fps).round() as i64;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("|<")
+                                                .size(11.0)
+                                                .color(theme.color(theme.text)),
+                                        )
+                                        .fill(theme.color(theme.control))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Reset physics and timeline to 0.00s")
+                                    .clicked()
+                                    && let Ok(plans) = sim.reset()
+                                {
+                                    next_plans = Some(plans);
+                                    next_witness = Some(Vec::new());
+                                }
+                                let play_label = if sim.playing { "Pause" } else { "Play" };
+                                let play_fill = if sim.playing {
+                                    theme.color(theme.accent)
+                                } else {
+                                    theme.color(theme.control)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(play_label)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(theme.color(theme.text)),
+                                        )
+                                        .fill(play_fill)
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Play / Pause deterministic physics simulation")
+                                    .clicked()
+                                {
+                                    sim.playing = !sim.playing;
+                                    if sim.playing {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Step")
+                                                .size(11.0)
+                                                .color(theme.color(theme.text)),
+                                        )
+                                        .fill(theme.color(theme.control))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Pause and step forward one frame")
+                                    .clicked()
+                                {
+                                    next_plans = Some(sim.step_one_frame());
+                                }
+                                let slider_w =
+                                    (right_bound - left_bound - 460.0).clamp(90.0, 220.0);
+                                ui.spacing_mut().slider_width = slider_w;
+                                let slider = ui.add(
+                                    egui::Slider::new(&mut t, 0.0..=dur)
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                );
+                                if slider.dragged() {
+                                    sim.playing = false;
+                                }
+                                if slider.changed() {
+                                    sim.playing = false;
+                                    next_plans = Some(sim.seek_to_time(f64::from(t)));
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.2}s / {:.1}s  F{}",
+                                        sim.current_time, sim.duration_sec, frame_num
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(theme.color(theme.text)),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(sim.loop_mode.label())
+                                                .size(10.5)
+                                                .color(theme.color(theme.muted)),
+                                        )
+                                        .fill(theme.color(theme.control))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Cycle playback loop mode")
+                                    .clicked()
+                                {
+                                    sim.cycle_loop_mode();
+                                }
+                                let speed_label = if (sim.speed - 0.25).abs() < 0.01 {
+                                    "0.25x".to_owned()
+                                } else if (sim.speed - 0.5).abs() < 0.01 {
+                                    "0.5x".to_owned()
+                                } else if (sim.speed - 1.0).abs() < 0.01 {
+                                    "1.0x".to_owned()
+                                } else if (sim.speed - 2.0).abs() < 0.01 {
+                                    "2.0x".to_owned()
+                                } else {
+                                    format!("{:.2}x", sim.speed)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(speed_label)
+                                                .size(10.5)
+                                                .color(theme.color(theme.muted)),
+                                        )
+                                        .fill(theme.color(theme.control))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Cycle playback speed (0.25x / 0.5x / 1x / 2x)")
+                                    .clicked()
+                                {
+                                    sim.cycle_speed();
+                                }
+                                ui.label(
+                                    egui::RichText::new("PHYS")
+                                        .monospace()
+                                        .size(10.0)
+                                        .strong()
+                                        .color(theme.color(theme.accent)),
+                                )
+                                .on_hover_text("Rapier deterministic physics + cached scrubbing");
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Check Motion")
+                                                .size(10.5)
+                                                .color(theme.color(theme.text)),
+                                        )
+                                        .fill(theme.color(theme.control))
+                                        .corner_radius(egui::CornerRadius::same(6)),
+                                    )
+                                    .on_hover_text("Run kinematic collision sweep")
+                                    .clicked()
+                                {
+                                    sim.run_collision_sweep();
+                                    next_witness = Some(sim.witness_points_mm.clone());
+                                }
+                                if let Some((ok, msg)) = &sim.goal_status {
+                                    let color = if *ok {
+                                        egui::Color32::from_rgb(74, 222, 128)
+                                    } else {
+                                        egui::Color32::from_rgb(248, 113, 113)
+                                    };
+                                    ui.label(egui::RichText::new(msg).size(10.5).color(color));
+                                }
+                                if let Some((ok, msg)) = &sim.sweep_status {
+                                    let color = if *ok {
+                                        egui::Color32::from_rgb(74, 222, 128)
+                                    } else {
+                                        egui::Color32::from_rgb(248, 113, 113)
+                                    };
+                                    ui.label(egui::RichText::new(msg).size(10.5).color(color));
+                                }
+                            });
+                        });
+                });
+            if let Some(plans) = next_plans {
+                self.viewport.set_plans(plans);
+                if let Some(sim) = self.physics_sim.as_ref() {
+                    let (trail, tgt) = sim.current_trail_and_target();
+                    self.viewport.set_trail(trail, tgt);
+                }
+            }
+            if let Some(pts) = next_witness {
+                self.viewport.set_witness_points(pts);
+            }
+            return;
+        }
+
         let frame = &self.anim_frame;
         let mut t = frame.time_sec as f32;
         let dur = frame.duration_sec.max(0.1) as f32;
@@ -2391,13 +2717,19 @@ impl NodeCraftApp {
         let Some(tab) = self.tabs.get(self.active_tab).cloned() else {
             return;
         };
-        if self.drawing_editor.is_some() || self.bom_editor.is_some() {
+        if self.drawing_editor.is_some()
+            || self.bom_editor.is_some()
+            || self.keyframe_editor.is_some()
+            || self.motion_plan_editor.is_some()
+        {
             let entries = self.breadcrumb_entries();
             if index + 1 >= entries.len() {
                 return;
             }
             self.close_drawing_editor();
             self.close_bom_editor();
+            self.close_keyframe_editor();
+            self.close_motion_plan_editor();
             self.egui_ctx.request_repaint();
             // If we were inside a group tab and clicked an ancestor of that group,
             // fall through to navigate the group breadcrumb too.
@@ -2444,12 +2776,14 @@ impl NodeCraftApp {
             current.path = path.clone();
             current.mesh = None;
             current.selected_nodes.clear();
+            current.selected_notes.clear();
             current.selected_connections.clear();
             current.edit_target = None;
             current.viewer_breakpoint = None;
         }
         self.path = path;
         self.selected_nodes.clear();
+        self.selected_notes.clear();
         self.selected_connections.clear();
         self.edit_target = None;
         self.viewer_breakpoint = None;
@@ -2497,12 +2831,14 @@ impl NodeCraftApp {
             current.path = None;
             current.mesh = None;
             current.selected_nodes.clear();
+            current.selected_notes.clear();
             current.selected_connections.clear();
             current.edit_target = None;
             current.viewer_breakpoint = None;
         }
         self.path = None;
         self.selected_nodes.clear();
+        self.selected_notes.clear();
         self.selected_connections.clear();
         self.edit_target = None;
         self.viewer_breakpoint = None;
@@ -3817,6 +4153,8 @@ impl NodeCraftApp {
             .map(|n| n.id.clone())
             .collect();
         nodes.dedup();
+        let notes = session.document().notes.iter().map(|note| &note.id);
+        let notes = notes.filter(|id| self.selected_notes.contains(*id)).cloned().collect();
         let panel = self.node_editor.panel_rect(workspace);
         let center =
             self.node_editor.graph_pos(panel.center()).unwrap_or(egui::Pos2::new(120.0, 120.0));
@@ -3825,6 +4163,7 @@ impl NodeCraftApp {
             name: format!("Frame {idx}"),
             color,
             nodes,
+            notes,
             x: (center.x - 130.0) as f64,
             y: (center.y - 90.0) as f64,
             width: 260.0,
@@ -3832,10 +4171,78 @@ impl NodeCraftApp {
         };
         if self.apply_commands(&[Command::AddGroup { group }], Some("add-frame")) {
             self.selected_nodes.clear();
+            self.selected_notes.clear();
             self.selected_group = Some(id.clone());
             self.editing_group = Some(id);
             self.status = format!("Created Frame {idx}");
         }
+    }
+
+    /// Add an empty note in the middle of the canvas and open it for typing.
+    fn add_note(&mut self, workspace: egui::Rect) {
+        let Some(session) = &self.session else {
+            self.status = "No document".to_owned();
+            return;
+        };
+        let notes = &session.document().notes;
+        let id = (notes.len() + 1..)
+            .map(|index| format!("note-{index}"))
+            .find(|id| !notes.iter().any(|note| &note.id == id))
+            .expect("some number is unused");
+        let panel = self.node_editor.panel_rect(workspace);
+        let center =
+            self.node_editor.graph_pos(panel.center()).unwrap_or(egui::Pos2::new(120.0, 120.0));
+        let note = nodecraft_session::CanvasNote::centred_at(
+            id.clone(),
+            f64::from(center.x),
+            f64::from(center.y),
+        );
+        if self.apply_commands(&[Command::AddNote { note, index: None }], None) {
+            self.clear_edit_target();
+            self.selected_nodes.clear();
+            self.selected_notes = HashSet::from([id.clone()]);
+            self.selected_connections.clear();
+            self.selected_group = None;
+            self.node_editor.edit_note(&id);
+            self.status = "Added a note".to_owned();
+        }
+    }
+
+    fn frame(&self, id: &str) -> Option<&nodecraft_session::NodeGroup> {
+        self.session.as_ref()?.document().groups.iter().find(|group| group.id == id)
+    }
+
+    /// Put dragged nodes and notes in a Frame and take them out of every other
+    /// one, even one that is not being edited.
+    fn add_to_frame(
+        &mut self,
+        frame_id: &str,
+        mut nodes: Vec<String>,
+        mut notes: Vec<String>,
+        gesture: u64,
+    ) {
+        let (Some(session), Some(mut frame)) = (&self.session, self.frame(frame_id).cloned())
+        else {
+            return;
+        };
+        nodes.retain(|id| !frame.nodes.contains(id));
+        notes.retain(|id| !frame.notes.contains(id));
+        if nodes.is_empty() && notes.is_empty() {
+            return;
+        }
+        let mut commands = Vec::new();
+        for other in session.document().groups.iter().filter(|other| other.id != frame_id) {
+            let mut group = other.clone();
+            group.nodes.retain(|id| !nodes.contains(id));
+            group.notes.retain(|id| !notes.contains(id));
+            if group != *other {
+                commands.push(Command::SetGroup { group });
+            }
+        }
+        frame.nodes.extend(nodes);
+        frame.notes.extend(notes);
+        commands.push(Command::SetGroup { group: frame });
+        self.apply_gesture(&commands, gesture);
     }
 
     fn delete_frame(&mut self, frame_id: &str) {
@@ -3870,6 +4277,7 @@ impl NodeCraftApp {
                     self.selected_group = None;
                     self.editing_group = None;
                     self.selected_nodes.clear();
+                    self.selected_notes.clear();
                     self.selected_nodes.insert(graph_id);
                     self.evaluate();
                     self.status = format!("Converted '{}' to Graph", frame.name);
@@ -3885,6 +4293,7 @@ impl NodeCraftApp {
     fn show_group_inspector_body(
         ui: &mut egui::Ui,
         mut group: nodecraft_session::NodeGroup,
+        note_titles: &[(String, String)],
         is_editing: bool,
         theme: &crate::theme::Theme,
         group_update: &mut Option<nodecraft_session::NodeGroup>,
@@ -3944,41 +4353,59 @@ impl NodeCraftApp {
             }
         });
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new(format!("Nodes ({})", group.nodes.len())).size(11.5).color(muted),
-        );
-        if group.nodes.is_empty() {
+        // Each member as its id and the text to show for it.
+        let member_list = |ui: &mut egui::Ui, name: &str, members: &[(String, String)]| {
             ui.label(
-                egui::RichText::new(
-                    "Enable Edit Frame, then drag nodes into this frame to add them.",
-                )
-                .size(11.0)
-                .color(muted),
+                egui::RichText::new(format!("{name} ({})", members.len())).size(11.5).color(muted),
             );
-        } else {
-            let mut remove_member = None;
-            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                for member in &group.nodes {
+            let mut removed = None;
+            egui::ScrollArea::vertical().id_salt(name).max_height(150.0).show(ui, |ui| {
+                for (id, label) in members {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(member).size(11.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("×").on_hover_text("Remove from frame").clicked() {
-                                remove_member = Some(member.clone());
+                                removed = Some(id.clone());
                             }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(label).size(11.5))
+                                            .truncate(),
+                                    )
+                                },
+                            );
                         });
                     });
                 }
             });
-            if let Some(member) = remove_member {
-                group.nodes.retain(|id| id != &member);
-            }
+            removed
+        };
+        let nodes: Vec<(String, String)> =
+            group.nodes.iter().map(|id| (id.clone(), id.clone())).collect();
+        if let Some(removed) = member_list(ui, "Nodes", &nodes) {
+            group.nodes.retain(|id| *id != removed);
+        }
+        if !note_titles.is_empty()
+            && let Some(removed) = member_list(ui, "Notes", note_titles)
+        {
+            group.notes.retain(|id| *id != removed);
+        }
+        if nodes.is_empty() && note_titles.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "Enable Edit Frame, then drag nodes or notes into this frame to add them.",
+                )
+                .size(11.0)
+                .color(muted),
+            );
         }
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(if is_editing {
-                "Drag a node far enough away to leave this frame, or drag a node into it to add it."
+                "Drag a node or note far enough away to leave this frame, or drag one into it to add it."
             } else {
-                "Click Edit Frame (or the top-right pencil) to add or remove nodes by dragging."
+                "Click Edit Frame (or the top-right pencil) to add or remove nodes and notes by dragging."
             })
             .size(10.5)
             .color(muted),
@@ -4004,6 +4431,10 @@ impl NodeCraftApp {
     ) {
         if tool.node_type == "nodegroup" {
             self.add_node_group(workspace);
+            return;
+        }
+        if tool.node_type == "note" {
+            self.add_note(workspace);
             return;
         }
         let (definition_ids, definition_names) = self.definition_registry();
@@ -4057,6 +4488,7 @@ impl NodeCraftApp {
                     out: "shape".into(),
                 }],
                 groups: Vec::new(),
+                notes: Vec::new(),
             });
             serde_json::json!({
                 "definition": definition_id,
@@ -4252,6 +4684,7 @@ impl NodeCraftApp {
                 // A successful auto-connect hands selection to the new node;
                 // a free node leaves the current selection alone.
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(id.clone());
                 self.selected_connections.clear();
             } else {
@@ -4356,14 +4789,28 @@ impl NodeCraftApp {
                 input: &c.input,
             })
             .collect();
-        self.data_eval =
-            nodecraft_engine::data_eval::evaluate_data_nodes_with_boundaries(&nodes, &conns);
+        self.data_eval = nodecraft_engine::data_eval::evaluate_data_nodes_with_reports(
+            &nodes,
+            &conns,
+            &self.node_reports,
+        );
     }
 
-    fn adopt_session_document(&mut self) {
+    /// Take on the document an undo or redo produced. `layout_only` movements
+    /// change nothing that is evaluated or displayed in the viewport.
+    fn adopt_session_document(&mut self, layout_only: bool) {
+        if layout_only {
+            self.prune_selected_notes();
+            return;
+        }
         self.sync_data_eval();
         self.remap_selection();
         self.evaluate();
+    }
+
+    /// The selected nodes and notes in words, such as "2 nodes and 1 note".
+    fn selected_items(&self) -> String {
+        describe_counts(&[(self.selected_nodes.len(), "node"), (self.selected_notes.len(), "note")])
     }
 
     fn copy_selected_nodes(&mut self) -> bool {
@@ -4372,11 +4819,13 @@ impl NodeCraftApp {
             return false;
         };
         let selected: HashSet<&str> = self.selected_nodes.iter().map(String::as_str).collect();
-        let Some(payload) = clipboard_payload(session.document(), &selected) else {
-            self.status = "No nodes selected".to_owned();
+        let Some(payload) = clipboard_payload(session.document(), &selected, &self.selected_notes)
+        else {
+            self.status = "Nothing selected".to_owned();
             return false;
         };
-        let count = payload.nodes.len();
+        let count =
+            describe_counts(&[(payload.nodes.len(), "node"), (payload.notes.len(), "note")]);
         let text = match serde_json::to_string_pretty(&payload) {
             Ok(text) => text,
             Err(error) => {
@@ -4386,7 +4835,7 @@ impl NodeCraftApp {
         };
         match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
             Ok(()) => {
-                self.status = format!("Copied {count} node{}", if count == 1 { "" } else { "s" });
+                self.status = format!("Copied {count}");
                 true
             }
             Err(error) => {
@@ -4402,26 +4851,40 @@ impl NodeCraftApp {
             return;
         };
         let selected: HashSet<&str> = self.selected_nodes.iter().map(String::as_str).collect();
-        let Some(payload) = clipboard_payload(session.document(), &selected) else {
-            self.status = "No nodes selected".to_owned();
+        let Some(payload) = clipboard_payload(session.document(), &selected, &self.selected_notes)
+        else {
+            self.status = "Nothing selected".to_owned();
             return;
         };
-        let count = payload.nodes.len();
-        let (commands, selected_nodes, _) = paste_plan(session.document(), payload, None);
+        let count =
+            describe_counts(&[(payload.nodes.len(), "node"), (payload.notes.len(), "note")]);
+        let (commands, selected_nodes, selected_notes) =
+            paste_plan(session.document(), payload, None);
         self.selected_nodes = selected_nodes;
+        self.selected_notes = selected_notes;
         self.selected_connections.clear();
         if self.apply_commands(&commands, Some("duplicate-nodes")) {
-            self.evaluate();
-            self.status = format!("Duplicated {count} node{}", if count == 1 { "" } else { "s" });
+            self.evaluate_unless_layout_only(&commands);
+            self.status = format!("Duplicated {count}");
         } else {
             self.selected_nodes.clear();
+            self.selected_notes.clear();
+        }
+    }
+
+    fn evaluate_unless_layout_only(&mut self, commands: &[Command]) {
+        if !commands_are_layout_only(commands) {
+            self.evaluate();
         }
     }
 
     fn cut_selected_nodes(&mut self) {
-        if !self.copy_selected_nodes() {
-            return;
+        if self.copy_selected_nodes() {
+            self.remove_cut_selection();
         }
+    }
+
+    fn remove_cut_selection(&mut self) {
         let ids: Vec<String> = self
             .selected_nodes
             .iter()
@@ -4435,19 +4898,30 @@ impl NodeCraftApp {
             })
             .cloned()
             .collect();
-        let count = ids.len();
         let removed_nodes: HashSet<String> = ids.iter().cloned().collect();
         let commands: Vec<Command> = ids.into_iter().map(|id| Command::RemoveNode { id }).collect();
-        let (commands, removed_definitions) =
+        let (mut commands, removed_definitions) =
             self.add_definition_removals(commands, &removed_nodes);
+        let notes = self.delete_selected_note_commands();
+        let count = describe_counts(&[(removed_nodes.len(), "node"), (notes.len(), "note")]);
+        commands.extend(notes);
         if self.apply_commands(&commands, Some("cut-nodes")) {
             self.close_tabs_for_removed_definitions(&removed_definitions);
             self.selected_nodes.clear();
+            self.selected_notes.clear();
             self.selected_connections.clear();
-            self.viewer_breakpoint = None;
-            self.evaluate();
-            self.status = format!("Cut {count} node{}", if count == 1 { "" } else { "s" });
+            if !commands_are_layout_only(&commands) {
+                self.viewer_breakpoint = None;
+                self.evaluate();
+            }
+            self.status = format!("Cut {count}");
         }
+    }
+
+    fn delete_selected_note_commands(&self) -> Vec<Command> {
+        self.session.as_ref().map_or_else(Vec::new, |session| {
+            delete_note_commands(session.document(), &self.selected_notes)
+        })
     }
 
     fn paste_nodes(&mut self, text: String, origin: Option<egui::Pos2>) {
@@ -4458,23 +4932,25 @@ impl NodeCraftApp {
                 return;
             }
         };
-        if payload.nodes.is_empty() {
-            self.status = "Paste failed: clipboard has no nodes".to_owned();
+        if payload.nodes.is_empty() && payload.notes.is_empty() {
+            self.status = "Paste failed: clipboard has no nodes or notes".to_owned();
             return;
         }
         let Some(session) = &self.session else {
             self.status = "No document".to_owned();
             return;
         };
-        let (commands, selected_nodes, _) = paste_plan(session.document(), payload, origin);
+        let (commands, selected_nodes, selected_notes) =
+            paste_plan(session.document(), payload, origin);
         self.selected_nodes = selected_nodes;
+        self.selected_notes = selected_notes;
         self.selected_connections.clear();
         if self.apply_commands(&commands, Some("paste-nodes")) {
-            let count = self.selected_nodes.len();
-            self.evaluate();
-            self.status = format!("Pasted {count} node{}", if count == 1 { "" } else { "s" });
+            self.evaluate_unless_layout_only(&commands);
+            self.status = format!("Pasted {}", self.selected_items());
         } else {
             self.selected_nodes.clear();
+            self.selected_notes.clear();
         }
     }
 
@@ -4496,6 +4972,7 @@ impl NodeCraftApp {
             NodeActivation::EnterGraph => self.enter_graph(id),
             NodeActivation::EditScript => {
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(id.to_owned());
                 self.selected_connections.clear();
                 if self.open_script_editor(id) {
@@ -4507,6 +4984,7 @@ impl NodeCraftApp {
             }
             NodeActivation::EditDrawing => {
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(id.to_owned());
                 self.selected_connections.clear();
                 if self.open_drawing_editor(id) {
@@ -4518,6 +4996,7 @@ impl NodeCraftApp {
             }
             NodeActivation::EditBom => {
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(id.to_owned());
                 self.selected_connections.clear();
                 if self.open_bom_editor(id) {
@@ -4527,8 +5006,33 @@ impl NodeCraftApp {
                     self.egui_ctx.request_repaint();
                 }
             }
+            NodeActivation::EditKeyframe => {
+                self.selected_nodes.clear();
+                self.selected_notes.clear();
+                self.selected_nodes.insert(id.to_owned());
+                self.selected_connections.clear();
+                if self.open_keyframe_editor(id) {
+                    self.open_inspector();
+                    self.sync_selection_preview();
+                    self.status = format!("Editing Keyframes {id}");
+                    self.egui_ctx.request_repaint();
+                }
+            }
+            NodeActivation::EditMotionPlan => {
+                self.selected_nodes.clear();
+                self.selected_notes.clear();
+                self.selected_nodes.insert(id.to_owned());
+                self.selected_connections.clear();
+                if self.open_motion_plan_editor(id) {
+                    self.open_inspector();
+                    self.sync_selection_preview();
+                    self.status = format!("Editing Motion Plan {id}");
+                    self.egui_ctx.request_repaint();
+                }
+            }
             NodeActivation::EditNode => {
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(id.to_owned());
                 self.selected_connections.clear();
                 let expected = self
@@ -4629,6 +5133,8 @@ impl NodeCraftApp {
         self.close_tool_dock();
         self.close_drawing_editor();
         self.close_bom_editor();
+        self.close_keyframe_editor();
+        self.close_motion_plan_editor();
         self.tool_search_open = false;
         self.tool_menu_rect = None;
         self.script_editor =
@@ -4671,6 +5177,8 @@ impl NodeCraftApp {
         self.close_tool_dock();
         self.close_script_editor();
         self.close_bom_editor();
+        self.close_keyframe_editor();
+        self.close_motion_plan_editor();
         self.tool_search_open = false;
         self.tool_menu_rect = None;
         self.drawing_editor =
@@ -4734,6 +5242,8 @@ impl NodeCraftApp {
         self.close_tool_dock();
         self.close_script_editor();
         self.close_drawing_editor();
+        self.close_keyframe_editor();
+        self.close_motion_plan_editor();
         self.tool_search_open = false;
         self.tool_menu_rect = None;
         self.bom_editor =
@@ -4749,6 +5259,112 @@ impl NodeCraftApp {
         self.bom_editor = None;
         self.bom_editor_scope = None;
         self.viewport.clear_selected_bodies();
+    }
+
+    fn open_keyframe_editor(&mut self, node_id: &str) -> bool {
+        let Some(display_name) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| node.node_type == "keyframe")
+            .map(inspector::node_title)
+        else {
+            return false;
+        };
+        self.close_tool_dock();
+        self.close_script_editor();
+        self.close_drawing_editor();
+        self.close_bom_editor();
+        self.close_motion_plan_editor();
+        self.tool_search_open = false;
+        self.tool_menu_rect = None;
+        self.keyframe_editor = Some(crate::keyframe_editor::KeyframeEditorState::open(
+            node_id.to_owned(),
+            display_name,
+        ));
+        self.keyframe_editor_scope = self.current_script_editor_scope();
+        true
+    }
+
+    fn close_keyframe_editor(&mut self) {
+        self.keyframe_editor = None;
+        self.keyframe_editor_scope = None;
+    }
+
+    fn sync_keyframe_editor(&mut self) {
+        let Some(node_id) = self.keyframe_editor.as_ref().map(|e| e.node_id.clone()) else {
+            return;
+        };
+        if self.keyframe_editor_scope != self.current_script_editor_scope() {
+            self.close_keyframe_editor();
+            return;
+        }
+        let Some(display_name) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| node.node_type == "keyframe")
+            .map(inspector::node_title)
+        else {
+            self.close_keyframe_editor();
+            return;
+        };
+        if let Some(editor) = self.keyframe_editor.as_mut() {
+            editor.display_name = display_name;
+        }
+    }
+
+    fn open_motion_plan_editor(&mut self, node_id: &str) -> bool {
+        let Some(display_name) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| node.node_type == "motionplan")
+            .map(inspector::node_title)
+        else {
+            return false;
+        };
+        self.close_tool_dock();
+        self.close_script_editor();
+        self.close_drawing_editor();
+        self.close_bom_editor();
+        self.close_keyframe_editor();
+        self.tool_search_open = false;
+        self.tool_menu_rect = None;
+        self.motion_plan_editor = Some(crate::motion_plan_editor::MotionPlanEditorState::open(
+            node_id.to_owned(),
+            display_name,
+        ));
+        self.motion_plan_editor_scope = self.current_script_editor_scope();
+        true
+    }
+
+    fn close_motion_plan_editor(&mut self) {
+        self.motion_plan_editor = None;
+        self.motion_plan_editor_scope = None;
+    }
+
+    fn sync_motion_plan_editor(&mut self) {
+        let Some(node_id) = self.motion_plan_editor.as_ref().map(|e| e.node_id.clone()) else {
+            return;
+        };
+        if self.motion_plan_editor_scope != self.current_script_editor_scope() {
+            self.close_motion_plan_editor();
+            return;
+        }
+        let Some(display_name) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.document().nodes.iter().find(|node| node.id == node_id))
+            .filter(|node| node.node_type == "motionplan")
+            .map(inspector::node_title)
+        else {
+            self.close_motion_plan_editor();
+            return;
+        };
+        if let Some(editor) = self.motion_plan_editor.as_mut() {
+            editor.display_name = display_name;
+        }
     }
 
     fn sync_bom_editor(&mut self) {
@@ -5398,13 +6014,21 @@ impl NodeCraftApp {
         source_document_id: &str,
         definition_id: &str,
         commands: &[Command],
+        coalesce: Option<&str>,
+        window: Duration,
     ) -> bool {
         let Some(mut parent) = self.documents.session(source_document_id).cloned() else {
             return false;
         };
         let scope = self.history_scope();
         set_session_source_hashes(&self.source_changes, &mut parent);
-        match parent.apply_definition_commands_scoped(definition_id, &scope, commands) {
+        match parent.apply_definition_commands_scoped(
+            definition_id,
+            &scope,
+            commands,
+            coalesce,
+            window,
+        ) {
             Ok(change) if change.changed => {
                 let updated = parent.document().definition(definition_id).cloned();
                 let projection_definitions = parent.document().definitions.clone();
@@ -5478,23 +6102,55 @@ impl NodeCraftApp {
         }
     }
 
+    /// Apply an edit. Edits with the same `coalesce` key in quick succession are
+    /// one undo step.
     fn apply_commands(&mut self, commands: &[Command], coalesce: Option<&str>) -> bool {
+        self.apply_commands_within(commands, coalesce, Duration::from_millis(700))
+    }
+
+    fn move_nodes_and_notes(
+        &mut self,
+        nodes: Vec<(String, f64, f64)>,
+        notes: Vec<(String, f64, f64)>,
+        gesture: u64,
+    ) {
+        let mut commands: Vec<Command> =
+            nodes.into_iter().map(|(node, x, y)| Command::SetPosition { node, x, y }).collect();
+        if let Some(session) = &self.session {
+            let existing = &session.document().notes;
+            commands.extend(notes.into_iter().filter_map(|(id, x, y)| {
+                let note = existing.iter().find(|note| note.id == id)?.clone();
+                Some(Command::SetNote { note: nodecraft_session::CanvasNote { x, y, ..note } })
+            }));
+        }
+        self.apply_gesture(&commands, gesture);
+    }
+
+    /// Apply part of one drag or typing session. However long it lasts and
+    /// however often it pauses, it is one undo step.
+    fn apply_gesture(&mut self, commands: &[Command], gesture: u64) -> bool {
+        self.apply_commands_within(commands, Some(&format!("gesture:{gesture}")), Duration::MAX)
+    }
+
+    fn apply_commands_within(
+        &mut self,
+        commands: &[Command],
+        coalesce: Option<&str>,
+        window: Duration,
+    ) -> bool {
         if let Some((source_document_id, definition_id)) = self.active_definition_view() {
             return self.apply_definition_view_commands(
                 &source_document_id,
                 &definition_id,
                 commands,
+                coalesce,
+                window,
             );
         }
         let scope = self.history_scope();
         let Some(session) = self.session.as_mut() else { return false };
         set_session_source_hashes(&self.source_changes, &mut *session);
-        match session.apply_commands_scoped(
-            commands,
-            &scope,
-            coalesce,
-            std::time::Duration::from_millis(700),
-        ) {
+        match session.apply_commands_scoped(commands, &scope, coalesce, window) {
             Ok(change) => {
                 if change.changed && !change.dirty_nodes.is_empty() {
                     self.pending_dirty.extend(change.dirty_nodes);
@@ -5502,7 +6158,9 @@ impl NodeCraftApp {
                 }
                 let changed = change.changed;
                 if changed {
-                    self.sync_data_eval();
+                    if !change.layout_only {
+                        self.sync_data_eval();
+                    }
                     if self.gizmo_dragging {
                         // A drag writes values every frame; publishing clones the
                         // whole document, so defer it until the drag releases.
@@ -5560,7 +6218,7 @@ impl NodeCraftApp {
         let scope = self.history_scope();
         set_session_source_hashes(&self.source_changes, &mut parent);
         let change = if redo { parent.redo_scope(&scope) } else { parent.undo_scope(&scope) };
-        let Ok(Some(_)) = change else {
+        let Ok(Some(change)) = change else {
             self.status = if redo {
                 "Nothing to redo in this graph".to_owned()
             } else {
@@ -5588,11 +6246,16 @@ impl NodeCraftApp {
         if derived {
             self.publish_active_document();
         }
+        self.prune_selected_notes();
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.document_id == source_document_id) {
-            tab.mesh = None;
+            if !change.layout_only {
+                tab.mesh = None;
+            }
             tab.status = "Definition history".to_owned();
         }
-        self.evaluate();
+        if !change.layout_only {
+            self.evaluate();
+        }
         true
     }
 
@@ -5611,14 +6274,14 @@ impl NodeCraftApp {
             return;
         }
         let before = self.session.as_ref().map(|session| node_positions(session.document()));
-        let changed = self.session.as_mut().is_some_and(|session| {
+        let change = self.session.as_mut().and_then(|session| {
             set_session_source_hashes(&self.source_changes, &mut *session);
-            session.undo_scope(&scope).ok().flatten().is_some()
+            session.undo_scope(&scope).ok().flatten()
         });
-        if changed {
+        if let Some(change) = change {
             self.layout_animation = None;
             let after = self.session.as_ref().map(|session| node_positions(session.document()));
-            self.adopt_session_document();
+            self.adopt_session_document(change.layout_only);
             self.publish_active_document();
             if let (Some(before), Some(after)) = (before, after) {
                 let (start, end) = moved_positions(&before, &after);
@@ -5649,14 +6312,14 @@ impl NodeCraftApp {
             return;
         }
         let before = self.session.as_ref().map(|session| node_positions(session.document()));
-        let changed = self.session.as_mut().is_some_and(|session| {
+        let change = self.session.as_mut().and_then(|session| {
             set_session_source_hashes(&self.source_changes, &mut *session);
-            session.redo_scope(&scope).ok().flatten().is_some()
+            session.redo_scope(&scope).ok().flatten()
         });
-        if changed {
+        if let Some(change) = change {
             self.layout_animation = None;
             let after = self.session.as_ref().map(|session| node_positions(session.document()));
-            self.adopt_session_document();
+            self.adopt_session_document(change.layout_only);
             self.publish_active_document();
             if let (Some(before), Some(after)) = (before, after) {
                 let (start, end) = moved_positions(&before, &after);
@@ -6058,6 +6721,7 @@ impl NodeCraftApp {
                 let lineage =
                     Self::provenance_lineage(doc, &self.provenance_menu_trail, Some(&node_id));
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(node_id.clone());
                 self.selected_connections.clear();
                 self.selected_group = None;
@@ -6085,6 +6749,7 @@ impl NodeCraftApp {
             if let Some(node_id) = target {
                 let lineage = Self::provenance_lineage(doc, &pick.trail, None);
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(node_id.clone());
                 self.selected_connections.clear();
                 self.selected_group = None;
@@ -6094,6 +6759,7 @@ impl NodeCraftApp {
         }
         if self.viewport.take_provenance_miss() {
             self.selected_nodes.clear();
+            self.selected_notes.clear();
             self.selected_connections.clear();
             self.selected_group = None;
             self.node_editor.clear_traced_lineage();
@@ -6111,6 +6777,7 @@ impl NodeCraftApp {
             if doc.nodes.iter().any(|n| n.id == node_id) {
                 let lineage = Self::provenance_lineage(doc, &trail, Some(&node_id));
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(node_id.clone());
                 self.selected_connections.clear();
                 self.selected_group = None;
@@ -6130,8 +6797,11 @@ impl NodeCraftApp {
             if self.provenance_menu_saved_view.is_none() {
                 self.provenance_menu_saved_view = Some(self.node_editor.view_state());
                 self.provenance_menu_saved_trace = Some(self.node_editor.traced_state());
-                self.provenance_menu_saved_selection =
-                    Some((self.selected_nodes.clone(), self.selected_connections.clone()));
+                self.provenance_menu_saved_selection = Some((
+                    self.selected_nodes.clone(),
+                    self.selected_notes.clone(),
+                    self.selected_connections.clone(),
+                ));
                 if let Some(pick) = self.viewport.provenance_menu_pick()
                     && let Some(session) = &self.session
                 {
@@ -6149,6 +6819,7 @@ impl NodeCraftApp {
                     if let Some(node_id) = target {
                         let lineage = Self::provenance_lineage(doc, &pick.trail, None);
                         self.selected_nodes.clear();
+                        self.selected_notes.clear();
                         self.selected_connections.clear();
                         self.selected_group = None;
                         self.node_editor.set_traced_lineage(Some(node_id), lineage);
@@ -6166,6 +6837,7 @@ impl NodeCraftApp {
                     let lineage =
                         Self::provenance_lineage(doc, &self.provenance_menu_trail, Some(&node_id));
                     self.selected_nodes.clear();
+                    self.selected_notes.clear();
                     self.selected_connections.clear();
                     self.selected_group = None;
                     self.node_editor.set_traced_lineage(Some(node_id.clone()), lineage);
@@ -6185,8 +6857,11 @@ impl NodeCraftApp {
             if let Some((saved_primary, saved_lineage)) = self.provenance_menu_saved_trace.take() {
                 self.node_editor.set_traced_lineage(saved_primary, saved_lineage);
             }
-            if let Some((saved_nodes, saved_conns)) = self.provenance_menu_saved_selection.take() {
+            if let Some((saved_nodes, saved_notes, saved_conns)) =
+                self.provenance_menu_saved_selection.take()
+            {
                 self.selected_nodes = saved_nodes;
+                self.selected_notes = saved_notes;
                 self.selected_connections = saved_conns;
             }
             self.node_editor.animate_to_view(saved_pan, saved_zoom, Duration::from_millis(280));
@@ -6255,14 +6930,21 @@ impl NodeCraftApp {
     }
 
     fn sync_visible_datums(&mut self) {
-        let datums = match (self.session.as_ref(), self.last_exact.as_ref()) {
-            (Some(session), Some((_, evaluation))) => visible_datums_for_selection(
-                session.document(),
-                &evaluation.exact_parts,
-                &self.selected_nodes,
-                self.viewer_breakpoint.as_deref(),
+        let (datums, curves) = match (self.session.as_ref(), self.last_exact.as_ref()) {
+            (Some(session), Some((_, evaluation))) => (
+                visible_datums_for_selection(
+                    session.document(),
+                    &evaluation.exact_parts,
+                    &self.selected_nodes,
+                    self.viewer_breakpoint.as_deref(),
+                ),
+                visible_curves_for_selection(
+                    &evaluation.node_curves,
+                    &self.selected_nodes,
+                    self.viewer_breakpoint.as_deref(),
+                ),
             ),
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         };
         let datum_widget_active = self.session.as_ref().is_some_and(|session| {
             self.edit_target.as_deref().is_some_and(|id| {
@@ -6274,6 +6956,7 @@ impl NodeCraftApp {
             })
         });
         self.viewport.set_datums(datums, datum_widget_active);
+        self.viewport.set_selected_curves(curves);
     }
 
     /// Body-space node IDs eligible for out-of-closure validation evaluation.
@@ -6507,21 +7190,9 @@ impl NodeCraftApp {
         let progress = (animation.started.elapsed().as_secs_f32()
             / LAYOUT_ANIMATION.as_secs_f32().max(0.001))
         .clamp(0.0, 1.0);
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        let start = animation.start.clone();
-        let end = animation.end.clone();
-        let commands: Vec<Command> = end
-            .iter()
-            .map(|(id, (x1, y1))| {
-                let (x0, y0) = start.get(id).copied().unwrap_or((*x1, *y1));
-                Command::SetPosition {
-                    node: id.clone(),
-                    x: x0 + (x1 - x0) * f64::from(eased),
-                    y: y0 + (y1 - y0) * f64::from(eased),
-                }
-            })
-            .collect();
-        self.apply_commands(&commands, Some("cleanup-layout"));
+        let eased = f64::from(progress * progress * (3.0 - 2.0 * progress));
+        let at = |slides: &[Slide]| slides.iter().map(|slide| slide.at(eased)).collect();
+        self.move_nodes_and_notes(at(&animation.nodes), at(&animation.notes), animation.gesture);
         if progress >= 1.0 {
             self.layout_animation = None;
         } else {
@@ -6577,6 +7248,7 @@ impl NodeCraftApp {
         if self.apply_commands(&[Command::AddNode { node }], Some("drop-step-import")) {
             let _ = added_rect;
             self.selected_nodes.clear();
+            self.selected_notes.clear();
             self.selected_nodes.insert(id.clone());
             self.selected_connections.clear();
             self.status = format!("Added STEP import: {}", path.display());
@@ -6743,7 +7415,7 @@ impl NodeCraftApp {
                             .iter()
                             .map(|node| (node.id.clone(), (node.x, node.y)))
                             .collect();
-                        nodecraft_node_canvas::canvas::separate_overlapping_frames(
+                        let notes = nodecraft_node_canvas::canvas::separate_overlapping_frames(
                             &document,
                             &mut positions,
                         );
@@ -6751,6 +7423,12 @@ impl NodeCraftApp {
                             if let Some(&(x, y)) = positions.get(&node.id) {
                                 node.x = x;
                                 node.y = y;
+                            }
+                        }
+                        for note in &mut document.notes {
+                            if let Some(&(x, y)) = notes.get(&note.id) {
+                                note.x = x;
+                                note.y = y;
                             }
                         }
                         self.replace_active_session(
@@ -6826,6 +7504,7 @@ impl NodeCraftApp {
             }
             control_server::Command::SelectNode(id) => {
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(id);
                 self.selected_connections.clear();
                 self.sync_selection_preview();
@@ -6972,6 +7651,7 @@ impl NodeCraftApp {
                         name: name.unwrap_or_else(|| format!("Frame {idx}")),
                         color: color.unwrap_or_else(|| "#3b82f6".to_owned()),
                         nodes,
+                        notes: Vec::new(),
                         x: 0.0,
                         y: 0.0,
                         width: 260.0,
@@ -7349,6 +8029,7 @@ impl NodeCraftApp {
                                         name: name.unwrap_or_else(|| format!("Frame {idx}")),
                                         color: color.unwrap_or_else(|| "#3b82f6".to_owned()),
                                         nodes,
+                                        notes: Vec::new(),
                                         x: 0.0,
                                         y: 0.0,
                                         width: 260.0,
@@ -7546,6 +8227,21 @@ impl NodeCraftApp {
             control_server::Command::Capture { .. } => {
                 "{\"ok\":false,\"error\":\"capture must be handled asynchronously\"}".to_owned()
             }
+            control_server::Command::PhysicsRun { body, target, tolerance_mm } => {
+                if let Some(sim) = self.physics_sim.as_mut() {
+                    let report = sim.run_trajectory_report(body.as_deref(), target, tolerance_mm);
+                    let plans = sim.current_plans();
+                    let (trail, tgt) = sim.current_trail_and_target();
+                    let witness = sim.witness_points_mm.clone();
+                    self.viewport.set_plans(plans);
+                    self.viewport.set_trail(trail, tgt);
+                    self.viewport.set_witness_points(witness);
+                    self.egui_ctx.request_repaint();
+                    report.to_string()
+                } else {
+                    "{\"ok\":false,\"error\":\"no active physics session (view a physics or simcheck node)\"}".to_owned()
+                }
+            }
             control_server::Command::State => {
                 if let Some(session) = &self.session {
                     self.viewport.refresh_display_mirror();
@@ -7607,6 +8303,8 @@ impl NodeCraftApp {
                     "beginSelectionActive": self.active_selection_field(),
                     "errors": self.error,
                     "nodeErrors": self.node_errors,
+                    "nodeErrorMessages": self.node_error_messages,
+                    "nodeWarnings": self.node_warnings,
                     "tessellationDiagnostics": self.tessellation_diagnostics.iter().take(64).collect::<Vec<_>>(),
                     "tessellationDiagnosticCount": self.tessellation_diagnostics.len(),
                     "status": self.status,
@@ -7726,6 +8424,7 @@ impl NodeCraftApp {
             return "{\"ok\":false,\"error\":\"failed to create script node\"}".to_owned();
         }
         self.selected_nodes.clear();
+        self.selected_notes.clear();
         self.selected_nodes.insert(node_id.clone());
         self.selected_connections.clear();
         if open_editor {
@@ -7906,6 +8605,7 @@ impl NodeCraftApp {
         match open_editor {
             Some(true) => {
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_nodes.insert(resolved_id.clone());
                 self.selected_connections.clear();
                 if self.script_editor.as_ref().is_none_or(|editor| editor.node_id != resolved_id) {
@@ -8101,7 +8801,377 @@ impl eframe::App for NodeCraftApp {
 }
 
 impl NodeCraftApp {
-    fn logic_inner(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn poll_motion_plan_worker(&mut self) {
+        let finished = if let Some((node_id, rx)) = self.motion_plan_pending.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => Some((node_id.clone(), Ok(res))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some((node_id.clone(), Err(())))
+                }
+            }
+        } else {
+            None
+        };
+        let Some((mp_node_id, outcome)) = finished else {
+            return;
+        };
+        self.motion_plan_pending = None;
+        let Ok(res) = outcome else {
+            return;
+        };
+        let planned_layers = crate::motion_plan_editor::result_to_keyframe_layers(&res);
+        let output_names: Vec<String> = planned_layers.iter().map(|l| l.name.clone()).collect();
+        let mut run_cmds = Vec::new();
+        if !planned_layers.is_empty()
+            && let Ok(layers_json) = serde_json::to_value(&planned_layers)
+        {
+            run_cmds.push(Command::SetValue {
+                node: mp_node_id.clone(),
+                field: "layers".to_owned(),
+                value: layers_json,
+            });
+            run_cmds.push(Command::SetValue {
+                node: mp_node_id.clone(),
+                field: "outputs".to_owned(),
+                value: serde_json::json!(output_names),
+            });
+        }
+        if let Ok(result_json) = serde_json::to_value(&res) {
+            run_cmds.push(Command::SetValue {
+                node: mp_node_id.clone(),
+                field: "lastResult".to_owned(),
+                value: result_json,
+            });
+        }
+        if !run_cmds.is_empty() {
+            self.apply_commands(&run_cmds, None);
+        }
+        self.status = res.summary;
+        self.egui_ctx.request_repaint();
+    }
+
+    fn sync_and_step_physics(&mut self, ctx: &egui::Context) {
+        self.poll_motion_plan_worker();
+
+        // Poll any background PhysicsSession build (tessellation + VHACD) without blocking UI.
+        if let Some((pending_key, rx)) = self.physics_build_pending.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let key = pending_key.clone();
+                    self.physics_build_pending = None;
+                    let target_matches = self.eval_target.as_deref() == Some(key.1.as_str())
+                        && self.last_exact.as_ref().map(|(r, _)| *r).unwrap_or(0) == key.0;
+                    if target_matches {
+                        match result {
+                            Ok(session) => {
+                                if let Some(s) = session.as_ref() {
+                                    self.viewport.set_plans(s.current_plans());
+                                }
+                                self.physics_sim = session;
+                                self.physics_sim_key = Some(key);
+                                self.physics_anim_rev = self.active_session_revision;
+                                self.viewport.set_witness_points(Vec::new());
+                                self.viewport.set_trail(Vec::new(), None);
+                            }
+                            Err(_) => {
+                                self.physics_sim = None;
+                                self.physics_sim_key = Some(key);
+                                self.physics_anim_rev = self.active_session_revision;
+                            }
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.physics_build_pending = None;
+                }
+            }
+        }
+
+        let target = self.eval_target.clone();
+        let exact_rev = self.last_exact.as_ref().map(|(rev, _)| *rev).unwrap_or(0);
+        let desired_key = target.as_ref().map(|t| (exact_rev, t.clone()));
+        let has_physics = target.as_ref().is_some_and(|t| {
+            self.last_exact
+                .as_ref()
+                .and_then(|(_, eval)| eval.exact_parts.get(t))
+                .is_some_and(|part| part.physics.as_ref().is_some_and(|p| p.world.is_some()))
+        });
+        if !has_physics {
+            if self.physics_sim.is_some() || self.physics_build_pending.is_some() {
+                self.physics_sim = None;
+                self.physics_sim_key = None;
+                self.physics_build_pending = None;
+                self.physics_anim_rev = 0;
+                self.viewport.set_witness_points(Vec::new());
+                self.viewport.set_trail(Vec::new(), None);
+            }
+            return;
+        }
+        if self.physics_sim_key != desired_key {
+            let already_building = self
+                .physics_build_pending
+                .as_ref()
+                .is_some_and(|(k, _)| desired_key.as_ref() == Some(k));
+            if !already_building {
+                let plans = self.viewport.plans().to_vec();
+                if let Some(key) = desired_key.clone()
+                    && let Some(t) = target.as_ref()
+                    && let Some((_, eval)) = self.last_exact.as_ref()
+                    && let Some(part) = eval.exact_parts.get(t)
+                    && plans.len() == part.bodies.len()
+                    && plans.iter().all(|p| p.target == *t)
+                {
+                    let anim_scene = self
+                        .session
+                        .as_ref()
+                        .map(|s| crate::animation::AnimScene::compile(s.document(), &plans));
+                    let (duration_sec, fps, loop_mode) = if self.anim_frame.has_animation {
+                        (
+                            self.anim_frame.duration_sec,
+                            self.anim_frame.fps,
+                            self.anim_frame.loop_mode,
+                        )
+                    } else if let Some(scene) = anim_scene.as_ref().filter(|s| s.has_animation) {
+                        (scene.default_duration, scene.default_fps, scene.default_loop_mode)
+                    } else {
+                        (8.0, 60.0, crate::animation::AnimLoopMode::Loop)
+                    };
+                    let part_owned = part.clone();
+                    let repaint_ctx = ctx.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.physics_build_pending = Some((key, rx));
+                    std::thread::Builder::new()
+                        .name("nodecraft-physics-build".into())
+                        .spawn(move || {
+                            let built = crate::physics_sim::PhysicsSession::from_exact_part(
+                                &part_owned,
+                                plans,
+                                anim_scene,
+                                duration_sec,
+                                fps,
+                                loop_mode,
+                            );
+                            let _ = tx.send(built);
+                            repaint_ctx.request_repaint();
+                        })
+                        .ok();
+                }
+            }
+        } else if self.physics_anim_rev != self.active_session_revision
+            && let Some(sim) = self.physics_sim.as_mut()
+        {
+            // Fast path (< 1 ms): geometry didn't change, only animation curves/layers did.
+            // Recompile lightweight AnimScene without re-tessellating B-reps or VHACD.
+            let anim_scene = self
+                .session
+                .as_ref()
+                .map(|s| crate::animation::AnimScene::compile(s.document(), &sim.base_plans));
+            let (duration_sec, fps, loop_mode) =
+                if let Some(scene) = anim_scene.as_ref().filter(|s| s.has_animation) {
+                    (scene.default_duration, scene.default_fps, scene.default_loop_mode)
+                } else {
+                    (sim.duration_sec, sim.fps, sim.loop_mode)
+                };
+            let plans = sim.update_animation(anim_scene, duration_sec, fps, loop_mode);
+            self.viewport.set_plans(plans);
+            self.physics_anim_rev = self.active_session_revision;
+        }
+        if let Some(sim) = self.physics_sim.as_mut()
+            && sim.playing
+        {
+            let plans = sim.advance_playback(1.0 / 60.0);
+            let (trail, tgt) = sim.current_trail_and_target();
+            self.viewport.set_plans(plans);
+            self.viewport.set_trail(trail, tgt);
+            ctx.request_repaint();
+        }
+    }
+
+    fn sync_optics(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if let Some((pending_key, rx)) = self.optics_pending.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let key = pending_key.clone();
+                    self.optics_pending = None;
+                    let target_matches = self.eval_target.as_deref() == Some(key.1.as_str())
+                        && self.last_exact.as_ref().map(|(r, _)| *r).unwrap_or(0) == key.0;
+                    if target_matches {
+                        self.optics_key = Some(key);
+                        if let Some(out) = result {
+                            let rays =
+                                if out.show_rays { out.result.rays.clone() } else { Vec::new() };
+                            self.viewport.set_optics_overlay(rays, out.screen_frames.clone());
+                            if let Some(sc) = out.result.screens.first() {
+                                let img = egui::ColorImage::from_rgba_unmultiplied(
+                                    [sc.width as usize, sc.height as usize],
+                                    &sc.rgba,
+                                );
+                                let tex = ctx.load_texture(
+                                    format!("optics-screen-{}", sc.screen_id),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                self.optics_screen_tex = Some((sc.screen_id.clone(), tex));
+                            } else {
+                                self.optics_screen_tex = None;
+                            }
+                            self.optics_output = Some(out);
+                        } else {
+                            self.optics_output = None;
+                            self.optics_screen_tex = None;
+                            self.viewport.set_optics_overlay(Vec::new(), Vec::new());
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.optics_pending = None;
+                }
+            }
+        }
+
+        let Some(target) = self.eval_target.clone() else {
+            return;
+        };
+        let exact_rev = self.last_exact.as_ref().map(|(r, _)| *r).unwrap_or(0);
+        let key = (exact_rev, target.clone());
+        let part =
+            self.last_exact.as_ref().and_then(|(_, parts)| parts.exact_parts.get(&target)).cloned();
+        let has_optics =
+            part.as_ref().and_then(|p| p.optics.as_ref()).and_then(|o| o.sim.as_ref()).is_some();
+
+        if !has_optics {
+            if self.optics_output.is_some() || self.optics_pending.is_some() {
+                self.optics_output = None;
+                self.optics_key = None;
+                self.optics_pending = None;
+                self.optics_screen_tex = None;
+                self.viewport.set_optics_overlay(Vec::new(), Vec::new());
+            }
+            return;
+        }
+
+        if self.optics_key.as_ref() == Some(&key)
+            || self.optics_pending.as_ref().is_some_and(|(k, _)| k == &key)
+        {
+            return;
+        }
+        let Some(part) = part else {
+            return;
+        };
+        let plans = self.viewport.plans().to_vec();
+        if plans.len() < part.bodies.len() || !plans.iter().all(|p| p.target == target) {
+            return;
+        }
+        let use_gpu = part.optics.as_ref().and_then(|o| o.sim.as_ref()).is_some_and(|s| s.use_gpu);
+        let gpu_handles = frame.wgpu_render_state().map(|rs| (rs.device.clone(), rs.queue.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let egui_ctx = ctx.clone();
+        self.optics_pending = Some((key, rx));
+        std::thread::Builder::new()
+            .name("nodecraft-optics-solve".into())
+            .spawn(move || {
+                let output = crate::optics_sim::build_optics_scene(&part, &plans).map(
+                    |(scene, show_rays, screen_frames)| {
+                        let gpu_ref = gpu_handles.as_ref().map(|(d, q)| (d, q));
+                        crate::optics_sim::run_optics_solve(
+                            &scene,
+                            use_gpu,
+                            show_rays,
+                            screen_frames,
+                            gpu_ref,
+                        )
+                    },
+                );
+                let _ = tx.send(output);
+                egui_ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn show_optics_hud(&self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        let Some(out) = self.optics_output.as_ref() else {
+            return;
+        };
+        let r = &out.result;
+        let card_w = 236.0;
+        let anchor = egui::pos2(viewport_rect.right() - card_w - 14.0, viewport_rect.top() + 56.0);
+        egui::Area::new(egui::Id::new("optics-lumia-hud"))
+            .order(POPUP_MENU_LAYER_ORDER)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 30, 232))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 70, 92)))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 20.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("OPTICAL ANALYSIS")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(125, 211, 252)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(r.backend)
+                                            .size(9.5)
+                                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                                    );
+                                },
+                            );
+                        });
+                        if let Some((_, tex)) = self.optics_screen_tex.as_ref() {
+                            ui.add_space(6.0);
+                            let side = (card_w - 22.0).max(120.0);
+                            ui.image(egui::load::SizedTexture::new(
+                                tex.id(),
+                                egui::vec2(side, side),
+                            ));
+                        }
+                        ui.add_space(6.0);
+                        egui::Grid::new("optics-metrics-grid")
+                            .num_columns(2)
+                            .spacing([8.0, 2.0])
+                            .show(ui, |ui| {
+                                let row = |ui: &mut egui::Ui, k: &str, v: String| {
+                                    ui.label(
+                                        egui::RichText::new(k)
+                                            .size(10.5)
+                                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(v)
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(egui::Color32::from_rgb(241, 245, 249)),
+                                    );
+                                    ui.end_row();
+                                };
+                                row(ui, "Rays", format!("{}", r.total_rays_traced));
+                                row(ui, "Screen Hits", format!("{}", r.total_screen_hits));
+                                row(ui, "Transmission", format!("{:.1}%", r.transmission_pct));
+                                row(ui, "RMS Spot", format!("{:.1} um", r.rms_spot_um));
+                                if let Some(fl) = r.estimated_focal_length_mm {
+                                    row(ui, "Est. Focus", format!("{:.2} mm", fl));
+                                }
+                                row(ui, "Solve Time", format!("{:.1} ms", r.solve_ms));
+                            });
+                    });
+            });
+    }
+
+    fn logic_inner(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Finish a trace-save picker without ever blocking the event thread.
         self.poll_profiler_trace();
         // Off is one bool check; on harvests the previous frame's GPU results
@@ -8125,6 +9195,8 @@ impl NodeCraftApp {
             ctx.request_repaint();
         }
         self.poll_dialog(ctx);
+        self.sync_and_step_physics(ctx);
+        self.sync_optics(ctx, frame);
         // Drain here, not in ui(): eframe calls logic once per frame and also
         // when the window is hidden or occluded, so commands still run without
         // a paint. This is the single drain point.
@@ -8162,6 +9234,7 @@ impl NodeCraftApp {
                 self.debug_tab,
                 self.cable_routing,
                 self.tool_dock_offset_y,
+                self.tool_dock_mode,
                 &self.tool_dock_shortcut,
                 &self.tool_search_shortcut,
                 &self.last_saved_recent,
@@ -8385,7 +9458,9 @@ impl NodeCraftApp {
         if self.poll_application_commands(ui.ctx()) {
             ui.ctx().request_repaint();
         }
-        let typing = ui.ctx().egui_wants_keyboard_input();
+        // egui takes the focus from a text field on Escape before the app runs,
+        // but the key was still meant for that field.
+        let typing = ui.ctx().egui_wants_keyboard_input() || self.keyboard_was_wanted;
         // Command-A selects the whole graph only while the pointer is over the
         // node panel. Text fields retain their normal select-all behavior.
         let pointer_over_node_canvas = ui.ctx().pointer_latest_pos().is_some_and(|pointer| {
@@ -8403,8 +9478,10 @@ impl NodeCraftApp {
         {
             self.selected_nodes =
                 session.document().nodes.iter().map(|node| node.id.clone()).collect();
+            self.selected_notes =
+                session.document().notes.iter().map(|note| note.id.clone()).collect();
             self.selected_connections.clear();
-            self.status = format!("Selected {} nodes", self.selected_nodes.len());
+            self.status = format!("Selected {}", self.selected_items());
             ui.ctx().request_repaint();
         }
         let clipboard_action = ui.ctx().input(|input| clipboard_action(&input.events));
@@ -8435,7 +9512,7 @@ impl NodeCraftApp {
             self.undo();
         }
         let duplicate_pressed = !typing
-            && !self.selected_nodes.is_empty()
+            && !(self.selected_nodes.is_empty() && self.selected_notes.is_empty())
             && ui.input(|i| {
                 i.modifiers.command
                     && !i.modifiers.shift
@@ -8450,28 +9527,35 @@ impl NodeCraftApp {
             && self.script_editor.is_none()
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
-            if !self.selected_nodes.is_empty() || !self.selected_connections.is_empty() {
+            if !self.selected_nodes.is_empty()
+                || !self.selected_notes.is_empty()
+                || !self.selected_connections.is_empty()
+            {
                 let removed_nodes = self.selected_nodes.clone();
                 let commands = delete_selection_commands(
                     self.session.as_ref().map(Session::document),
                     &self.selected_nodes,
                     &self.selected_connections,
                 );
-                let (commands, removed_definitions) =
+                let (mut commands, removed_definitions) =
                     self.add_definition_removals(commands, &removed_nodes);
-                let node_count = self.selected_nodes.len();
-                let cable_count = self.selected_connections.len();
+                let notes = self.delete_selected_note_commands();
+                let count = describe_counts(&[
+                    (self.selected_nodes.len(), "node"),
+                    (self.selected_connections.len(), "cable"),
+                    (notes.len(), "note"),
+                ]);
+                commands.extend(notes);
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_connections.clear();
-                self.viewer_breakpoint = None;
+                if !commands_are_layout_only(&commands) {
+                    self.viewer_breakpoint = None;
+                }
                 if self.apply_commands(&commands, Some("delete-selection")) {
                     self.close_tabs_for_removed_definitions(&removed_definitions);
-                    self.evaluate();
-                    self.status = format!(
-                        "Deleted {node_count} node{} and {cable_count} cable{}",
-                        if node_count == 1 { "" } else { "s" },
-                        if cable_count == 1 { "" } else { "s" }
-                    );
+                    self.evaluate_unless_layout_only(&commands);
+                    self.status = format!("Deleted {count}");
                 }
             } else if let Some(gid) = self.selected_group.clone() {
                 self.delete_frame(&gid);
@@ -8946,7 +10030,9 @@ impl NodeCraftApp {
         } else {
             None
         };
-        let no_selection = self.selected_nodes.is_empty() && self.selected_connections.is_empty();
+        let no_selection = self.selected_nodes.is_empty()
+            && self.selected_notes.is_empty()
+            && self.selected_connections.is_empty();
         let fallback_owner = if selected.is_none() && no_selection {
             self.tabs.get(self.active_tab).and_then(|tab| self.group_owner_node(tab.id))
         } else {
@@ -8963,21 +10049,13 @@ impl NodeCraftApp {
         {
             self.editing_sketch = None;
         }
-        let surface_sections: Vec<String> = selected_node
+        let loft_wires = selected_node
             .as_ref()
-            .filter(|node| node.node_type == "surfaceloft")
-            .and_then(|node| {
-                self.session.as_ref().map(|session| {
-                    session
-                        .document()
-                        .connections
-                        .iter()
-                        .filter(|link| link.to == node.id && link.input == "sections")
-                        .map(|link| link.from.clone())
-                        .collect()
-                })
-            })
+            .filter(|node| node.node_type == "loft")
+            .zip(self.session.as_ref())
+            .map(|(node, session)| loft_section_wires(session.document(), &node.id))
             .unwrap_or_default();
+        let loft_sections: Vec<String> = loft_wires.iter().map(|link| link.from.clone()).collect();
         self.viewport.set_transform_gizmo(self.selected_transform_gizmo());
         self.viewport.set_datum_handle(self.selected_datum_handle());
         let sketch_node = selected_node.as_ref().filter(|node| node.node_type == "sketch").cloned();
@@ -8995,6 +10073,20 @@ impl NodeCraftApp {
                 .as_ref()
                 .and_then(|s| s.document().groups.iter().find(|g| g.id == gid).cloned())
         });
+        let frame_note_titles = match (&inspected_group, &self.session) {
+            (Some(group), Some(session)) => note_titles(session.document(), &group.notes),
+            _ => Vec::new(),
+        };
+        let inspected_note = self
+            .session
+            .as_ref()
+            .filter(|_| self.selected_nodes.is_empty() && self.selected_notes.len() == 1)
+            .and_then(|session| {
+                let notes = &session.document().notes;
+                notes.iter().find(|note| self.selected_notes.contains(&note.id)).cloned()
+            });
+        let mut note_update: Option<nodecraft_session::CanvasNote> = None;
+        let mut note_delete: Option<String> = None;
         let mut group_update: Option<nodecraft_session::NodeGroup> = None;
         let mut group_delete: Option<String> = None;
         let mut group_convert: Option<String> = None;
@@ -9002,10 +10094,12 @@ impl NodeCraftApp {
         let mut inspector_output: Option<inspector::Output> = None;
         let inspector_title = if let Some(group) = &inspected_group {
             if group.name.trim().is_empty() { "Frame".to_owned() } else { group.name.clone() }
+        } else if inspected_note.is_some() {
+            "Note".to_owned()
         } else {
             selected_node.as_ref().map(inspector::node_title).unwrap_or_else(|| {
-                if self.selected_nodes.len() > 1 {
-                    format!("{} nodes selected", self.selected_nodes.len())
+                if self.selected_nodes.len() + self.selected_notes.len() > 1 {
+                    format!("{} selected", self.selected_items())
                 } else if self.session.is_some() {
                     "No selection".to_owned()
                 } else {
@@ -9079,10 +10173,14 @@ impl NodeCraftApp {
         self.sync_script_editor();
         self.sync_drawing_editor();
         self.sync_bom_editor();
+        self.sync_keyframe_editor();
+        self.sync_motion_plan_editor();
         self.sync_animation_runtime();
         let script_editor_open = self.script_editor.is_some();
         let drawing_editor_open = self.drawing_editor.is_some();
         let bom_editor_open = self.bom_editor.is_some();
+        let keyframe_editor_open = self.keyframe_editor.is_some();
+        let motion_plan_editor_open = self.motion_plan_editor.is_some();
         let mut editor_actions = Vec::new();
         let mut viewport_rect = workspace_rect;
         let mut editor_panel_rect = node_panel_rect;
@@ -9096,7 +10194,7 @@ impl NodeCraftApp {
             let mut blockers = vec![tool_dock_rect(
                 panel_rect,
                 self.tool_dock_offset_y,
-                self.tool_dock_measured_height.max(tool_dock_height()),
+                self.tool_dock_measured_height.max(tool_dock_height(self.tool_dock_mode)),
             )];
             if let Some(menu) = self.tool_menu_rect {
                 blockers.push(menu);
@@ -9147,6 +10245,8 @@ impl NodeCraftApp {
                 && !script_editor_open
                 && !drawing_editor_open
                 && !bom_editor_open
+                && !keyframe_editor_open
+                && !motion_plan_editor_open
                 && let Some(session) = &self.session
             {
                 let hover_preview = self
@@ -9163,6 +10263,7 @@ impl NodeCraftApp {
                 });
                 let document = animated.as_ref().unwrap_or_else(|| session.document());
                 self.node_editor.set_selected_group(self.selected_group.as_deref());
+                self.node_editor.set_selected_notes(self.selected_notes.clone());
                 self.node_editor.set_editing_group(self.editing_group.as_deref());
                 editor_actions = self.node_editor.show(
                     ui.ctx(),
@@ -9476,16 +10577,413 @@ impl NodeCraftApp {
                     self.egui_ctx.request_repaint();
                 }
             }
+        } else if !viewport_only && keyframe_editor_open {
+            let theme = crate::theme::get();
+            let panel_rect = editor_panel_rect;
+            let backdrop = if node_only { None } else { node_backdrop };
+            let kf_node_id =
+                self.keyframe_editor.as_ref().map(|e| e.node_id.clone()).unwrap_or_default();
+            let (kf_layers, channels) = self
+                .session
+                .as_ref()
+                .map(|s| {
+                    let doc = s.document();
+                    let channels: Vec<crate::keyframe_editor::KeyframeChannelItem> = doc
+                        .nodes
+                        .iter()
+                        .filter(|n| n.node_type == "keyframe" && !n.suppressed)
+                        .map(|n| {
+                            let title = inspector::node_title(n);
+                            let label = if title == "Keyframe" { n.id.clone() } else { title };
+                            crate::keyframe_editor::KeyframeChannelItem {
+                                node_id: n.id.clone(),
+                                label,
+                            }
+                        })
+                        .collect();
+                    let layers = doc
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == kf_node_id)
+                        .map(|n| crate::animation::resolve_keyframe_layers(&n.values))
+                        .unwrap_or_default();
+                    (layers, channels)
+                })
+                .unwrap_or_default();
+            let (current_time, duration_sec) = if let Some(sim) = self.physics_sim.as_ref() {
+                (sim.current_time, sim.duration_sec)
+            } else {
+                (self.anim_frame.time_sec, self.anim_frame.duration_sec.max(1.0))
+            };
+            let mut kf_output = None;
+            egui::Area::new(egui::Id::new("keyframe-editor-panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(panel_rect.min)
+                .pivot(egui::Align2::LEFT_TOP)
+                .constrain(false)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(panel_rect.width());
+                    ui.set_height(panel_rect.height());
+                    if let Some((texture, uv)) = backdrop {
+                        ui_shape::image(&ui.painter(), texture, panel_rect, uv);
+                    } else {
+                        ui_shape::fill(&ui.painter(), panel_rect, theme.color(theme.blur_tint));
+                    }
+                    ui_shape::outline(
+                        &ui.painter(),
+                        panel_rect,
+                        egui::Stroke::new(1.0, theme.color(theme.border)),
+                    );
+                    if let Some(editor) = self.keyframe_editor.as_mut() {
+                        kf_output = Some(crate::keyframe_editor::show_keyframe_editor(
+                            ui,
+                            panel_rect,
+                            editor,
+                            crate::keyframe_editor::KeyframeEditorInput {
+                                layers: &kf_layers,
+                                current_time,
+                                duration_sec,
+                                channels: &channels,
+                            },
+                        ));
+                    }
+                    self.node_editor.interact_panel_resize(ui, viewport_rect, editor_panel_rect);
+                });
+            self.show_breadcrumb(ui.ctx(), editor_panel_rect);
+            if let Some(output) = kf_output {
+                let mut cmds = Vec::new();
+                if let Some(updated_layers) = output.updated_layers {
+                    let output_names: Vec<String> =
+                        updated_layers.iter().map(|l| l.name.clone()).collect();
+                    if let Ok(layers_json) = serde_json::to_value(&updated_layers) {
+                        cmds.push(Command::SetValue {
+                            node: kf_node_id.clone(),
+                            field: "layers".to_owned(),
+                            value: layers_json,
+                        });
+                    }
+                    cmds.push(Command::SetValue {
+                        node: kf_node_id.clone(),
+                        field: "outputs".to_owned(),
+                        value: serde_json::json!(output_names),
+                    });
+                    if let Some(first) = updated_layers.first() {
+                        cmds.push(Command::SetValue {
+                            node: kf_node_id.clone(),
+                            field: "keyframes".to_owned(),
+                            value: serde_json::Value::String(first.keyframes.clone()),
+                        });
+                        cmds.push(Command::SetValue {
+                            node: kf_node_id.clone(),
+                            field: "easing".to_owned(),
+                            value: serde_json::Value::String(first.easing.clone()),
+                        });
+                        cmds.push(Command::SetValue {
+                            node: kf_node_id.clone(),
+                            field: "loopMode".to_owned(),
+                            value: serde_json::Value::String(first.loop_mode.clone()),
+                        });
+                    }
+                    // Safely rewire renamed layer cables and disconnect removed layer cables
+                    // in the same undoable transaction.
+                    if let Some(session) = self.session.as_ref() {
+                        for link in &session.document().connections {
+                            if link.from != kf_node_id {
+                                continue;
+                            }
+                            if let Some((_, new_port)) = output
+                                .renamed_layers
+                                .iter()
+                                .find(|(old_port, _)| old_port == &link.out)
+                            {
+                                cmds.push(Command::Disconnect {
+                                    from: link.from.clone(),
+                                    to: link.to.clone(),
+                                    input: link.input.clone(),
+                                });
+                                cmds.push(Command::Connect {
+                                    from: link.from.clone(),
+                                    to: link.to.clone(),
+                                    input: link.input.clone(),
+                                    out: new_port.clone(),
+                                });
+                            } else if output.removed_layers.iter().any(|r| r == &link.out)
+                                || !output_names.iter().any(|p| p == &link.out)
+                            {
+                                cmds.push(Command::Disconnect {
+                                    from: link.from.clone(),
+                                    to: link.to.clone(),
+                                    input: link.input.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if !cmds.is_empty() {
+                    let coalesce =
+                        if output.removed_layers.is_empty() && output.renamed_layers.is_empty() {
+                            Some("keyframe-edit")
+                        } else {
+                            None
+                        };
+                    self.apply_commands(&cmds, coalesce);
+                    self.egui_ctx.request_repaint();
+                }
+                if let Some(t) = output.seek_time {
+                    if let Some(sim) = self.physics_sim.as_mut() {
+                        sim.playing = false;
+                        let plans = sim.seek_to_time(t);
+                        let (trail, tgt) = sim.current_trail_and_target();
+                        self.viewport.set_plans(plans);
+                        self.viewport.set_trail(trail, tgt);
+                    } else {
+                        self.animation.seek(t);
+                    }
+                    self.egui_ctx.request_repaint();
+                }
+                if let Some(next_id) = output.switch_channel {
+                    self.selected_nodes.clear();
+                    self.selected_nodes.insert(next_id.clone());
+                    self.open_keyframe_editor(&next_id);
+                    self.egui_ctx.request_repaint();
+                }
+                if output.close_requested {
+                    self.close_keyframe_editor();
+                    self.egui_ctx.request_repaint();
+                }
+            }
+        } else if !viewport_only && motion_plan_editor_open {
+            let theme = crate::theme::get();
+            let panel_rect = editor_panel_rect;
+            let backdrop = if node_only { None } else { node_backdrop };
+            let mp_node_id =
+                self.motion_plan_editor.as_ref().map(|e| e.node_id.clone()).unwrap_or_default();
+            let (mp_values, mp_joints, mp_layers, mp_last_result, mp_pos) = self
+                .session
+                .as_ref()
+                .and_then(|s| {
+                    let doc = s.document();
+                    let node = doc.nodes.iter().find(|n| n.id == mp_node_id)?;
+                    let outgoing_ports: Vec<String> = doc
+                        .connections
+                        .iter()
+                        .filter(|c| c.from == mp_node_id)
+                        .map(|c| c.out.clone())
+                        .collect();
+                    let joints = crate::motion_plan_editor::resolve_motion_plan_joints(
+                        &node.values,
+                        &outgoing_ports,
+                    );
+                    let layers = crate::animation::resolve_motion_plan_layers(&node.values);
+                    let last_result: Option<nodecraft_physics::MotionPlanResult> = node
+                        .values
+                        .get("lastResult")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    Some((node.values.clone(), joints, layers, last_result, (node.x, node.y)))
+                })
+                .unwrap_or_else(|| {
+                    (serde_json::Value::Null, Vec::new(), Vec::new(), None, (0.0, 0.0))
+                });
+            let current_time = if let Some(sim) = self.physics_sim.as_ref() {
+                sim.current_time
+            } else {
+                self.anim_frame.time_sec
+            };
+            let has_physics_scene =
+                self.physics_sim.as_ref().is_some_and(|s| s.anim_scene.is_some());
+            let mut mp_output = None;
+            egui::Area::new(egui::Id::new("motion-plan-editor-panel"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(panel_rect.min)
+                .pivot(egui::Align2::LEFT_TOP)
+                .constrain(false)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(panel_rect.width());
+                    ui.set_height(panel_rect.height());
+                    if let Some((texture, uv)) = backdrop {
+                        ui_shape::image(&ui.painter(), texture, panel_rect, uv);
+                    } else {
+                        ui_shape::fill(&ui.painter(), panel_rect, theme.color(theme.blur_tint));
+                    }
+                    ui_shape::outline(
+                        &ui.painter(),
+                        panel_rect,
+                        egui::Stroke::new(1.0, theme.color(theme.border)),
+                    );
+                    if let Some(editor) = self.motion_plan_editor.as_mut() {
+                        mp_output = Some(crate::motion_plan_editor::show_motion_plan_editor(
+                            ui,
+                            panel_rect,
+                            editor,
+                            crate::motion_plan_editor::MotionPlanEditorInput {
+                                values: &mp_values,
+                                joints: &mp_joints,
+                                layers: &mp_layers,
+                                last_result: mp_last_result.as_ref(),
+                                current_time,
+                                has_physics_scene,
+                                planning_in_progress: self.motion_plan_pending.is_some(),
+                            },
+                        ));
+                    }
+                    self.node_editor.interact_panel_resize(ui, viewport_rect, editor_panel_rect);
+                });
+            self.show_breadcrumb(ui.ctx(), editor_panel_rect);
+            if let Some(output) = mp_output {
+                let mut cmds = Vec::new();
+                for (field, value) in output.updated_fields {
+                    cmds.push(Command::SetValue { node: mp_node_id.clone(), field, value });
+                }
+                if let Some(updated_joints) = output.updated_joints {
+                    let output_names: Vec<String> =
+                        updated_joints.iter().map(|j| j.name.clone()).collect();
+                    if let Ok(joints_json) = serde_json::to_value(&updated_joints) {
+                        cmds.push(Command::SetValue {
+                            node: mp_node_id.clone(),
+                            field: "joints".to_owned(),
+                            value: joints_json,
+                        });
+                    }
+                    cmds.push(Command::SetValue {
+                        node: mp_node_id.clone(),
+                        field: "outputs".to_owned(),
+                        value: serde_json::json!(output_names),
+                    });
+                    // Safely rewire renamed joint cables and disconnect removed joint cables.
+                    if let Some(session) = self.session.as_ref() {
+                        for link in &session.document().connections {
+                            if link.from != mp_node_id {
+                                continue;
+                            }
+                            if let Some((_, new_port)) = output
+                                .renamed_joints
+                                .iter()
+                                .find(|(old_port, _)| old_port == &link.out)
+                            {
+                                cmds.push(Command::Disconnect {
+                                    from: link.from.clone(),
+                                    to: link.to.clone(),
+                                    input: link.input.clone(),
+                                });
+                                cmds.push(Command::Connect {
+                                    from: link.from.clone(),
+                                    to: link.to.clone(),
+                                    input: link.input.clone(),
+                                    out: new_port.clone(),
+                                });
+                            } else if output.removed_joints.iter().any(|r| r == &link.out)
+                                || !output_names.iter().any(|p| p == &link.out)
+                            {
+                                cmds.push(Command::Disconnect {
+                                    from: link.from.clone(),
+                                    to: link.to.clone(),
+                                    input: link.input.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                if !cmds.is_empty() {
+                    let coalesce =
+                        if output.removed_joints.is_empty() && output.renamed_joints.is_empty() {
+                            Some("motionplan-edit")
+                        } else {
+                            None
+                        };
+                    self.apply_commands(&cmds, coalesce);
+                    self.egui_ctx.request_repaint();
+                }
+                if output.run_requested && self.motion_plan_pending.is_none() {
+                    let req = crate::motion_plan_editor::build_motion_plan_request(
+                        &mp_values,
+                        mp_joints.clone(),
+                    );
+                    let mp_ctx = self.physics_sim.as_ref().and_then(
+                        crate::motion_plan_editor::MotionPlanContext::from_physics_session,
+                    );
+                    let node_id_owned = mp_node_id.clone();
+                    let repaint_ctx = self.egui_ctx.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.motion_plan_pending = Some((mp_node_id.clone(), rx));
+                    self.status = format!("Running motion planner for {mp_node_id}...");
+                    std::thread::Builder::new()
+                        .name("nodecraft-motion-plan".into())
+                        .spawn(move || {
+                            let res = crate::motion_plan_editor::execute_motion_plan_with_context(
+                                &node_id_owned,
+                                &req,
+                                mp_ctx.as_ref(),
+                            );
+                            let _ = tx.send(res);
+                            repaint_ctx.request_repaint();
+                        })
+                        .ok();
+                    self.egui_ctx.request_repaint();
+                }
+                if output.bake_to_keyframes && !mp_layers.is_empty() {
+                    let existing_ids: std::collections::HashSet<String> = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.document().nodes.iter().map(|n| n.id.clone()).collect())
+                        .unwrap_or_default();
+                    let mut kf_id = format!("{mp_node_id}_kf");
+                    let mut suffix = 2usize;
+                    while existing_ids.contains(&kf_id) {
+                        kf_id = format!("{mp_node_id}_kf_{suffix}");
+                        suffix += 1;
+                    }
+                    let output_names: Vec<String> =
+                        mp_layers.iter().map(|l| l.name.clone()).collect();
+                    let mut kf_vals = serde_json::Map::new();
+                    if let Ok(layers_json) = serde_json::to_value(&mp_layers) {
+                        kf_vals.insert("layers".to_owned(), layers_json);
+                    }
+                    kf_vals.insert("outputs".to_owned(), serde_json::json!(output_names));
+                    if let Some(first) = mp_layers.first() {
+                        kf_vals.insert(
+                            "keyframes".to_owned(),
+                            serde_json::Value::String(first.keyframes.clone()),
+                        );
+                        kf_vals.insert(
+                            "easing".to_owned(),
+                            serde_json::Value::String(first.easing.clone()),
+                        );
+                        kf_vals.insert(
+                            "loopMode".to_owned(),
+                            serde_json::Value::String(first.loop_mode.clone()),
+                        );
+                    }
+                    let kf_node = GraphNode {
+                        expressions: Default::default(),
+                        id: kf_id.clone(),
+                        node_type: "keyframe".to_owned(),
+                        values: serde_json::Value::Object(kf_vals),
+                        suppressed: false,
+                        x: mp_pos.0 + 220.0,
+                        y: mp_pos.1 + 40.0,
+                    };
+                    if self.apply_commands(&[Command::AddNode { node: kf_node }], None) {
+                        self.selected_nodes.clear();
+                        self.selected_nodes.insert(kf_id.clone());
+                        self.open_keyframe_editor(&kf_id);
+                        self.status = format!("Baked motion plan to keyframe node {kf_id}");
+                        self.egui_ctx.request_repaint();
+                    }
+                }
+                if output.close_requested {
+                    self.close_motion_plan_editor();
+                    self.egui_ctx.request_repaint();
+                }
+            }
         } else if !viewport_only {
             self.show_breadcrumb(ui.ctx(), editor_panel_rect);
         }
         if !node_only {
-            self.show_animation_transport(
-                ui.ctx(),
-                viewport_rect,
-                if viewport_only { None } else { Some(editor_panel_rect) },
-                inspector_rect,
-            );
+            let panel = if viewport_only { None } else { Some(editor_panel_rect) };
+            self.show_animation_transport(ui.ctx(), viewport_rect, panel, inspector_rect);
+            self.show_optics_hud(ui.ctx(), viewport_rect);
         }
         self.sync_selection_preview();
         self.handle_gizmo_update(selected_node.as_ref());
@@ -9713,8 +11211,8 @@ impl NodeCraftApp {
                             ui.scope(|ui| {
                                 ui.set_opacity(self.inspector_reveal.clamp(0.0, 1.0));
                         ui.separator();
-                        if self.selected_nodes.len() > 1 {
-                            ui.label(format!("{} nodes selected", self.selected_nodes.len()));
+                        if self.selected_nodes.len() + self.selected_notes.len() > 1 {
+                            ui.label(format!("{} selected", self.selected_items()));
                             ui.separator();
                         }
                         if let Some(group) = inspected_group.clone() {
@@ -9723,6 +11221,7 @@ impl NodeCraftApp {
                             Self::show_group_inspector_body(
                                 ui,
                                 group,
+                                &frame_note_titles,
                                 is_editing,
                                 &theme,
                                 &mut group_update,
@@ -9730,6 +11229,13 @@ impl NodeCraftApp {
                                 &mut group_convert,
                                 &mut group_toggle_edit,
                             );
+                        } else if let Some(note) = &inspected_note {
+                            let mut edited = note.clone();
+                            if inspector::canvas_note(ui, &mut edited) {
+                                note_delete = Some(note.id.clone());
+                            } else if edited != *note {
+                                note_update = Some(edited);
+                            }
                         } else if let Some(node) = &selected_node {
                             // Derive the scroll viewport height directly from the
                             // panel's live bottom margin and the current cursor Y so
@@ -9842,7 +11348,7 @@ impl NodeCraftApp {
                                     let mut output = inspector::show(
                                         ui,
                                         node,
-                                        &surface_sections,
+                                        &loft_sections,
                                         active_selection.as_deref(),
                                         self.editing_sketch.as_deref() == Some(node.id.as_str()),
                                         !inspector_is_fallback,
@@ -9893,7 +11399,7 @@ impl NodeCraftApp {
                                 self.inspector_reflow = false;
                             }
                             });
-                        } else if self.selected_nodes.is_empty() {
+                        } else if self.selected_nodes.is_empty() && self.selected_notes.is_empty() {
                             let message = if self.session.is_some() {
                                 "No node selected. Select a node to inspect its values."
                             } else {
@@ -9945,6 +11451,7 @@ impl NodeCraftApp {
                 let (commands, removed_definitions) =
                     self.add_definition_removals(commands, &nodes);
                 self.selected_nodes.clear();
+                self.selected_notes.clear();
                 self.selected_connections.clear();
                 if self.viewer_breakpoint.as_deref() == Some(node.id.as_str()) {
                     self.viewer_breakpoint = None;
@@ -9988,31 +11495,9 @@ impl NodeCraftApp {
                 {
                     self.egui_ctx.request_repaint();
                 }
-                if let Some(order) = output.section_order.clone() {
-                    let mut commands = Vec::new();
-                    if let Some(session) = &self.session {
-                        for link in session
-                            .document()
-                            .connections
-                            .iter()
-                            .filter(|link| link.to == node.id && link.input == "sections")
-                        {
-                            commands.push(Command::Disconnect {
-                                from: link.from.clone(),
-                                to: link.to.clone(),
-                                input: link.input.clone(),
-                            });
-                        }
-                    }
-                    for from in order {
-                        commands.push(Command::Connect {
-                            from,
-                            to: node.id.clone(),
-                            input: "sections".to_owned(),
-                            out: "shape".to_owned(),
-                        });
-                    }
-                    if self.apply_commands(&commands, Some("surface-loft-sections")) {
+                if let Some(order) = &output.section_order {
+                    let commands = reorder_loft_commands(&loft_wires, order);
+                    if self.apply_commands(&commands, Some("loft-sections")) {
                         self.evaluate();
                     }
                 }
@@ -10209,6 +11694,15 @@ impl NodeCraftApp {
                 }
             }
         }
+        if let Some(id) = note_delete {
+            self.selected_notes.remove(&id);
+            if self.apply_commands(&[Command::RemoveNote { id }], None) {
+                self.status = "Deleted 1 note".to_owned();
+            }
+        } else if let Some(note) = note_update {
+            let note = nodecraft_node_canvas::canvas::note_fitted_to_text(ui.ctx(), note);
+            self.apply_commands(&[Command::SetNote { note }], None);
+        }
         if let Some(gid) = group_convert {
             self.convert_frame_to_graph(&gid);
         } else if let Some(gid) = group_delete {
@@ -10242,14 +11736,30 @@ impl NodeCraftApp {
                     self.viewport.clear_provenance_selection();
                     if !additive {
                         self.selected_nodes.clear();
+                        self.selected_notes.clear();
                         self.selected_nodes.insert(id);
                     } else if !self.selected_nodes.remove(&id) {
                         self.selected_nodes.insert(id);
                     }
                     self.selected_connections.clear();
                 }
-                NodeEditorAction::SetLassoSelection { nodes, .. } => {
+                NodeEditorAction::SelectNote { id, additive } => {
+                    self.selected_group = None;
+                    self.clear_edit_target();
+                    self.node_editor.clear_traced_lineage();
+                    self.viewport.clear_provenance_selection();
+                    if !additive {
+                        self.selected_nodes.clear();
+                        self.selected_notes.clear();
+                        self.selected_notes.insert(id);
+                    } else if !self.selected_notes.remove(&id) {
+                        self.selected_notes.insert(id);
+                    }
+                    self.selected_connections.clear();
+                }
+                NodeEditorAction::SetLassoSelection { nodes, notes, .. } => {
                     self.selected_nodes = nodes;
+                    self.selected_notes = notes;
                     self.selected_connections.clear();
                     self.clear_edit_target();
                 }
@@ -10258,6 +11768,7 @@ impl NodeCraftApp {
                     self.clear_edit_target();
                     if !additive {
                         self.selected_connections.clear();
+                        self.selected_notes.clear();
                     }
                     if additive && self.selected_connections.contains(&key) {
                         self.selected_connections.remove(&key);
@@ -10333,6 +11844,7 @@ impl NodeCraftApp {
                         ];
                         if self.apply_commands(&commands, Some("connect-with-convert")) {
                             self.selected_nodes.clear();
+                            self.selected_notes.clear();
                             self.selected_nodes.insert(convert_id);
                             self.status = format!(
                                 "Inserted Convert ({} -> {})",
@@ -10386,6 +11898,7 @@ impl NodeCraftApp {
                         ];
                         if self.apply_commands(&commands, Some("connect-with-frame")) {
                             self.selected_nodes.clear();
+                            self.selected_notes.clear();
                             self.selected_nodes.insert(frame_id);
                             self.status = "Inserted Coordinate Frame".to_owned();
                             self.evaluate();
@@ -10507,21 +12020,30 @@ impl NodeCraftApp {
                     }
                     if let (Some(positions), Some(session)) = (planned, &self.session) {
                         let document = session.document();
-                        let start: HashMap<String, (f64, f64)> = document
-                            .nodes
-                            .iter()
-                            .map(|node| (node.id.clone(), (node.x, node.y)))
-                            .collect();
                         let mut end: HashMap<String, (f64, f64)> =
                             positions.into_iter().map(|(id, x, y)| (id, (x, y))).collect();
-                        nodecraft_node_canvas::canvas::separate_overlapping_frames(
+                        let note_end = nodecraft_node_canvas::canvas::separate_overlapping_frames(
                             document, &mut end,
                         );
                         if let Some(roi) = layout_roi(document, &end) {
+                            let slide = |id: &str, from, end: &HashMap<String, (f64, f64)>| {
+                                let to = *end.get(id)?;
+                                Some(Slide { id: id.to_owned(), from, to })
+                            };
+                            let nodes = document.nodes.iter();
+                            let notes = document.notes.iter();
+                            self.layout_animation = Some(LayoutAnimation {
+                                nodes: nodes
+                                    .filter_map(|node| slide(&node.id, (node.x, node.y), &end))
+                                    .collect(),
+                                notes: notes
+                                    .filter_map(|note| slide(&note.id, (note.x, note.y), &note_end))
+                                    .collect(),
+                                gesture: self.node_editor.next_gesture(),
+                                started: Instant::now(),
+                            });
                             self.node_position_animation = None;
                             self.node_editor.animate_to_roi(roi, LAYOUT_ANIMATION);
-                            self.layout_animation =
-                                Some(LayoutAnimation { start, end, started: Instant::now() });
                         }
                     }
                 }
@@ -10538,15 +12060,15 @@ impl NodeCraftApp {
                         );
                     }
                 }
-                NodeEditorAction::MoveNodes { positions } => {
-                    let commands: Vec<Command> = positions
-                        .into_iter()
-                        .map(|(node, x, y)| Command::SetPosition { node, x, y })
-                        .collect();
-                    self.apply_commands(&commands, Some("move:nodes"));
+                NodeEditorAction::MoveNodes { positions, notes, gesture } => {
+                    self.move_nodes_and_notes(positions, notes, gesture);
+                }
+                NodeEditorAction::SetNote { note, gesture } => {
+                    self.apply_gesture(&[Command::SetNote { note }], gesture);
                 }
                 NodeEditorAction::SelectGroup { id } => {
                     self.selected_nodes.clear();
+                    self.selected_notes.clear();
                     self.selected_connections.clear();
                     if self.editing_group.as_deref() != Some(id.as_str()) {
                         self.editing_group = None;
@@ -10555,6 +12077,7 @@ impl NodeCraftApp {
                 }
                 NodeEditorAction::EditGroup { id } => {
                     self.selected_nodes.clear();
+                    self.selected_notes.clear();
                     self.selected_connections.clear();
                     self.selected_group = Some(id.clone());
                     if self.editing_group.as_deref() == Some(id.as_str()) {
@@ -10563,60 +12086,20 @@ impl NodeCraftApp {
                         self.editing_group = Some(id);
                     }
                 }
-                NodeEditorAction::MoveGroup { id, x, y } => {
-                    if let Some(mut group) = self
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.document().groups.iter().find(|g| g.id == id).cloned())
-                    {
-                        group.x = x;
-                        group.y = y;
-                        self.apply_commands(&[Command::SetGroup { group }], Some("move:group"));
+                NodeEditorAction::MoveGroup { id, x, y, gesture } => {
+                    if let Some(group) = self.frame(&id).cloned() {
+                        let group = nodecraft_session::NodeGroup { x, y, ..group };
+                        self.apply_gesture(&[Command::SetGroup { group }], gesture);
                     }
                 }
-                NodeEditorAction::AddNodesToGroup { group_id, nodes } => {
-                    if let Some(session) = self.session.as_ref()
-                        && let Some(mut target) =
-                            session.document().groups.iter().find(|g| g.id == group_id).cloned()
-                    {
-                        let mut commands = Vec::new();
-                        let mut added: Vec<String> = Vec::new();
-                        for id in nodes {
-                            if !target.nodes.iter().any(|m| m == &id) {
-                                target.nodes.push(id.clone());
-                                added.push(id);
-                            }
-                        }
-                        if !added.is_empty() {
-                            // Pop transferred nodes out of any other group even if that
-                            // other group is not currently in edit mode.
-                            for other in &session.document().groups {
-                                if other.id == group_id {
-                                    continue;
-                                }
-                                if other.nodes.iter().any(|m| added.iter().any(|a| a == m)) {
-                                    let mut updated = other.clone();
-                                    updated.nodes.retain(|m| !added.iter().any(|a| a == m));
-                                    commands.push(Command::SetGroup { group: updated });
-                                }
-                            }
-                            commands.push(Command::SetGroup { group: target });
-                            self.apply_commands(&commands, Some("add-nodes-to-group"));
-                        }
-                    }
+                NodeEditorAction::AddNodesToGroup { group_id, nodes, notes, gesture } => {
+                    self.add_to_frame(&group_id, nodes, notes, gesture);
                 }
-                NodeEditorAction::RemoveNodesFromGroup { group_id, nodes } => {
-                    if let Some(mut group) = self.session.as_ref().and_then(|s| {
-                        s.document().groups.iter().find(|g| g.id == group_id).cloned()
-                    }) {
-                        let before = group.nodes.len();
-                        group.nodes.retain(|m| !nodes.iter().any(|r| r == m));
-                        if group.nodes.len() != before {
-                            self.apply_commands(
-                                &[Command::SetGroup { group }],
-                                Some("remove-nodes-from-frame"),
-                            );
-                        }
+                NodeEditorAction::RemoveNodesFromGroup { group_id, nodes, notes, gesture } => {
+                    if let Some(mut group) = self.frame(&group_id).cloned() {
+                        group.nodes.retain(|id| !nodes.contains(id));
+                        group.notes.retain(|id| !notes.contains(id));
+                        self.apply_gesture(&[Command::SetGroup { group }], gesture);
                     }
                 }
                 NodeEditorAction::Deselect => {
@@ -10631,7 +12114,8 @@ impl NodeCraftApp {
                         tool_dock_rect(
                             node_panel,
                             self.tool_dock_offset_y,
-                            self.tool_dock_measured_height.max(tool_dock_height()),
+                            self.tool_dock_measured_height
+                                .max(tool_dock_height(self.tool_dock_mode)),
                         )
                         .contains(pointer)
                             || self.tool_menu_rect.is_some_and(|menu| menu.contains(pointer))
@@ -10644,6 +12128,7 @@ impl NodeCraftApp {
                     });
                     if !over_tool_dock && !over_divider && !self.node_editor.is_resizing() {
                         self.selected_nodes.clear();
+                        self.selected_notes.clear();
                         self.selected_connections.clear();
                         self.node_editor.clear_traced_lineage();
                         self.viewport.clear_provenance_selection();
@@ -10699,10 +12184,15 @@ impl NodeCraftApp {
         }
         if self.drawing_editor.is_some() {
             self.show_drawing_tool_dock(ui.ctx(), workspace_rect);
-        } else if self.script_editor.is_none() && self.bom_editor.is_none() {
+        } else if self.script_editor.is_none()
+            && self.bom_editor.is_none()
+            && self.keyframe_editor.is_none()
+            && self.motion_plan_editor.is_none()
+        {
             self.show_tool_dock(ui.ctx(), workspace_rect, tool_connect_source);
         }
         self.show_debug_window(ui.ctx());
+        self.keyboard_was_wanted = ui.ctx().egui_wants_keyboard_input();
     }
 }
 
@@ -10849,7 +12339,7 @@ fn configure_style(ctx: &egui::Context) {
     });
 }
 
-/// Encapsulate a visual Frame's member nodes into a reusable `GraphDefinition`
+/// Encapsulate a visual Frame's member nodes and notes into a reusable `GraphDefinition`
 /// and `graph` node, auto-wiring boundary cables through `groupinput`/`groupoutput`
 /// in one atomic undoable transaction.
 fn convert_frame_to_graph_commands(
@@ -10884,6 +12374,14 @@ fn convert_frame_to_graph_commands(
         max_y = max_y.max(m.y);
         sum_x += m.x;
         sum_y += m.y;
+    }
+    // The ports go above and below the notes as well, which would hide them.
+    let notes: Vec<nodecraft_session::CanvasNote> =
+        document.notes.iter().filter(|note| frame.notes.contains(&note.id)).cloned().collect();
+    for note in &notes {
+        let card = nodecraft_node_canvas::canvas::note_bounds(note);
+        min_y = min_y.min(f64::from(card.min.y));
+        max_y = max_y.max(f64::from(card.max.y - NODE_HEIGHT));
     }
     let avg_x = sum_x / members.len() as f64;
     let avg_y = sum_y / members.len() as f64;
@@ -11020,6 +12518,8 @@ fn convert_frame_to_graph_commands(
         y: max_y + 140.0,
     });
 
+    let remove_notes = notes.iter().map(|note| Command::RemoveNote { id: note.id.clone() });
+    let remove_notes: Vec<Command> = remove_notes.collect();
     let definition = nodecraft_session::GraphDefinition {
         id: def_id.clone(),
         name: def_name.clone(),
@@ -11031,6 +12531,7 @@ fn convert_frame_to_graph_commands(
         nodes: def_nodes,
         connections: internal_connections,
         groups: Vec::new(),
+        notes,
     };
     let graph_node = GraphNode {
         expressions: Default::default(),
@@ -11053,6 +12554,7 @@ fn convert_frame_to_graph_commands(
     for m in &members {
         commands.push(Command::RemoveNode { id: m.id.clone() });
     }
+    commands.extend(remove_notes);
     commands.extend(external_connects);
     commands.push(Command::RemoveGroup { id: frame.id.clone() });
     Ok((graph_id, commands))
@@ -11063,6 +12565,9 @@ mod tests {
     use super::settings::{AppSettings, ConfigPlatform, config_dir_for};
     use super::*;
     use serde_json::{Value, json};
+
+    mod measured_values;
+    mod notes;
 
     #[test]
     fn convert_frame_to_graph_rewires_boundaries_and_is_undoable() {
@@ -11106,6 +12611,7 @@ mod tests {
             name: "Transform Stage".into(),
             color: "#3b82f6".into(),
             nodes: vec!["a".into(), "b".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 260.0,
@@ -11179,11 +12685,21 @@ mod tests {
         let mut parts = std::collections::BTreeMap::new();
         parts.insert(
             "p1".to_owned(),
-            nodecraft_exact::ExactPart { bodies: Vec::new(), datums: vec![datum1] },
+            nodecraft_exact::ExactPart {
+                bodies: Vec::new(),
+                datums: vec![datum1],
+                physics: None,
+                optics: None,
+            },
         );
         parts.insert(
             "p2".to_owned(),
-            nodecraft_exact::ExactPart { bodies: Vec::new(), datums: vec![datum2] },
+            nodecraft_exact::ExactPart {
+                bodies: Vec::new(),
+                datums: vec![datum2],
+                physics: None,
+                optics: None,
+            },
         );
 
         // Nothing selected, unrelated breakpoint -> no datums shown.
@@ -11209,6 +12725,32 @@ mod tests {
             visible_datums_for_selection(&document, &parts, &none, Some("p2")),
             vec![datum2]
         );
+    }
+
+    #[test]
+    fn visible_curves_for_selection_shows_selected_spline_and_breakpoint() {
+        let mut node_curves = std::collections::BTreeMap::new();
+        let c1 = vec![[0.0, 0.0, 0.0], [10.0, 5.0, 2.0]];
+        let c2 = vec![[0.0, 10.0, 0.0], [10.0, 15.0, 4.0]];
+        node_curves.insert("spline1".to_owned(), vec![c1.clone()]);
+        node_curves.insert("spline2".to_owned(), vec![c2.clone()]);
+
+        let none = HashSet::new();
+        assert!(visible_curves_for_selection(&node_curves, &none, Some("combine")).is_empty());
+
+        let sel_1 = HashSet::from(["spline1".to_owned()]);
+        assert_eq!(
+            visible_curves_for_selection(&node_curves, &sel_1, Some("combine")),
+            vec![c1.clone()]
+        );
+
+        let sel_both = HashSet::from(["spline1".to_owned(), "spline2".to_owned()]);
+        assert_eq!(
+            visible_curves_for_selection(&node_curves, &sel_both, Some("combine")),
+            vec![c1, c2.clone()]
+        );
+
+        assert_eq!(visible_curves_for_selection(&node_curves, &none, Some("spline2")), vec![c2]);
     }
 
     #[test]
@@ -11273,6 +12815,7 @@ mod tests {
             nodes: body,
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         let mut document = GraphDocument::new("cascade");
         document.nodes.push(node("g1", "graph", Some("g1")));
@@ -11317,6 +12860,7 @@ mod tests {
                 ],
                 connections: Vec::new(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -11396,6 +12940,7 @@ mod tests {
                 value: serde_json::json!(2.0)
             },
         ]));
+        assert!(commands_are_layout_only(&[Command::RemoveGroup { id: "frame-1".into() }]));
         assert!(!commands_are_layout_only(&[]));
     }
 
@@ -11497,6 +13042,7 @@ mod tests {
                 out: "shape".into(),
             }],
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         let mut document = GraphDocument::new("definition-ports");
         document.definitions.push(definition.clone());
@@ -11532,6 +13078,7 @@ mod tests {
                 out: "shape".into(),
             }],
             groups: Vec::new(),
+            notes: Vec::new(),
         });
         let (commands, refreshed) =
             definition_port_commands(&document, "feature", 1, 1).expect("commands");
@@ -11641,6 +13188,7 @@ mod tests {
             brep_hits: 0,
             part_hits: 0,
             exact_parts: Default::default(),
+            node_curves: Default::default(),
             proof_generation: 0,
         };
         cache.insert(u34.clone(), evaluation("u34", 58.0));
@@ -12527,6 +14075,7 @@ mod tests {
                 connections,
                 interface: Default::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -12584,6 +14133,7 @@ mod tests {
             nodes: history_fixture().root.nodes,
             connections: history_fixture().root.connections,
             definitions: Vec::new(),
+            notes: Vec::new(),
         };
         let text = serde_json::to_string(&payload).expect("serialize");
         let decoded: NodeClipboard = serde_json::from_str(&text).expect("deserialize");
@@ -12625,6 +14175,7 @@ mod tests {
             ],
             connections: Vec::new(),
             groups: Vec::new(),
+            notes: Vec::new(),
         };
         let mut source = GraphDocument::new("source");
         source.definitions.push(definition);
@@ -12641,7 +14192,7 @@ mod tests {
             .into_iter()
             .map(|id| Box::leak(id.into_boxed_str()) as &str)
             .collect();
-        let payload = clipboard_payload(&source, &selected).expect("payload");
+        let payload = clipboard_payload(&source, &selected, &HashSet::new()).expect("payload");
         assert_eq!(payload.definitions.len(), 1);
         let target = GraphDocument::new("target");
         let (commands, _, _) = paste_plan(&target, payload, None);
@@ -12681,7 +14232,8 @@ mod tests {
     fn duplicate_plan_copies_selection_with_fresh_ids_and_offset() {
         let document = history_fixture();
         let selected: HashSet<&str> = document.nodes.iter().map(|node| node.id.as_str()).collect();
-        let payload = clipboard_payload(&document, &selected).expect("selection payload");
+        let payload =
+            clipboard_payload(&document, &selected, &HashSet::new()).expect("selection payload");
         let (commands, selected, _) = paste_plan(&document, payload, None);
         let added: Vec<&GraphNode> = commands
             .iter()
@@ -13325,7 +14877,7 @@ mod tests {
         };
         let mut sketch_graph = GraphDocument::new("sketch-transform");
         sketch_graph.nodes =
-            vec![node("s0", "spline"), node("t0", "translate"), node("roof", "surfaceloft")];
+            vec![node("s0", "spline"), node("t0", "translate"), node("roof", "loft")];
         sketch_graph.connections = vec![
             GraphConnection {
                 from: "s0".into(),
@@ -13408,6 +14960,7 @@ mod tests {
             debug_tab: DebugTab::Camera,
             cable_routing: "bezier-routing".to_owned(),
             tool_dock_offset_y: 12.0,
+            dock_mode: "surfacing".to_owned(),
             tool_dock_shortcut: "Cmd+M".to_owned(),
             tool_search_shortcut: "Cmd+F".to_owned(),
             recent_files: vec!["/tmp/one.nodecraft".to_owned(), "/tmp/two.nodecraft".to_owned()],
@@ -13426,6 +14979,7 @@ mod tests {
         assert_eq!(parsed.debug_tab, DebugTab::Camera);
         assert_eq!(parsed.cable_routing, "bezier-routing");
         assert_eq!(parsed.tool_dock_offset_y, 12.0);
+        assert_eq!(parsed.dock_mode, "surfacing");
     }
 
     #[test]
@@ -13539,7 +15093,7 @@ mod tests {
         document.nodes = vec![
             node("sketch", "sketch", json!({}), 0.0),
             node("translate", "translate", json!({}), 100.0),
-            node("loft", "surfaceloft", json!({}), 200.0),
+            node("loft", "loft", json!({}), 200.0),
         ];
         document.connections = vec![
             nodecraft_session::GraphConnection {
@@ -13558,11 +15112,78 @@ mod tests {
         document
     }
 
+    /// The inspector's list moves a Loft's sections between its ports: each wire keeps the
+    /// output it comes from, and undo puts the wires back.
+    #[test]
+    fn a_new_section_order_moves_the_wires_between_the_loft_ports() {
+        let mut document = GraphDocument::new("order");
+        for (id, node_type) in
+            [("a", "sketch"), ("b", "translate"), ("c", "sketch"), ("d", "sketch"), ("l", "loft")]
+        {
+            document.nodes.push(GraphNode {
+                expressions: Default::default(),
+                id: id.into(),
+                node_type: node_type.into(),
+                values: json!({}),
+                suppressed: false,
+                x: 0.0,
+                y: 0.0,
+            });
+        }
+        // Wired top first, so the order of the loft is not that of the wires.
+        for (from, input, out) in [
+            ("d", "top", "sketch"),
+            ("b", "sections", "shape"),
+            ("c", "sections", "sketch"),
+            ("a", "bottom", "sketch"),
+        ] {
+            document.connections.push(GraphConnection {
+                from: from.into(),
+                to: "l".into(),
+                input: input.into(),
+                out: out.into(),
+            });
+        }
+        let wires = |session: &Session| -> Vec<(String, String, String)> {
+            loft_section_wires(session.document(), "l")
+                .into_iter()
+                .map(|link| (link.from, link.input, link.out))
+                .collect()
+        };
+        let row = |from: &str, input: &str, out: &str| {
+            (from.to_owned(), input.to_owned(), out.to_owned())
+        };
+        let mut session = Session::new(document);
+        let before = wires(&session);
+        assert_eq!(
+            before,
+            [
+                row("a", "bottom", "sketch"),
+                row("b", "sections", "shape"),
+                row("c", "sections", "sketch"),
+                row("d", "top", "sketch")
+            ]
+        );
+        let links = loft_section_wires(session.document(), "l");
+        session.apply_commands(&reorder_loft_commands(&links, &[1, 0, 3, 2])).expect("reorder");
+        assert_eq!(
+            wires(&session),
+            [
+                row("b", "bottom", "shape"),
+                row("a", "sections", "sketch"),
+                row("d", "sections", "sketch"),
+                row("c", "top", "sketch")
+            ]
+        );
+        session.undo().expect("undo");
+        assert_eq!(wires(&session), before);
+    }
+
     #[test]
     fn copying_a_single_node_does_not_copy_external_links() {
         let document = clipboard_fixture();
         let selected: HashSet<&str> = ["translate"].into_iter().collect();
-        let payload = clipboard_payload(&document, &selected).expect("payload");
+        let payload = clipboard_payload(&document, &selected, &HashSet::new()).expect("payload");
         assert_eq!(payload.nodes.len(), 1);
         assert!(payload.connections.is_empty());
     }
@@ -13571,7 +15192,7 @@ mod tests {
     fn copying_a_source_does_not_copy_its_outgoing_link() {
         let document = clipboard_fixture();
         let selected: HashSet<&str> = ["sketch"].into_iter().collect();
-        let payload = clipboard_payload(&document, &selected).expect("payload");
+        let payload = clipboard_payload(&document, &selected, &HashSet::new()).expect("payload");
         assert_eq!(payload.nodes.len(), 1);
         assert!(payload.connections.is_empty());
     }
@@ -13580,7 +15201,7 @@ mod tests {
     fn copying_a_multiselect_keeps_internal_links_only() {
         let document = clipboard_fixture();
         let selected: HashSet<&str> = ["translate", "loft"].into_iter().collect();
-        let payload = clipboard_payload(&document, &selected).expect("payload");
+        let payload = clipboard_payload(&document, &selected, &HashSet::new()).expect("payload");
         assert_eq!(payload.nodes.len(), 2);
         assert_eq!(payload.connections.len(), 1);
         assert_eq!(payload.connections[0].from, "translate");
@@ -13591,9 +15212,11 @@ mod tests {
     fn pasting_single_loft_does_not_restore_upstream_sections() {
         let document = clipboard_fixture();
         let selected: HashSet<&str> = ["loft"].into_iter().collect();
-        let payload = clipboard_payload(&document, &selected).expect("payload");
+        let payload = clipboard_payload(&document, &selected, &HashSet::new()).expect("payload");
         let (commands, _, _) = paste_plan(&document, payload, None);
-        assert!(commands.iter().any(|command| matches!(command, Command::AddNode { node } if node.node_type == "surfaceloft")));
+        assert!(commands.iter().any(
+            |command| matches!(command, Command::AddNode { node } if node.node_type == "loft")
+        ));
         assert!(!commands.iter().any(
             |command| matches!(command, Command::Connect { input, .. } if input == "sections")
         ));
@@ -13603,7 +15226,7 @@ mod tests {
     fn pasting_sources_and_loft_together_reconnects_new_sources() {
         let document = clipboard_fixture();
         let selected: HashSet<&str> = ["sketch", "translate", "loft"].into_iter().collect();
-        let payload = clipboard_payload(&document, &selected).expect("payload");
+        let payload = clipboard_payload(&document, &selected, &HashSet::new()).expect("payload");
         let (commands, _, _) = paste_plan(&document, payload, None);
         assert!(commands.iter().any(|command| matches!(
             command,
@@ -13616,10 +15239,12 @@ mod tests {
     fn pasting_into_a_document_without_the_source_drops_the_cable() {
         let source = clipboard_fixture();
         let selected: HashSet<&str> = ["loft"].into_iter().collect();
-        let payload = clipboard_payload(&source, &selected).expect("payload");
+        let payload = clipboard_payload(&source, &selected, &HashSet::new()).expect("payload");
         let destination = GraphDocument::new("destination");
         let (commands, _, _) = paste_plan(&destination, payload, None);
-        assert!(commands.iter().any(|command| matches!(command, Command::AddNode { node } if node.node_type == "surfaceloft")));
+        assert!(commands.iter().any(
+            |command| matches!(command, Command::AddNode { node } if node.node_type == "loft")
+        ));
         assert!(!commands.iter().any(|command| matches!(command, Command::Connect { .. })));
     }
 
@@ -13627,7 +15252,7 @@ mod tests {
     fn pasted_nodes_apply_to_the_session() {
         let document = clipboard_fixture();
         let selected: HashSet<&str> = ["translate", "loft"].into_iter().collect();
-        let payload = clipboard_payload(&document, &selected).expect("payload");
+        let payload = clipboard_payload(&document, &selected, &HashSet::new()).expect("payload");
         let (commands, _, _) = paste_plan(&document, payload, None);
         let mut session = Session::new(document);
         session.apply_commands(&commands).expect("paste");
@@ -13724,10 +15349,6 @@ mod tests {
         assert_eq!(NodeCraftApp::auto_connect_ports("primitive", "look"), Some(("shape", "shape")));
         assert_eq!(NodeCraftApp::auto_connect_ports("primitive", "boolean"), Some(("a", "shape")));
         assert_eq!(NodeCraftApp::auto_connect_ports("sketch", "loft"), Some(("bottom", "sketch")));
-        assert_eq!(
-            NodeCraftApp::auto_connect_ports("spline", "surfaceloft"),
-            Some(("sections", "sketch"))
-        );
         assert_eq!(NodeCraftApp::auto_connect_ports("exporter", "chamfer"), None);
         assert_eq!(NodeCraftApp::auto_connect_ports("groupoutput", "graph"), None);
         assert_eq!(NodeCraftApp::auto_connect_ports("primitive", "primitive"), None);
@@ -13829,6 +15450,7 @@ mod tests {
             name: "Chassis".into(),
             color: "#334155".into(),
             nodes: vec!["box".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 300.0,
@@ -14103,7 +15725,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 560.0));
         let workspace = egui::Rect::from_min_size(egui::pos2(0.0, 32.0), egui::vec2(1280.0, 528.0));
         let panel = app.node_editor.panel_rect(workspace);
-        app.open_tool_menu(tool_dock::ToolSection::Modify, false);
+        app.open_tool_menu(nodecraft_node_contract::DockSection::Modify, false);
 
         let menu_id =
             egui::LayerId::new(POPUP_MENU_LAYER_ORDER, egui::Id::new("node-tool-dock-menu"));

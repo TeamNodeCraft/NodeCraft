@@ -413,8 +413,68 @@ pub fn find_profiles(sketch: &Sketch) -> Vec<Profile> {
 
     // Chain open segments into closed loops by endpoint proximity.
     let chained = chain_closed_loops(&open_segs, 1.0e-4);
+    standalone_loops.extend(chained);
+    profiles_from_loops(standalone_loops)
+}
+
+/// The line that `first` and `second`, two lines end to end, come to when the second runs
+/// back over the first: `Some(None)` when it ends where the first began. `None` when they do
+/// not fold, that is when there is more than `width` between them anywhere.
+fn folded(first: Seg2, second: Seg2, width: f64) -> Option<Option<Seg2>> {
+    let (Seg2::Line { a, b }, Seg2::Line { a: turn, b: end }) = (first, second) else {
+        return None;
+    };
+    let (out, back) = (b - a, end - turn);
+    if out.dot(back) >= 0.0 {
+        return None;
+    }
+    // The far end of the shorter line, from the longer one's line.
+    let (long, short) = if out.length() >= back.length() { (out, back) } else { (back, out) };
+    let apart = (long.x * short.y - long.y * short.x).abs() / long.length();
+    if apart > width {
+        return None;
+    }
+    Some((a.distance(end) > width).then_some(Seg2::Line { a, b: end }))
+}
+
+/// `loop2` without its folds: where a line runs back over the line before it, the two enclose
+/// nothing, and a body built on them has walls that lie on each other. The outline goes
+/// straight to where the second line ends. Lines are one over the other when the kernel cannot
+/// tell them apart, at its own resolution.
+fn without_folds(mut loop2: Loop2) -> Loop2 {
+    let width = nodecraft_kernel_profile::document().resolution().zone().mm();
+    let segs = &mut loop2.segs;
+    let mut at = 0;
+    while at < segs.len() && segs.len() > 1 {
+        let next = (at + 1) % segs.len();
+        let Some(line) = folded(segs[at], segs[next], width) else {
+            at += 1;
+            continue;
+        };
+        match line {
+            Some(line) => {
+                segs[at] = line;
+                segs.remove(next);
+            }
+            None => {
+                segs.remove(at.max(next));
+                segs.remove(at.min(next));
+            }
+        }
+        // What is left may fold with the line before it, or be the loop's last line now.
+        at = at.saturating_sub(2);
+    }
+    loop2
+}
+
+/// The profiles of `loops`, each with the indices of the curves it was drawn with: every
+/// loop turned to its canonical direction and rid of its folds, and each loop inside a larger
+/// one made a hole of it.
+#[must_use]
+pub fn profiles_from_loops(loops: Vec<(Loop2, Vec<usize>)>) -> Vec<Profile> {
     let mut all_loops: Vec<(Loop2, Vec<usize>, f64)> = Vec::new();
-    for (mut l, curves) in standalone_loops.into_iter().chain(chained) {
+    for (l, curves) in loops {
+        let mut l = without_folds(l);
         let area = loop_signed_area(&l);
         if area.abs() < 1.0e-6 {
             continue;
@@ -565,6 +625,58 @@ mod tests {
         assert_eq!(profiles[0].region.holes.len(), 1);
         let expected_area = 400.0 - std::f64::consts::PI * 9.0;
         assert!((profiles[0].area - expected_area).abs() < 1.0, "area {}", profiles[0].area);
+    }
+
+    /// The one outline of the closed polygon through `points`.
+    fn outline(points: &[[f64; 2]]) -> Profile {
+        let mut sketch = Sketch::new();
+        let ids: Vec<usize> =
+            points.iter().map(|p| sketch.add_point(Vec2::new(p[0], p[1]), None).unwrap()).collect();
+        for (i, &a) in ids.iter().enumerate() {
+            sketch.add_line_pts(a, ids[(i + 1) % ids.len()], None).unwrap();
+        }
+        let mut profiles = find_profiles(&sketch);
+        assert_eq!(profiles.len(), 1);
+        profiles.remove(0)
+    }
+
+    /// Lines that run back over the line before them enclose nothing, so they go, wherever in
+    /// the loop they are; what the outline encloses stays.
+    #[test]
+    fn lines_that_double_back_are_not_in_the_outline() {
+        let square = [[20.0, 0.0], [20.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
+        for (what, fold, lines) in [
+            ("back and on again", vec![[12.0, 0.0], [6.0, 0.0]], 5),
+            ("back past where it began", vec![[-5.0, 0.0], [12.0, 0.0], [6.0, 0.0]], 5),
+            ("a spike past the corner", vec![[25.0, 0.0]], 4),
+            (
+                "a spike along the side and out again",
+                vec![[25.0, 0.0], [22.0, 0.0], [30.0, 0.0]],
+                4,
+            ),
+        ] {
+            let points: Vec<[f64; 2]> = fold.into_iter().chain(square).collect();
+            for start in 0..points.len() {
+                let mut turned = points.clone();
+                turned.rotate_left(start);
+                let found = outline(&turned);
+                let count = found.region.outer.segs.len();
+                assert!(count <= lines, "{what} from {start}: {count} lines");
+                assert!((found.area - 200.0).abs() < 1.0e-9, "{what}: area {}", found.area);
+                for (i, seg) in found.region.outer.segs.iter().enumerate() {
+                    let next = found.region.outer.segs[(i + 1) % count];
+                    assert!(seg_end(*seg).dist(seg_start(next)) < 1.0e-9, "{what}: open");
+                }
+            }
+        }
+    }
+
+    /// A thin point is a shape: it stays unless the kernel cannot tell its two sides apart.
+    #[test]
+    fn a_thin_point_stays_in_the_outline() {
+        let thin =
+            [[0.0, 0.0], [20.0, 0.0], [40.0, 0.001], [20.0, 0.002], [20.0, 10.0], [0.0, 10.0]];
+        assert_eq!(outline(&thin).region.outer.segs.len(), 6);
     }
 
     #[test]

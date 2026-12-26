@@ -420,15 +420,10 @@ impl SpatialFieldSpec {
 fn tess_spec_for(
     brep: &Brep,
     tolerance: f64,
-    preview_detail: Option<u8>,
     size_field: Option<&SpatialFieldSpec>,
     display_angle: bool,
 ) -> Result<TessSpec, String> {
-    let size = brep_extent(brep);
-    let chord = match preview_detail {
-        None => tolerance.max(1.0e-5),
-        Some(detail) => (size / (12.0 * 2.0_f64.powi(i32::from(detail.min(8))))).max(1.0e-5),
-    };
+    let chord = tolerance.max(1.0e-5);
     let tol = if display_angle {
         ScxMeshTolerance::display(chord)
     } else {
@@ -690,18 +685,32 @@ pub fn plan_kernel_spatial(
     plan_kernel_with(brep, base_chord, None, Some(field))
 }
 
-fn plan_kernel_with(
+/// How many times a display mesh is tried again at twice the chord when the kernel's mesher
+/// gives up on a face at the chord asked for.
+const COARSER_TRIES: usize = 5;
+
+/// The display mesh of `brep`, as fine as asked for or, where a face cannot be meshed that
+/// finely, at the finest coarser chord that draws every face. The mesher leaves such a face
+/// out (or refuses the body), so taking its first answer would make the face vanish as the
+/// camera comes closer.
+fn display_mesh_for(
     brep: &Brep,
     tolerance: f64,
     preview_detail: Option<u8>,
     size_field: Option<&SpatialFieldSpec>,
-) -> Result<TessPlanData, String> {
+) -> Result<(scx_tess::DisplayMesh, scx_tess::PlanStats), String> {
     plan_stats::note();
-    let spec = tess_spec_for(brep, tolerance, preview_detail, size_field, true)?;
-    let mut budget = Budget::unlimited();
-    let stop = Stop::new();
-    let (display_mesh, planned) = SCX_DISPLAY_CACHE
-        .with(|cache| {
+    let mut chord = match preview_detail {
+        None => tolerance,
+        Some(detail) => brep_extent(brep) / (12.0 * 2.0_f64.powi(i32::from(detail.min(8)))),
+    };
+    let mut best: Option<(scx_tess::DisplayMesh, scx_tess::PlanStats)> = None;
+    let mut first_error = None;
+    for _ in 0..=COARSER_TRIES {
+        let spec = tess_spec_for(brep, chord, size_field, true)?;
+        let mut budget = Budget::unlimited();
+        let stop = Stop::new();
+        let tried = SCX_DISPLAY_CACHE.with(|cache| {
             scx_tess::display_mesh_cached(
                 brep.inner(),
                 &spec,
@@ -709,8 +718,33 @@ fn plan_kernel_with(
                 &mut budget,
                 &stop,
             )
-        })
-        .map_err(|error| format!("tessellation plan: {error}"))?;
+        });
+        match tried {
+            Ok(made) => {
+                let left_out = made.1.unmeshed.len();
+                if best.as_ref().is_none_or(|(_, kept)| left_out < kept.unmeshed.len()) {
+                    best = Some(made);
+                }
+                if left_out == 0 {
+                    break;
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert_with(|| format!("tessellation: {error}"));
+            }
+        }
+        chord *= 2.0;
+    }
+    best.ok_or_else(|| first_error.unwrap_or_else(|| "tessellation: no mesh".to_owned()))
+}
+
+fn plan_kernel_with(
+    brep: &Brep,
+    tolerance: f64,
+    preview_detail: Option<u8>,
+    size_field: Option<&SpatialFieldSpec>,
+) -> Result<TessPlanData, String> {
+    let (display_mesh, planned) = display_mesh_for(brep, tolerance, preview_detail, size_field)?;
     let (data, _) = build_plan_from_scx(brep, ScxMeshView::from_display(&display_mesh), &planned);
     Ok(data)
 }
@@ -740,7 +774,7 @@ pub fn tessellate_kernel_spatial(
 /// geometric checks). Never uses sampled display proofs.
 pub fn tessellate_for_export(brep: &Brep, tolerance: f64) -> Result<TessDisplay, String> {
     plan_stats::note();
-    let spec = tess_spec_for(brep, tolerance, None, None, false)?;
+    let spec = tess_spec_for(brep, tolerance, None, false)?;
     let mut budget = Budget::unlimited();
     let stop = Stop::new();
     let (mesh, planned) = scx_tess::plan(brep.inner(), &spec, &mut budget, &stop)
@@ -754,21 +788,7 @@ fn tessellate_kernel_with(
     preview_detail: Option<u8>,
     size_field: Option<&SpatialFieldSpec>,
 ) -> Result<TessDisplay, String> {
-    plan_stats::note();
-    let spec = tess_spec_for(brep, tolerance, preview_detail, size_field, true)?;
-    let mut budget = Budget::unlimited();
-    let stop = Stop::new();
-    let (display_mesh, planned) = SCX_DISPLAY_CACHE
-        .with(|cache| {
-            scx_tess::display_mesh_cached(
-                brep.inner(),
-                &spec,
-                &mut cache.borrow_mut(),
-                &mut budget,
-                &stop,
-            )
-        })
-        .map_err(|error| format!("tessellation: {error}"))?;
+    let (display_mesh, planned) = display_mesh_for(brep, tolerance, preview_detail, size_field)?;
     Ok(tess_display_from_scx_view(brep, ScxMeshView::from_display(&display_mesh), &planned))
 }
 

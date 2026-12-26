@@ -15,6 +15,6 @@ pub use model::{
     SketchError, SketchView, Vec2,
 };
 pub use ops::{apply_json_ops, fillet_corner, trim_curve};
-pub use profiles::{Profile, find_profiles, loop_polyline, sample_curve};
+pub use profiles::{Profile, find_profiles, loop_polyline, profiles_from_loops, sample_curve};
 pub use scx_profile::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, SketchPlane};
 pub use solver::{SolveReport, SolveStatus, solve};

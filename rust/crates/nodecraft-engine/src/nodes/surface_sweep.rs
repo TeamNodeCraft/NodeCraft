@@ -5,20 +5,26 @@
 
 use std::f64::consts::TAU;
 
+use nodecraft_exact::Affine3;
 use nodecraft_solidcore::scx_make;
+use nodecraft_solidcore::scx_num::budget::Budget;
 use nodecraft_solidcore::scx_num::frame::Frame;
 use nodecraft_solidcore::scx_num::units::Length;
-use nodecraft_solidcore::scx_num::vector2d::Point2;
-use nodecraft_solidcore::scx_num::vector3d::{Point3, Vec3};
-use nodecraft_solidcore::scx_nurbs_surface::{Net, fit};
-use nodecraft_solidcore::scx_planar::{Polycurve, Segment};
+use nodecraft_solidcore::scx_num::vector3d::Vec3;
+use nodecraft_solidcore::scx_paths;
 use nodecraft_solidcore::{Brep, SolidBody};
-use scx_profile::Seg2;
 
-use super::{BuiltinNode, NodeView, PartEval};
+use super::{BuiltinNode, NodeView, PartEval, sweep};
+use crate::exact_curves::{CurveChain, point3};
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
-use crate::sketch::CurveKind;
 use crate::{Part, RequestIndex, SketchOutput};
+
+/// How far a curve that is not in one plane with its axis turns between two sections of its
+/// surface. The surface is cubic between them: at this step it strays from the true circle by
+/// less than a millionth of the radius.
+const REVOLVE_STEP_DEGREES: f64 = 7.5;
+/// The fewest steps of such a surface, for the cubic to have the sections it needs.
+const MIN_REVOLVE_STEPS: f64 = 3.0;
 
 const EXTRUDE_BODY_NAME: &str = "Surface Extrude";
 const REVOLVE_BODY_NAME: &str = "Surface Revolve";
@@ -387,6 +393,25 @@ fn sketch_plane_normal(sketch: &SketchOutput) -> [f64; 3] {
 // Geometry & sheet construction
 // ---------------------------------------------------------------------------
 
+/// The open sheet through `sections`, copies of one chain in order: straight between two of
+/// them, cubic through more. A closed chain makes a tube with no slit.
+///
+/// The sections go to the kernel as already matched. Its plain sheet loft starts each closed
+/// section where it lies nearest the one before, which twists copies set to one side.
+fn sheet_through(
+    kernel: &mut crate::kernel_pool::Kernel,
+    sections: &[CurveChain],
+) -> Result<Brep, String> {
+    let sides: Vec<_> = sections.iter().map(CurveChain::sides).collect();
+    kernel
+        .with_cx(|cx| {
+            let ends = [scx_make::loft::LoftEnd::Free; 2];
+            scx_make::loft::loft_sheet_with_ends(&sides, ends, cx)
+        })
+        .map(|made| Brep::new(made.body))
+        .map_err(|error| format!("surface sheet: {error}"))
+}
+
 fn extrude_surface_sheet(
     kernel: &mut crate::kernel_pool::Kernel,
     profile: &SketchOutput,
@@ -394,47 +419,29 @@ fn extrude_surface_sheet(
     distance: f64,
     symmetric: bool,
 ) -> Result<Brep, String> {
-    let (start_d, end_d) =
-        if symmetric { (-0.5 * distance, 0.5 * distance) } else { (0.0, distance) };
+    let chain = profile.exact_path("Surface Extrude profile")?;
+    let (from, to) = if symmetric { (-0.5 * distance, 0.5 * distance) } else { (0.0, distance) };
 
-    // Fast exact analytic path: planar 2D sketch extruded along its plane normal.
-    if profile.path_3d.is_none() {
-        let (origin, x_ax, _y_ax, z_ax) = sketch_plane_axes(profile);
-        let alignment = dot3(dir, z_ax);
-        if alignment.abs() > 1.0 - 1.0e-6
-            && let Some(poly) = sketch_to_polycurve(profile)
+    // A curve across the direction sweeps planes and cylinders where it has lines and arcs.
+    let up = Vec3::new(dir[0], dir[1], dir[2]);
+    let hint = if up.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    if let Some(frame) = chain.start().and_then(|start| Frame::new(start, up, hint))
+        && let Some((poly, joins)) = chain.in_plane(&frame)
+    {
+        let span =
+            scx_make::Span::new(Length::from_mm(from.min(to)), Length::from_mm(from.max(to)));
+        if let Ok(made) =
+            kernel.with_cx(|cx| scx_make::extrude_sheet_joined(&poly, &joins, &frame, span, cx))
         {
-            let sign = if alignment >= 0.0 { 1.0 } else { -1.0 };
-            let span =
-                scx_make::Span::new(Length::from_mm(start_d * sign), Length::from_mm(end_d * sign));
-            if let Some(frame) = Frame::new(
-                Point3::new(origin[0], origin[1], origin[2]),
-                Vec3::new(z_ax[0], z_ax[1], z_ax[2]),
-                Vec3::new(x_ax[0], x_ax[1], x_ax[2]),
-            ) && let Ok(made) =
-                kernel.with_cx(|cx| scx_make::extrude_sheet(&poly, &frame, span, cx))
-            {
-                return Ok(Brep::new(made.body));
-            }
+            return Ok(Brep::new(made.body));
         }
     }
 
-    // General exact NURBS ruled-sheet path (handles 3D curves, splines, and oblique directions).
-    let raw = extract_world_polyline(profile)?;
-    let is_closed = raw.len() >= 3 && dist3(raw[0], *raw.last().unwrap()) < 1.0e-5;
-    let u_samples = raw.len().clamp(4, 64);
-    let curve_pts = resample_polyline(&raw, u_samples, is_closed);
-    let u_count = curve_pts.len();
-
-    let mut grid = Vec::with_capacity(u_count * 2);
-    for p in &curve_pts {
-        let p0 = add3(*p, scale3(dir, start_d));
-        let p1 = add3(*p, scale3(dir, end_d));
-        grid.push(p0);
-        grid.push(p1);
-    }
-
-    build_nurbs_sheet(kernel, u_count, 2, grid, (u_count - 1).min(3), 1)
+    let moved = |by: f64| {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        chain.transformed(&Affine3::from_linear_translation(identity, scale3(dir, by)))
+    };
+    sheet_through(kernel, &[moved(from)?, moved(to)?])
 }
 
 fn revolve_surface_sheet(
@@ -444,74 +451,70 @@ fn revolve_surface_sheet(
     axis_dir: [f64; 3],
     angle_deg: f64,
 ) -> Result<Brep, String> {
-    // Fast exact analytic path: planar 2D sketch whose plane contains the revolution axis.
-    if profile.path_3d.is_none() {
-        let (o_s, x_s, y_s, n_s) = sketch_plane_axes(profile);
-        let delta = sub3(o_s, origin);
-        if dot3(axis_dir, n_s).abs() < 1.0e-6 && dot3(delta, n_s).abs() < 1.0e-6 {
-            let x_r = cross3(axis_dir, n_s);
-            let y_r = axis_dir;
-            if let Some(rev_frame) = Frame::new(
-                Point3::new(origin[0], origin[1], origin[2]),
-                Vec3::new(n_s[0], n_s[1], n_s[2]),
-                Vec3::new(x_r[0], x_r[1], x_r[2]),
-            ) {
-                let tx = dot3(delta, x_r);
-                let ty = dot3(delta, y_r);
-                let r00 = dot3(x_s, x_r);
-                let r01 = dot3(y_s, x_r);
-                let r10 = dot3(x_s, y_r);
-                let r11 = dot3(y_s, y_r);
-                let rot = r10.atan2(r00);
-                if let Some(poly) =
-                    sketch_to_transformed_polycurve(profile, tx, ty, r00, r01, r10, r11, rot)
-                {
-                    let turn = if angle_deg.abs() >= 360.0 - 1.0e-6 {
-                        scx_make::Turn::Full
-                    } else {
-                        let rad = angle_deg.to_radians();
-                        if rad > 0.0 {
-                            scx_make::Turn::Partial { from: 0.0, to: rad }
-                        } else {
-                            scx_make::Turn::Partial { from: rad, to: 0.0 }
-                        }
-                    };
-                    if let Ok(made) = kernel
-                        .with_cx(|cx| scx_make::revolve_open(&poly, &[], &rev_frame, turn, cx))
-                    {
-                        return Ok(Brep::new(made.body));
-                    }
-                }
-            }
+    let chain = profile.exact_path("Surface Revolve profile")?;
+    let full = angle_deg.abs() >= 360.0 - 1.0e-6;
+    let angle = if full { angle_deg.signum() * TAU } else { angle_deg.to_radians() };
+
+    // A curve in one plane with the axis turns to cylinders, cones, spheres and tori where it
+    // has lines and arcs. The plane is the one through the axis and its farthest point.
+    let axis = Vec3::new(axis_dir[0], axis_dir[1], axis_dir[2]);
+    let centre = point3(origin);
+    let out = chain
+        .polyline()
+        .into_iter()
+        .map(|p| {
+            let from_centre = point3(p) - centre;
+            from_centre - axis * from_centre.dot(axis)
+        })
+        .max_by(|a, b| a.length().total_cmp(&b.length()))
+        .ok_or("Surface Revolve: the profile has no points.")?;
+    if let Some(frame) = Frame::new(centre, out.cross(axis), out)
+        && let Some((poly, joins)) = chain.in_plane(&frame)
+    {
+        let turn = if full {
+            scx_make::Turn::Full
+        } else {
+            scx_make::Turn::Partial { from: angle.min(0.0), to: angle.max(0.0) }
+        };
+        if let Ok(made) =
+            kernel.with_cx(|cx| scx_make::revolve_open(&poly, &joins, &frame, turn, cx))
+        {
+            return Ok(Brep::new(made.body));
         }
     }
 
-    // General exact NURBS sheet revolution (supports 3D curves, splines, and arbitrary axis placement).
-    let raw = extract_world_polyline(profile)?;
-    let is_closed = raw.len() >= 3 && dist3(raw[0], *raw.last().unwrap()) < 1.0e-5;
-    let u_samples = raw.len().clamp(4, 48);
-    let curve_pts = resample_polyline(&raw, u_samples, is_closed);
-    let u_count = curve_pts.len();
+    let steps = (angle_deg.abs() / REVOLVE_STEP_DEGREES).ceil().max(MIN_REVOLVE_STEPS);
+    let sections = (0..=steps as usize)
+        .map(|step| chain.transformed(&turn_about(origin, axis_dir, angle * step as f64 / steps)))
+        .collect::<Result<Vec<_>, _>>()?;
+    sheet_through(kernel, &sections)
+}
 
-    let is_full = angle_deg.abs() >= 360.0 - 1.0e-6;
-    let total_rad = if is_full {
-        // Tiny slit keeps clamped NURBS seam strictly orientable and non-self-intersecting.
-        angle_deg.signum() * TAU * 0.995
-    } else {
-        angle_deg.to_radians()
-    };
-    let v_count = ((angle_deg.abs() / 15.0).ceil() as usize).clamp(8, 48) + 1;
+/// The turn by `angle` about the axis through `origin` along the unit vector `axis`.
+fn turn_about(origin: [f64; 3], axis: [f64; 3], angle: f64) -> Affine3 {
+    let still = rotate_around_axis([0.0; 3], origin, axis, angle);
+    let column = |unit: [f64; 3]| sub3(rotate_around_axis(unit, origin, axis, angle), still);
+    let (x, y, z) = (column([1.0, 0.0, 0.0]), column([0.0, 1.0, 0.0]), column([0.0, 0.0, 1.0]));
+    placed_axes(x, y, z, still)
+}
 
-    let mut grid = Vec::with_capacity(u_count * v_count);
-    for p in &curve_pts {
-        for j in 0..v_count {
-            let t = (j as f64) / ((v_count - 1) as f64);
-            let theta = total_rad * t;
-            grid.push(rotate_around_axis(*p, origin, axis_dir, theta));
-        }
-    }
+/// The map that takes the world axes to `x`, `y`, `z` and the origin to `at`.
+fn placed_axes(x: [f64; 3], y: [f64; 3], z: [f64; 3], at: [f64; 3]) -> Affine3 {
+    Affine3::from_linear_translation(
+        [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]],
+        at,
+    )
+}
 
-    build_nurbs_sheet(kernel, u_count, v_count, grid, (u_count - 1).min(3), (v_count - 1).min(3))
+/// Whether a sweep is refused because the profile reaches past the centre of a bend. A solid
+/// would cross itself there; a sheet may still be wanted, so it is made through sections.
+fn is_tight_bend(error: &scx_paths::PathSweepCause) -> bool {
+    matches!(
+        error,
+        scx_paths::PathSweepCause::Make(scx_make::MakeError::Refused(
+            scx_make::Refusal::TightArc { .. }
+        ))
+    )
 }
 
 fn sweep_surface_sheet(
@@ -521,62 +524,75 @@ fn sweep_surface_sheet(
     twist_deg: f64,
     end_scale: f64,
 ) -> Result<Brep, String> {
-    let raw_profile = extract_world_polyline(profile)?;
-    let raw_path = extract_world_polyline(path)?;
+    let chain = profile.exact_path("Surface Sweep profile")?;
 
-    let prof_closed =
-        raw_profile.len() >= 3 && dist3(raw_profile[0], *raw_profile.last().unwrap()) < 1.0e-5;
-    let u_samples = raw_profile.len().clamp(6, 48);
-    let prof_pts = resample_polyline(&raw_profile, u_samples, prof_closed);
-    let u_count = prof_pts.len();
+    // A flat profile takes the solid Sweep's route: walls by kind along lines and arcs, mitred
+    // at the path's corners.
+    let (origin, x, _, z) = sketch_plane_axes(profile);
+    if profile.path_3d.is_none()
+        && let Some(own) = Frame::new(point3(origin), Vec3::from_array(z), Vec3::from_array(x))
+        && let Some((poly, joins)) = chain.in_plane(&own)
+    {
+        let point_path = sweep::sketch_to_point_path(path)?;
+        let start = sweep::point_path_start_frame(&point_path)?;
+        let frame = scx_make::PathFrame::Shaped(scx_make::Shape {
+            orientation: scx_make::Orientation::Perpendicular,
+            twist: twist_deg.to_radians(),
+            end_scale,
+        });
+        let mut budget = Budget::unlimited();
+        let made = kernel.with_cx(|cx| {
+            scx_paths::sweep_point_path_open_joined(
+                &poly,
+                &joins,
+                &start,
+                &point_path,
+                &frame,
+                cx,
+                &mut budget,
+            )
+        });
+        match made {
+            Ok(made) => return Ok(Brep::new(made.body)),
+            Err(error) if sweep::takes_station_sweep(&error) || is_tight_bend(&error) => {}
+            Err(error) => return Err(format!("Surface Sweep: {error:?}")),
+        }
+    }
 
-    let v_samples = raw_path.len().clamp(8, 64);
-    let path_pts = resample_polyline(&raw_path, v_samples, false);
-    let v_count = path_pts.len();
+    let raw_path = path.world_path()?;
+    let path_pts = resample_polyline(&raw_path, raw_path.len().clamp(8, 64));
 
     // Compute rotation-minimizing (Bishop / parallel-transport) frames along the path.
     let frames = compute_rmf_frames(&path_pts)?;
 
-    // Express profile in local 2D/3D coordinates relative to the profile's own frame,
-    // then map onto each station frame along the path with interpolated twist & scale.
-    let (prof_origin, prof_x, prof_y, prof_z) = if profile.path_3d.is_none() {
-        let (o, x, y, z) = sketch_plane_axes(profile);
-        (o, x, y, z)
+    // The profile is held in its own sketch axes, or a 3D curve where it lies at the path's
+    // start, and carried to each station with the twist and scale reached there.
+    let (origin, x, y, z) = if profile.path_3d.is_none() {
+        sketch_plane_axes(profile)
     } else {
-        // For a 3D profile curve, anchor relative to the start of the path using frame[0].
         (path_pts[0], frames[0].normal, frames[0].binormal, frames[0].tangent)
     };
+    let to_profile_axes = placed_axes(x, y, z, origin).inverse();
 
-    let local_prof: Vec<[f64; 3]> = prof_pts
+    let last = (frames.len() - 1) as f64;
+    let sections = frames
         .iter()
-        .map(|&p| {
-            let rel = sub3(p, prof_origin);
-            [dot3(rel, prof_x), dot3(rel, prof_y), dot3(rel, prof_z)]
-        })
-        .collect();
-
-    let twist_rad = twist_deg.to_radians();
-    let mut grid = Vec::with_capacity(u_count * v_count);
-    for &lp in &local_prof {
-        for (j, st) in frames.iter().enumerate() {
-            let s = (j as f64) / ((v_count - 1) as f64);
-            let scale = 1.0 + (end_scale - 1.0) * s;
-            let angle = twist_rad * s;
-            let ca = angle.cos();
-            let sa = angle.sin();
-            let lx = (lp[0] * ca - lp[1] * sa) * scale;
-            let ly = (lp[0] * sa + lp[1] * ca) * scale;
-            let lz = lp[2] * scale;
-
-            let world = add3(
-                st.pos,
-                add3(add3(scale3(st.normal, lx), scale3(st.binormal, ly)), scale3(st.tangent, lz)),
+        .enumerate()
+        .map(|(j, station)| {
+            let along = j as f64 / last;
+            let scale = 1.0 + (end_scale - 1.0) * along;
+            let (sin, cos) = (twist_deg.to_radians() * along).sin_cos();
+            let turned = placed_axes(
+                [cos * scale, sin * scale, 0.0],
+                [-sin * scale, cos * scale, 0.0],
+                [0.0, 0.0, scale],
+                [0.0; 3],
             );
-            grid.push(world);
-        }
-    }
-
-    build_nurbs_sheet(kernel, u_count, v_count, grid, (u_count - 1).min(3), (v_count - 1).min(3))
+            let there = placed_axes(station.normal, station.binormal, station.tangent, station.pos);
+            chain.transformed(&there.compose(turned).compose(to_profile_axes))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    sheet_through(kernel, &sections)
 }
 
 #[derive(Clone, Copy)]
@@ -647,172 +663,8 @@ fn compute_rmf_frames(path: &[[f64; 3]]) -> Result<Vec<StationFrame>, String> {
     Ok(frames)
 }
 
-fn build_nurbs_sheet(
-    kernel: &mut crate::kernel_pool::Kernel,
-    u_count: usize,
-    v_count: usize,
-    points: Vec<[f64; 3]>,
-    deg_u: usize,
-    deg_v: usize,
-) -> Result<Brep, String> {
-    let net = Net::new(u_count, v_count, points).map_err(|e| format!("Surface sheet net: {e}"))?;
-    let u_params = uniform_params(u_count);
-    let v_params = uniform_params(v_count);
-    let surface = fit::interpolate(&net, &u_params, &v_params, (deg_u, deg_v))
-        .map_err(|e| format!("Surface sheet NURBS fit: {e}"))?;
-    let made = kernel
-        .with_cx(|cx| scx_make::nurbs_sheet(surface, None, cx))
-        .map_err(|e| format!("Surface sheet B-rep: {e}"))?;
-    Ok(Brep::new(made.body))
-}
-
-fn sketch_to_polycurve(sketch: &SketchOutput) -> Option<Polycurve> {
-    sketch_to_transformed_polycurve(sketch, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sketch_to_transformed_polycurve(
-    sketch: &SketchOutput,
-    tx: f64,
-    ty: f64,
-    r00: f64,
-    r01: f64,
-    r10: f64,
-    r11: f64,
-    rot_angle: f64,
-) -> Option<Polycurve> {
-    let doc = nodecraft_kernel_profile::document();
-    let res = doc.resolution();
-    let map_pt = |x: f64, y: f64| Point2::new(tx + r00 * x + r01 * y, ty + r10 * x + r11 * y);
-
-    let mut segs: Vec<Segment> = Vec::new();
-    for curve in &sketch.sketch.curves {
-        if curve.construction || curve.centerline {
-            continue;
-        }
-        match &curve.kind {
-            CurveKind::Line { a, b } => {
-                let pa = sketch.sketch.point(*a)?;
-                let pb = sketch.sketch.point(*b)?;
-                let seg2 = Seg2::Line { a: map_pt(pa.x, pa.y), b: map_pt(pb.x, pb.y) };
-                segs.push(Segment::from_loose(&seg2, res).ok()?);
-            }
-            CurveKind::Arc { c, a, b } => {
-                let pc = sketch.sketch.point(*c)?;
-                let pa = sketch.sketch.point(*a)?;
-                let pb = sketch.sketch.point(*b)?;
-                let radius = ((pa.x - pc.x).powi(2) + (pa.y - pc.y).powi(2)).sqrt();
-                let start = (pa.y - pc.y).atan2(pa.x - pc.x);
-                let end = (pb.y - pc.y).atan2(pb.x - pc.x);
-                let mut sweep = end - start;
-                if sweep <= 0.0 {
-                    sweep += TAU;
-                }
-                let seg2 = Seg2::Arc {
-                    centre: map_pt(pc.x, pc.y),
-                    radius,
-                    start: start + rot_angle,
-                    sweep,
-                };
-                segs.push(Segment::from_loose(&seg2, res).ok()?);
-            }
-            _ => return None,
-        }
-    }
-
-    if segs.is_empty() {
-        return None;
-    }
-    Polycurve::new(segs, res).ok()
-}
-
-fn extract_world_polyline(sketch: &SketchOutput) -> Result<Vec<[f64; 3]>, String> {
-    if let Some(pts) = sketch.path_3d_world() {
-        let cleaned = dedup_polyline(pts);
-        if cleaned.len() >= 2 {
-            return Ok(cleaned);
-        }
-    }
-
-    let mut pieces: Vec<Vec<[f64; 3]>> = Vec::new();
-    for (idx, curve) in sketch.sketch.curves.iter().enumerate() {
-        if curve.construction || curve.centerline {
-            continue;
-        }
-        let raw = sketch.sketch.polyline(idx);
-        if raw.len() < 2 {
-            continue;
-        }
-        let world: Vec<[f64; 3]> = raw.into_iter().map(|p| sketch.point(p.x, p.y)).collect();
-        pieces.push(world);
-    }
-
-    if pieces.is_empty() {
-        return Err("curve input contains no geometry.".into());
-    }
-
-    let mut chained = pieces.remove(0);
-    while !pieces.is_empty() {
-        let tail = *chained.last().expect("non-empty");
-        let head = chained[0];
-        let mut best_idx = 0;
-        let mut best_dist = f64::INFINITY;
-        let mut best_mode = 0u8;
-        for (i, piece) in pieces.iter().enumerate() {
-            let p_start = piece[0];
-            let p_end = *piece.last().expect("non-empty");
-            for (d, mode) in [
-                (dist3(tail, p_start), 0u8),
-                (dist3(tail, p_end), 1u8),
-                (dist3(head, p_start), 2u8),
-                (dist3(head, p_end), 3u8),
-            ] {
-                if d < best_dist {
-                    best_dist = d;
-                    best_idx = i;
-                    best_mode = mode;
-                }
-            }
-        }
-        let mut next = pieces.remove(best_idx);
-        match best_mode {
-            0 => chained.extend_from_slice(&next[1..]),
-            1 => {
-                next.reverse();
-                chained.extend_from_slice(&next[1..]);
-            }
-            2 => {
-                next.reverse();
-                next.pop();
-                next.extend(chained);
-                chained = next;
-            }
-            _ => {
-                next.pop();
-                next.extend(chained);
-                chained = next;
-            }
-        }
-    }
-
-    let cleaned = dedup_polyline(chained);
-    if cleaned.len() < 2 {
-        return Err("curve input has fewer than 2 distinct points.".into());
-    }
-    Ok(cleaned)
-}
-
-fn dedup_polyline(pts: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
-    let mut out: Vec<[f64; 3]> = Vec::with_capacity(pts.len());
-    for p in pts {
-        if out.last().map_or(true, |prev| dist3(*prev, p) > 1.0e-7) {
-            out.push(p);
-        }
-    }
-    out
-}
-
-fn resample_polyline(pts: &[[f64; 3]], count: usize, closed_slit: bool) -> Vec<[f64; 3]> {
+/// `count` points evenly spaced along the polyline `pts`.
+fn resample_polyline(pts: &[[f64; 3]], count: usize) -> Vec<[f64; 3]> {
     let mut cum_s = Vec::with_capacity(pts.len());
     cum_s.push(0.0);
     let mut total = 0.0;
@@ -823,11 +675,9 @@ fn resample_polyline(pts: &[[f64; 3]], count: usize, closed_slit: bool) -> Vec<[
     if total <= 1.0e-12 || count <= 1 {
         return pts.to_vec();
     }
-    // If closed, stop at 0.995 of arc length so clamped NURBS sheet has an unambiguous open seam.
-    let end_frac = if closed_slit { 0.995 } else { 1.0 };
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        let t = ((i as f64) / ((count - 1) as f64)) * end_frac;
+        let t = (i as f64) / ((count - 1) as f64);
         let target = t * total;
         let idx = match cum_s
             .binary_search_by(|s| s.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal))
@@ -860,14 +710,6 @@ fn rotate_around_axis(p: [f64; 3], origin: [f64; 3], axis: [f64; 3], theta: f64)
     let k_dot_v = dot3(axis, v);
     let rot = add3(add3(scale3(v, c), scale3(k_cross_v, s)), scale3(axis, k_dot_v * (1.0 - c)));
     add3(origin, rot)
-}
-
-fn uniform_params(count: usize) -> Vec<f64> {
-    if count <= 1 {
-        return vec![0.0];
-    }
-    let denom = (count - 1) as f64;
-    (0..count).map(|i| (i as f64) / denom).collect()
 }
 
 fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -1061,5 +903,86 @@ mod tests {
         );
         let (lo, hi) = brep.bounds().expect("bounds");
         assert!(hi[0] - lo[0] > 10.0 && hi[1] - lo[1] > 10.0);
+    }
+
+    use crate::nodes::testing::{area, body, circle, close, run, spline, square, volume};
+    use std::f64::consts::PI;
+
+    /// `profile` through one of the three nodes: its sheet, and the solid that Boundary Patch
+    /// makes by closing every rim, which only a sheet without a slit allows.
+    fn sheet_and_solid(
+        node_type: &str,
+        values: serde_json::Value,
+        profile: &Arc<Part>,
+    ) -> [Brep; 2] {
+        let sheet = Arc::new(run(node_type, values, &[("profile", profile)]).part.expect("sheet"));
+        let solid = run("patch", serde_json::json!({}), &[("profile", &sheet)]);
+        [body(&sheet), body(&solid.part.expect("closed"))]
+    }
+
+    /// A circle extrudes to a true cylinder with a rim at each end and no slit, square to its
+    /// plane or leaning.
+    #[test]
+    fn an_extruded_circle_is_a_tube() {
+        let values = serde_json::json!({"distance": 10.0});
+        let [tube, solid] = sheet_and_solid("surface_extrude", values, &circle(5.0, 0.0));
+        assert_eq!(tube.faces().count(), 1);
+        assert_eq!(crate::nodes::open_rims(&tube).len(), 2);
+        close(area(&tube), 100.0 * PI, 1.0e-6);
+        close(volume(&solid), 250.0 * PI, 1.0e-6);
+
+        let leaning = serde_json::json!({"distance": 10.0, "dx": 0.6, "dy": 0.0, "dz": 0.8});
+        let [tube, solid] = sheet_and_solid("surface_extrude", leaning, &circle(5.0, 0.0));
+        assert_eq!(crate::nodes::open_rims(&tube).len(), 2);
+        close(volume(&solid), 200.0 * PI, 1.0e-3);
+    }
+
+    #[test]
+    fn an_extruded_square_is_four_walls() {
+        let values = serde_json::json!({"distance": 10.0, "symmetric": true});
+        let [walls, solid] = sheet_and_solid("surface_extrude", values, &square(10.0, 0.0));
+        assert_eq!(walls.faces().count(), 4);
+        close(area(&walls), 400.0, 1.0e-9);
+        close(volume(&solid), 1000.0, 1.0e-6);
+    }
+
+    /// A circle turned once about an axis in its plane is a whole torus, open nowhere.
+    #[test]
+    fn a_circle_turned_once_is_a_torus() {
+        let values = serde_json::json!({"axis": "y", "originX": 20.0});
+        let made = run("surface_revolve", values, &[("profile", &circle(5.0, 0.0))]);
+        let torus = body(&made.part.expect("torus"));
+        assert!(crate::nodes::open_rims(&torus).is_empty());
+        close(area(&torus), 4.0 * PI * PI * 20.0 * 5.0, 1.0e-3);
+    }
+
+    /// A line askew to the axis turns to a waisted tube, r² = 100 + (z - 5)², with no slit.
+    #[test]
+    fn a_line_askew_to_the_axis_turns_to_a_closed_tube() {
+        let line = spline(&[[10.0, -5.0, 0.0], [10.0, 5.0, 10.0]]);
+        let values = serde_json::json!({"axis": "z"});
+        let [tube, solid] = sheet_and_solid("surface_revolve", values, &line);
+        assert_eq!(crate::nodes::open_rims(&tube).len(), 2);
+        let expected = PI * (1000.0 + 250.0 / 3.0);
+        close(volume(&solid), expected, 2.0e-6 * expected);
+    }
+
+    /// A circle carried along a path is a tube with no slit, of volume π·r² times the length
+    /// of the path once closed: round a bend, and mitred at a corner.
+    #[test]
+    fn a_swept_circle_is_a_tube_along_bends_and_corners() {
+        let corner =
+            crate::nodes::testing::polygon(&[[0.0, 0.0], [20.0, 0.0], [20.0, 15.0]], false, 0.0);
+        let bend = Arc::new(Part::from_sketch(open_arc_3d(30.0)));
+        for (path, length) in [(corner, 35.0), (bend, 15.0 * PI)] {
+            let profile = circle(2.0, 0.0);
+            let wires = [("profile", &profile), ("path", &path)];
+            let made = run("surface_sweep", serde_json::json!({}), &wires);
+            let tube = Arc::new(made.part.expect("tube"));
+            assert_eq!(crate::nodes::open_rims(&body(&tube)).len(), 2);
+            let solid = run("patch", serde_json::json!({}), &[("profile", &tube)]);
+            let expected = 4.0 * PI * length;
+            close(volume(&body(&solid.part.expect("closed"))), expected, 1.0e-3 * expected);
+        }
     }
 }

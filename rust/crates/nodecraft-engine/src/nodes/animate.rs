@@ -20,15 +20,19 @@ use crate::{Part, RequestIndex};
 /// Provenance tag suffix used to mark articulated child bodies of an `animjoint`.
 pub const ANIM_JOINT_CHILD_SUFFIX: &str = ":child";
 
-/// Driver nodes (`time`, `wave`, `keyframe`) produce no CAD geometry.
+/// Driver nodes (`time`, `wave`, `keyframe`, `motionplan`) produce no CAD geometry
+/// (except `motionplan`, which passes through an optional `scene`/`shape` input if connected).
 pub(crate) struct AnimDriverNode;
 
 impl BuiltinNode for AnimDriverNode {
     fn node_types(&self) -> &'static [&'static str] {
-        &["time", "wave", "keyframe"]
+        &["time", "wave", "keyframe", "motionplan"]
     }
 
-    fn evaluate(&self, _node: NodeView<'_>, _ctx: &mut dyn PartEval) -> Result<Part, String> {
+    fn evaluate(&self, _node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
+        if let Some(scene) = ctx.input_part(&["scene", "shape"])? {
+            return Ok(scene.as_ref().clone());
+        }
         Ok(Part::empty())
     }
 
@@ -107,18 +111,12 @@ impl BuiltinNode for AnimJointNode {
         let child_tag = format!("{}{ANIM_JOINT_CHILD_SUFFIX}", node.id);
         mated_child.stamp_node(&child_tag);
 
-        let mut bodies = Vec::new();
-        let mut sketches = Vec::new();
-        let mut datums = Vec::new();
-        if let Some(parent_part) = parent {
-            bodies.extend(parent_part.bodies.clone());
-            sketches.extend(parent_part.sketches.clone());
-            datums.extend(parent_part.datums.clone());
-        }
-        bodies.extend(mated_child.bodies);
-        sketches.extend(mated_child.sketches);
-        datums.extend(mated_child.datums);
-        Ok(Part { bodies, sketches, datums })
+        let out = if let Some(parent_part) = parent.as_deref() {
+            super::physics::merge_physics_parts(parent_part, &mated_child)
+        } else {
+            mated_child
+        };
+        Ok(out)
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -155,15 +153,17 @@ mod tests {
     fn anim_driver_nodes_evaluate_to_empty_without_errors() {
         let request: Request = serde_json::from_value(serde_json::json!({
             "requestId": 1,
-            "targets": ["t", "w", "k"],
+            "targets": ["t", "w", "k", "mp"],
             "nodes": [
                 {"id": "t", "type": "time", "values": {"duration": 4.0}},
                 {"id": "w", "type": "wave", "values": {"waveform": "sine", "amplitude": 45.0}},
-                {"id": "k", "type": "keyframe", "values": {"keyframes": "0:0, 2:90, 4:0"}}
+                {"id": "k", "type": "keyframe", "values": {"keyframes": "0:0, 2:90, 4:0"}},
+                {"id": "mp", "type": "motionplan", "values": {"mode": "rrt", "duration": 4.0}}
             ],
             "connections": [
                 {"from": "t", "to": "w", "in": "time", "out": "time"},
-                {"from": "t", "to": "k", "in": "time", "out": "time"}
+                {"from": "t", "to": "k", "in": "time", "out": "time"},
+                {"from": "t", "to": "mp", "in": "time", "out": "time"}
             ]
         }))
         .expect("valid request");

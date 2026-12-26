@@ -357,7 +357,13 @@ impl BuiltinNode for Hole {
                 face_origins,
             });
         }
-        Ok(Part { bodies, sketches: source.sketches.clone(), datums: source.datums.clone() })
+        Ok(Part {
+            bodies,
+            sketches: source.sketches.clone(),
+            datums: source.datums.clone(),
+            physics: None,
+            optics: None,
+        })
     }
 
     fn export_terminal(&self) -> bool {
@@ -685,9 +691,10 @@ fn drill_body(
             if spec.through_all { through_depth_for_body(body, placement) } else { spec.depth };
         cutters.push(build_hole_cutter(kernel, placement, spec, cut_depth)?);
     }
-    crate::scx_ops::subtract_all(kernel, body, &cutters)
+    let drilled = crate::scx_ops::subtract_all(kernel, body, &cutters)
         .map_err(|error| format!("Hole: {error}"))?
-        .ok_or_else(|| "Hole removed the entire solid body".to_owned())
+        .ok_or_else(|| "Hole removed the entire solid body".to_owned())?;
+    super::feature::in_part_colour(&drilled, std::slice::from_ref(body))
 }
 
 fn build_hole_cutter(

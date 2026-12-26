@@ -18,4 +18,5 @@ nodecraft-exact = { path = "../nodecraft-exact" }
 nodecraft-layers = { path = "../nodecraft-layers" }
 nodecraft-protocol = { path = "../nodecraft-protocol" }
 nodecraft-session = { path = "../nodecraft-session" }
+nodecraft-verify = { path = "../nodecraft-verify" }
 serde_json.workspace = true

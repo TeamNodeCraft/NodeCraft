@@ -24,6 +24,9 @@ pub struct Evaluation {
     pub part_hits: u32,
     /// Exact Part/BRep handles from the exact pass; empty after a display pass.
     pub exact_parts: std::collections::BTreeMap<String, nodecraft_exact::ExactPart>,
+    /// World-space 3D polylines for every evaluated sketch/curve node so
+    /// selecting a spline/sketch in the NodeEditor displays it in the 3D viewer.
+    pub node_curves: std::collections::BTreeMap<String, Vec<Vec<[f64; 3]>>>,
     /// The background proof queue's generation for this evaluation. A refusal report that
     /// carries this generation belongs to the result on screen.
     pub proof_generation: u64,
@@ -130,6 +133,7 @@ pub fn evaluate_with_linked_progress_exporters(
                     brep_hits: 0,
                     part_hits: 0,
                     exact_parts: Default::default(),
+                    node_curves: Default::default(),
                     proof_generation: 0,
                 }),
                 cache,
@@ -555,6 +559,7 @@ fn evaluate_flat_with_progress_mode(
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let cache_stats = output.response.cache_stats;
     let exact_parts = output.exact_parts;
+    let node_curves = output.node_curves;
     let (kernel_ms, _) = timing_breakdown(
         elapsed_ms,
         output.response.timings.get(&target).copied().unwrap_or(0.0),
@@ -578,6 +583,7 @@ fn evaluate_flat_with_progress_mode(
             brep_hits: cache_stats.as_ref().map_or(0, |stats| stats.brep_hits),
             part_hits: cache_stats.as_ref().map_or(0, |stats| stats.part_hits),
             exact_parts,
+            node_curves,
             proof_generation: output.proof_generation,
         }),
         cache,

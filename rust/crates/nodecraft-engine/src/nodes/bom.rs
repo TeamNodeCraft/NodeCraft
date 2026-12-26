@@ -335,6 +335,17 @@ impl BuiltinNode for BomNode {
         super::input_layout(inputs, "shape").map(<[String]>::to_vec)
     }
 
+    fn data_outputs(
+        &self,
+        node: NodeView<'_>,
+        part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        let format = nodecraft_node_contract::resolve_choice_value("bom", node.values, "format")?;
+        let density = contract_number("bom", node.values, "density");
+        Ok(compute_bom(part, density, format)?.data_outputs().into_iter().collect())
+    }
+
     fn node_report(
         &self,
         node: NodeView<'_>,

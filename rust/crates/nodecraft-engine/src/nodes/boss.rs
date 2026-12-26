@@ -20,6 +20,7 @@ use nodecraft_solidcore::scx_planar::{Region, Segment};
 use nodecraft_solidcore::{Brep, SolidBody};
 use scx_boolean::BooleanOp;
 
+use super::feature::join_to_part;
 use super::{BuiltinNode, NodeView, PartEval};
 use crate::{Part, RequestIndex, contract_number};
 
@@ -63,7 +64,7 @@ impl BuiltinNode for BossNode {
             let combined = if base_bodies.is_empty() {
                 vec![placed_boss]
             } else {
-                union_or_combine(base_bodies, vec![placed_boss])
+                join_to_part(base_bodies, vec![placed_boss])?
             };
             let mut result = Part::from_bodies(combined);
             result.sketches = shape.sketches.clone();
@@ -223,49 +224,6 @@ fn place_brep(brep: Brep, frame: Option<DatumPlane>, offset: [f64; 3]) -> Result
     draft.transform(&affine, &doc).map_err(|error| error.to_string())?;
     let (placed, _) = draft.finish(&doc).map_err(|error| error.to_string())?;
     Ok(brep.with_inner(placed))
-}
-
-fn aabb_touches(a: &SolidBody, b: &SolidBody, tol: f64) -> bool {
-    let (Some((alo, ahi)), Some((blo, bhi))) = (a.brep().bounds(), b.brep().bounds()) else {
-        return true;
-    };
-    alo[0] - tol <= bhi[0]
-        && blo[0] - tol <= ahi[0]
-        && alo[1] - tol <= bhi[1]
-        && blo[1] - tol <= ahi[1]
-        && alo[2] - tol <= bhi[2]
-        && blo[2] - tol <= ahi[2]
-}
-
-fn union_or_combine(mut targets: Vec<SolidBody>, additions: Vec<SolidBody>) -> Vec<SolidBody> {
-    for add in additions {
-        let mut merged = false;
-        for target in &mut targets {
-            if !aabb_touches(target, &add, 1.0e-3) {
-                continue;
-            }
-            let result = nodecraft_solidcore::with_cx(|cx| {
-                scx_boolean::boolean(
-                    target.brep().inner(),
-                    add.brep().inner(),
-                    BooleanOp::Union,
-                    cx,
-                )
-            });
-            if let Ok(done) = result
-                && done.body.faces().len() > 0
-            {
-                let carried = target.brep().carry_changes(done.body, &done.changes, &[add.brep()]);
-                *target = SolidBody::new(carried);
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            targets.push(add);
-        }
-    }
-    targets
 }
 
 #[cfg(test)]

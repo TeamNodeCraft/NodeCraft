@@ -102,7 +102,7 @@ impl BuiltinNode for Thicken {
             });
         }
 
-        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -128,7 +128,7 @@ mod tests {
     use nodecraft_protocol::Request;
 
     /// Four collinear spline control points on XY at `y` from `x = 0` to `x = 10`,
-    /// so `surfaceloft` builds a flat 10x10 planar sheet.
+    /// so `loft` builds a flat 10x10 planar sheet.
     fn line_spline_values(y: f64) -> serde_json::Value {
         serde_json::json!({
             "points": [
@@ -163,8 +163,8 @@ mod tests {
                 },
                 {
                     "id": "sheet",
-                    "type": "surfaceloft",
-                    "values": {"ruled": 1.0},
+                    "type": "loft",
+                    "values": {"ruled": 1.0, "result": "surface"},
                     "cache": {"key": "sheet"}
                 },
                 {
@@ -176,8 +176,8 @@ mod tests {
                 }
             ],
             "connections": [
-                {"from": "s1", "to": "sheet", "in": "sections", "out": "sketch"},
-                {"from": "s2", "to": "sheet", "in": "sections", "out": "sketch"},
+                {"from": "s1", "to": "sheet", "in": "bottom", "out": "sketch"},
+                {"from": "s2", "to": "sheet", "in": "top", "out": "sketch"},
                 {"from": "sheet", "to": "thicken", "in": "shape", "out": "shape"}
             ]
         }))

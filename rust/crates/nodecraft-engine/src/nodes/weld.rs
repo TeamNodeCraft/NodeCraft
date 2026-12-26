@@ -1,11 +1,9 @@
 //! Weld: exact fillet weld beads along selected inside-corner edges via `scx-weld`.
 //!
 //! Consumes viewport edge picks in `values["edges"]` or a wired upstream
-//! `SelectEdges` node (sharing the same `merge_edge_values` +
-//! `select_edges_from_values` invariant as Fillet and Chamfer). Passes the
-//! input through unchanged when no edges are selected yet.
-
-use std::collections::HashSet;
+//! `SelectEdges` node, per body, through the `selected_body_edges` helper it
+//! shares with Fillet and Chamfer. Passes the input through unchanged when no
+//! edges are selected yet.
 
 use nodecraft_solidcore::scx_num::units::Length;
 use nodecraft_solidcore::{Brep, SolidBody};
@@ -26,16 +24,8 @@ impl BuiltinNode for WeldNode {
         let Some(source_part) = ctx.input_part(&["shape"])? else {
             return Err("Weld has no shape input.".into());
         };
-        let mut solids = source_part.realized_bodies()?;
-        if solids.len() != 1 {
-            if !super::has_edges(node.values) {
-                return Ok((*source_part).clone());
-            }
-            return Err(format!("Weld requires exactly one solid body, got {}", solids.len()));
-        }
-        let source = solids.pop().expect("one solid body");
-
-        let Some(merged) = super::merge_edge_values(node.values, ctx, source.brep()) else {
+        let selected = super::selected_body_edges("Weld", node.values, ctx, &source_part)?;
+        let Some(selected) = super::treated(selected) else {
             return Ok((*source_part).clone());
         };
 
@@ -53,19 +43,6 @@ impl BuiltinNode for WeldNode {
             return Err("Weld: crown must be finite.".into());
         }
 
-        let selections = crate::blend::edge::select_edges_from_values(source.brep(), &merged)
-            .map_err(|error| format!("Weld edge selection failed: {error}"))?;
-        let mut seen = HashSet::new();
-        let mut edge_ids = Vec::new();
-        for sel in selections {
-            if seen.insert(sel.edge) {
-                edge_ids.push(sel.edge);
-            }
-        }
-        if edge_ids.is_empty() {
-            return Ok((*source_part).clone());
-        }
-
         let legs = Legs::Distances([Length::from_mm(leg1), Length::from_mm(leg2)]);
         let crown = if crown_mm.abs() <= 1.0e-6 {
             Crown::Flat
@@ -75,42 +52,36 @@ impl BuiltinNode for WeldNode {
             Crown::Concave(Length::from_mm(-crown_mm))
         };
 
-        let joints: Vec<BeadJoint> = edge_ids
-            .into_iter()
-            .map(|edge| BeadJoint::Edge {
-                part: 0,
-                joint: Joint { edge, legs, along: None, across: None },
+        // The welded bodies are unchanged and keep their place; every bead follows them.
+        let mut result = (*source_part).clone();
+        for (index, edges) in selected.iter().enumerate().filter(|(_, edges)| !edges.is_empty()) {
+            let body = source_part.bodies[index].realized_body()?;
+            let selections = crate::blend::select_edges_by_ordinals(body.brep(), edges)
+                .map_err(|error| format!("Weld edge selection failed: {error}"))?;
+            let joints: Vec<BeadJoint> = selections
+                .into_iter()
+                .map(|selection| BeadJoint::Edge {
+                    part: 0,
+                    joint: Joint { edge: selection.edge, legs, along: None, across: None },
+                })
+                .collect();
+            let welds = nodecraft_solidcore::with_cx(|cx| {
+                beads(&[body.brep().inner()], &joints, crown, &BeadRun::whole(), cx)
             })
-            .collect();
-
-        let run = BeadRun::whole();
-        let welds = nodecraft_solidcore::with_cx(|cx| {
-            beads(&[source.brep().inner()], &joints, crown, &run, cx)
-        })
-        .map_err(|error| format!("Weld bead generation failed: {error}"))?;
-
-        let mut bodies = Vec::with_capacity(1 + welds.len());
-        bodies.push(source);
-        for weld in welds {
-            let bead_brep = match weld {
-                Weld::Alone { bead, .. } => bead.done.body,
-                Weld::Corners { done, .. } => done.body,
-            };
-            bodies.push(SolidBody::new(Brep::new(bead_brep)));
+            .map_err(|error| {
+                super::on_body(&source_part, index, format!("Weld bead generation failed: {error}"))
+            })?;
+            let made = Part::from_bodies(welds.into_iter().map(|weld| {
+                SolidBody::new(Brep::new(match weld {
+                    Weld::Alone { bead, .. } => bead.done.body,
+                    Weld::Corners { done, .. } => done.body,
+                }))
+            }));
+            result.bodies.extend(made.bodies);
         }
-
-        let mut result = Part::from_bodies(bodies);
-        if let (Some(dst), Some(src)) = (result.bodies.first_mut(), source_part.bodies.first()) {
-            dst.name = src.name.clone();
-            dst.color = src.color;
-            dst.material = src.material;
-            dst.provenance = src.provenance.clone();
+        for (i, bead) in result.bodies.iter_mut().skip(source_part.bodies.len()).enumerate() {
+            bead.name = Some(format!("Weld Bead {}", i + 1));
         }
-        for (i, bead_inst) in result.bodies.iter_mut().skip(1).enumerate() {
-            bead_inst.name = Some(format!("Weld Bead {}", i + 1));
-        }
-        result.sketches = source_part.sketches.clone();
-        result.datums = source_part.datums.clone();
         Ok(result)
     }
 
@@ -129,7 +100,9 @@ impl BuiltinNode for WeldNode {
     ) -> Option<Vec<String>> {
         let input = super::input_layout(inputs, "shape")?;
         if super::has_edges(node.values) {
-            Some(vec![node.id.to_owned()])
+            // The welded bodies are followed by the beads, and only the geometry says how many
+            // beads the edges make.
+            None
         } else {
             Some(input.to_vec())
         }
@@ -213,5 +186,60 @@ mod tests {
         );
         let bead_vol = volume(&weld_part.bodies[1].brep);
         assert!(bead_vol > 100.0, "expected realistic weld bead volume, got {bead_vol}");
+    }
+
+    /// Every copy of a patterned bracket gets its own bead, and the brackets stay as they were.
+    #[test]
+    fn weld_beads_every_body_of_a_pattern() {
+        let node = |id: &str, kind: &str, values: serde_json::Value| serde_json::json!({"id": id, "type": kind, "cache": {"key": id}, "values": values});
+        let evaluate = |mode: &str| {
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "requestId": 2, "targets": ["row", "weld"], "meshTargets": [],
+                "binaryMesh": false,
+                "nodes": [
+                    node("base", "primitive", serde_json::json!(
+                        {"primitiveType": "box", "length": 40, "width": 30, "height": 10})),
+                    node("post", "primitive", serde_json::json!(
+                        {"primitiveType": "box", "length": 10, "width": 30, "height": 30})),
+                    node("wall", "translate", serde_json::json!({"pos": [-15, 0, 15]})),
+                    node("bracket", "boolean", serde_json::json!({"mode": "union"})),
+                    node("row", "linearpattern", serde_json::json!(
+                        {"count": [3, 1, 1], "spacing": [60, 0, 0]})),
+                    node("sel", "selectedges", serde_json::json!({"mode": mode})),
+                    node("weld", "weld", serde_json::json!({"leg1": 4, "leg2": 4, "crown": 0})),
+                ],
+                "connections": [
+                    {"from": "post", "to": "wall", "in": "shape", "out": "shape"},
+                    {"from": "base", "to": "bracket", "in": "a", "out": "shape"},
+                    {"from": "wall", "to": "bracket", "in": "b", "out": "shape"},
+                    {"from": "bracket", "to": "row", "in": "shape", "out": "shape"},
+                    {"from": "row", "to": "sel", "in": "shape", "out": "shape"},
+                    {"from": "sel", "to": "weld", "in": "shape", "out": "shape"}
+                ]
+            }))
+            .expect("weld request");
+            let out = crate::evaluate_exact(request, crate::EngineCache::new(), None);
+            assert!(out.response.node_errors.is_empty(), "{:?}", out.response.node_errors);
+            out
+        };
+
+        let out = evaluate("concave");
+        let (row, weld) = (&out.exact_parts["row"], &out.exact_parts["weld"]);
+        assert_eq!(weld.bodies.len(), 6, "three brackets and three beads");
+        for copy in 0..3 {
+            assert!(std::sync::Arc::ptr_eq(&row.bodies[copy].brep, &weld.bodies[copy].brep));
+            assert_eq!(row.bodies[copy].placement, weld.bodies[copy].placement);
+            let bead = &weld.bodies[3 + copy];
+            let bead_volume = volume(&bead.brep);
+            assert!((bead_volume - 0.5 * 4.0 * 4.0 * 30.0).abs() < 1.0e-6, "{bead_volume}");
+            let (lo, hi) = bead.brep.bounds().expect("bead bounds");
+            let centre = 60.0 * copy as f64;
+            assert!(lo[0] > centre - 20.0 && hi[0] < centre + 20.0, "bead {copy}: {lo:?} {hi:?}");
+        }
+
+        let out = evaluate("circular");
+        assert_eq!(out.exact_parts["weld"].bodies.len(), 3);
+        let warnings = &out.response.node_warnings["weld"];
+        assert!(warnings.iter().any(|text| text.contains("matches no edge")), "{warnings:?}");
     }
 }

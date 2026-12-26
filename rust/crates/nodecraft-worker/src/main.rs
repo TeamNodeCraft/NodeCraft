@@ -368,6 +368,7 @@ fn handle_evaluation(
         cache: cache_output,
         exact_parts,
         diagnostics: engine_diagnostics,
+        node_curves: _,
         tessellation_diagnostics: _,
         proof_generation: _,
     } = output;

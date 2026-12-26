@@ -1,8 +1,11 @@
 //! Core runtime value, frame, 2D shape, and selection types for PartDown 2.
 
 use nodecraft_partdown::Expr;
+use scx_num::frame::Sense;
+use scx_num::vector2d::{Point2, UnitVec2};
+use scx_planar::Segment;
 
-use super::helpers::{cross3, dot3, normalize3};
+use super::helpers::{cross3, dot3, make_circle_2d, make_rect_2d, normalize3};
 use crate::scx_host::BodyHandle;
 
 /// 3D orthonormal frame (origin + X, Y, Z axes in mm).
@@ -82,15 +85,205 @@ impl PdFrame {
     }
 }
 
+/// Exact analytic 2D profile loop so circles and rounded rectangles extrude
+/// into true smooth cylindrical/arc B-Rep faces instead of faceted polygons.
+#[derive(Clone, Debug)]
+pub(super) enum Loop2D {
+    Circle { center: [f64; 2], radius: f64 },
+    RoundedRect { center: [f64; 2], width: f64, height: f64, corner: f64, turn_deg: f64 },
+    Polygon(Vec<[f64; 2]>),
+}
+
+impl Loop2D {
+    pub(super) fn to_segments(&self) -> Result<Vec<Segment>, String> {
+        match *self {
+            Self::Circle { center, radius } => {
+                if !(center[0].is_finite()
+                    && center[1].is_finite()
+                    && radius.is_finite()
+                    && radius > 1.0e-6)
+                {
+                    return Err("circle radius must be finite and positive".into());
+                }
+                Ok(vec![Segment::Circle {
+                    centre: Point2::new(center[0], center[1]),
+                    radius,
+                    seam: UnitVec2::X,
+                    sense: Sense::Forward,
+                }])
+            }
+            Self::RoundedRect { center, width, height, corner, turn_deg } => {
+                if !(width.is_finite() && height.is_finite() && width > 1.0e-6 && height > 1.0e-6) {
+                    return Err("rect dimensions must be finite and positive".into());
+                }
+                let hx = width * 0.5;
+                let hy = height * 0.5;
+                let r = corner.max(0.0).min(hx - 1.0e-4).min(hy - 1.0e-4);
+                let (sn, cs) = turn_deg.to_radians().sin_cos();
+                let pt = |x: f64, y: f64| -> Point2 {
+                    Point2::new(center[0] + x * cs - y * sn, center[1] + x * sn + y * cs)
+                };
+                if r <= 1.0e-6 {
+                    let p0 = pt(-hx, -hy);
+                    let p1 = pt(hx, -hy);
+                    let p2 = pt(hx, hy);
+                    let p3 = pt(-hx, hy);
+                    return Ok(vec![
+                        Segment::line(p0, p1),
+                        Segment::line(p1, p2),
+                        Segment::line(p2, p3),
+                        Segment::line(p3, p0),
+                    ]);
+                }
+                let b0 = pt(-hx + r, -hy);
+                let b1 = pt(hx - r, -hy);
+                let r0 = pt(hx, -hy + r);
+                let r1 = pt(hx, hy - r);
+                let t0 = pt(hx - r, hy);
+                let t1 = pt(-hx + r, hy);
+                let l0 = pt(-hx, hy - r);
+                let l1 = pt(-hx, -hy + r);
+                Ok(vec![
+                    Segment::line(b0, b1),
+                    Segment::Arc {
+                        centre: pt(hx - r, -hy + r),
+                        start: b1,
+                        end: r0,
+                        sense: Sense::Forward,
+                    },
+                    Segment::line(r0, r1),
+                    Segment::Arc {
+                        centre: pt(hx - r, hy - r),
+                        start: r1,
+                        end: t0,
+                        sense: Sense::Forward,
+                    },
+                    Segment::line(t0, t1),
+                    Segment::Arc {
+                        centre: pt(-hx + r, hy - r),
+                        start: t1,
+                        end: l0,
+                        sense: Sense::Forward,
+                    },
+                    Segment::line(l0, l1),
+                    Segment::Arc {
+                        centre: pt(-hx + r, -hy + r),
+                        start: l1,
+                        end: b0,
+                        sense: Sense::Forward,
+                    },
+                ])
+            }
+            Self::Polygon(ref pts) => {
+                if pts.len() < 3 {
+                    return Err("polygon requires at least 3 points".into());
+                }
+                let mut signed_area_2 = 0.0;
+                for i in 0..pts.len() {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    signed_area_2 += a[0] * b[1] - b[0] * a[1];
+                }
+                if signed_area_2.abs() <= 1.0e-12 {
+                    return Err("polygon profile is degenerate (zero area)".into());
+                }
+                let mut ordered = pts.clone();
+                if signed_area_2 < 0.0 {
+                    ordered.reverse();
+                }
+                Ok((0..ordered.len())
+                    .map(|i| {
+                        let a = ordered[i];
+                        let b = ordered[(i + 1) % ordered.len()];
+                        Segment::line(Point2::new(a[0], a[1]), Point2::new(b[0], b[1]))
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    pub(super) fn to_polygon(&self) -> Vec<[f64; 2]> {
+        match *self {
+            Self::Circle { center, radius } => make_circle_2d(center, radius, 48),
+            Self::RoundedRect { center, width, height, corner, turn_deg } => {
+                let mut pts = make_rect_2d(width, height, corner);
+                let (sn, cs) = turn_deg.to_radians().sin_cos();
+                for p in &mut pts {
+                    let rx = p[0] * cs - p[1] * sn;
+                    let ry = p[0] * sn + p[1] * cs;
+                    *p = [center[0] + rx, center[1] + ry];
+                }
+                pts
+            }
+            Self::Polygon(ref pts) => pts.clone(),
+        }
+    }
+
+    pub(super) fn translate(&self, dx: f64, dy: f64) -> Self {
+        match *self {
+            Self::Circle { center, radius } => {
+                Self::Circle { center: [center[0] + dx, center[1] + dy], radius }
+            }
+            Self::RoundedRect { center, width, height, corner, turn_deg } => Self::RoundedRect {
+                center: [center[0] + dx, center[1] + dy],
+                width,
+                height,
+                corner,
+                turn_deg,
+            },
+            Self::Polygon(ref pts) => {
+                Self::Polygon(pts.iter().map(|&[x, y]| [x + dx, y + dy]).collect())
+            }
+        }
+    }
+
+    pub(super) fn rotate(&self, deg: f64) -> Self {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let rot = |[x, y]: [f64; 2]| [x * cs - y * sn, x * sn + y * cs];
+        match *self {
+            Self::Circle { center, radius } => Self::Circle { center: rot(center), radius },
+            Self::RoundedRect { center, width, height, corner, turn_deg } => Self::RoundedRect {
+                center: rot(center),
+                width,
+                height,
+                corner,
+                turn_deg: turn_deg + deg,
+            },
+            Self::Polygon(ref pts) => Self::Polygon(pts.iter().map(|&p| rot(p)).collect()),
+        }
+    }
+
+    pub(super) fn transform(&self, f: impl Fn([f64; 2]) -> [f64; 2]) -> Self {
+        Self::Polygon(self.to_polygon().into_iter().map(f).collect())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Shape2D {
-    pub(super) add_loops: Vec<Vec<[f64; 2]>>,
-    pub(super) sub_loops: Vec<Vec<[f64; 2]>>,
+    pub(super) add_loops: Vec<Loop2D>,
+    pub(super) sub_loops: Vec<Loop2D>,
 }
 
 impl Shape2D {
     pub(super) fn from_loop(pts: Vec<[f64; 2]>) -> Self {
-        Self { add_loops: vec![pts], sub_loops: Vec::new() }
+        Self { add_loops: vec![Loop2D::Polygon(pts)], sub_loops: Vec::new() }
+    }
+
+    pub(super) fn from_circle(center: [f64; 2], radius: f64) -> Self {
+        Self { add_loops: vec![Loop2D::Circle { center, radius }], sub_loops: Vec::new() }
+    }
+
+    pub(super) fn from_rounded_rect(
+        center: [f64; 2],
+        width: f64,
+        height: f64,
+        corner: f64,
+        turn_deg: f64,
+    ) -> Self {
+        Self {
+            add_loops: vec![Loop2D::RoundedRect { center, width, height, corner, turn_deg }],
+            sub_loops: Vec::new(),
+        }
     }
 
     pub(super) fn union_with(&self, other: &Self) -> Self {
@@ -107,10 +300,24 @@ impl Shape2D {
         Self { add_loops: self.add_loops.clone(), sub_loops: sub }
     }
 
+    pub(super) fn translate(&self, dx: f64, dy: f64) -> Self {
+        Self {
+            add_loops: self.add_loops.iter().map(|l| l.translate(dx, dy)).collect(),
+            sub_loops: self.sub_loops.iter().map(|l| l.translate(dx, dy)).collect(),
+        }
+    }
+
+    pub(super) fn rotate(&self, deg: f64) -> Self {
+        Self {
+            add_loops: self.add_loops.iter().map(|l| l.rotate(deg)).collect(),
+            sub_loops: self.sub_loops.iter().map(|l| l.rotate(deg)).collect(),
+        }
+    }
+
     pub(super) fn transform(&self, f: impl Fn([f64; 2]) -> [f64; 2]) -> Self {
         Self {
-            add_loops: self.add_loops.iter().map(|l| l.iter().map(|&p| f(p)).collect()).collect(),
-            sub_loops: self.sub_loops.iter().map(|l| l.iter().map(|&p| f(p)).collect()).collect(),
+            add_loops: self.add_loops.iter().map(|l| l.transform(&f)).collect(),
+            sub_loops: self.sub_loops.iter().map(|l| l.transform(&f)).collect(),
         }
     }
 }

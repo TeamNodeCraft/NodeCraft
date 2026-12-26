@@ -2114,7 +2114,7 @@ impl ObjectRenderer {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                // Surfaces are two-sided. An open sheet (Surface Loft, etc.) can
+                // Surfaces are two-sided. An open sheet (a surface Loft, etc.) can
                 // wind away from the camera, and back-face culling would make it
                 // disappear; closed solids are unaffected because their back
                 // faces are hidden by depth. The fragment shader flips the

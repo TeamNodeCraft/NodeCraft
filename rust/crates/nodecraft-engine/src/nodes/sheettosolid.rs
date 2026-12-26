@@ -114,6 +114,8 @@ impl BuiltinNode for SheetToSolid {
                     }],
                     sketches: Vec::new(),
                     datums: Vec::new(),
+                    physics: None,
+                    optics: None,
                 })
             }
             "thicken" => {
@@ -164,7 +166,13 @@ impl BuiltinNode for SheetToSolid {
                         face_origins,
                     });
                 }
-                Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+                Ok(Part {
+                    bodies,
+                    sketches: Vec::new(),
+                    datums: Vec::new(),
+                    physics: None,
+                    optics: None,
+                })
             }
             other => Err(format!(
                 "Sheet to Solid method {other:?} is not supported; expected sew or thicken."
@@ -219,8 +227,8 @@ mod tests {
                 },
                 {
                     "id": "sheet",
-                    "type": "surfaceloft",
-                    "values": {"ruled": 1.0},
+                    "type": "loft",
+                    "values": {"ruled": 1.0, "result": "surface"},
                     "cache": {"key": "sheet"}
                 },
                 {
@@ -232,8 +240,8 @@ mod tests {
                 }
             ],
             "connections": [
-                {"from": "s1", "to": "sheet", "in": "sections", "out": "sketch"},
-                {"from": "s2", "to": "sheet", "in": "sections", "out": "sketch"},
+                {"from": "s1", "to": "sheet", "in": "bottom", "out": "sketch"},
+                {"from": "s2", "to": "sheet", "in": "top", "out": "sketch"},
                 {"from": "sheet", "to": "s2s", "in": "shape", "out": "shape"}
             ]
         }))
@@ -241,7 +249,7 @@ mod tests {
     }
 
     /// Build a 10x10x10 cube from 6 independent planar sheet faces using
-    /// `surfaceloft` + `translate` + `combine`, then sew them via `sheettosolid`.
+    /// `loft` + `translate` + `combine`, then sew them via `sheettosolid`.
     fn six_faces_cube_request() -> Request {
         // Base 10x10 planar sheet on XY from (0,0,0) to (10,10,0).
         // Six faces positioned around the [0, 10]^3 cube:
@@ -270,8 +278,8 @@ mod tests {
                 },
                 {
                     "id": "bottom",
-                    "type": "surfaceloft",
-                    "values": {"ruled": 1.0},
+                    "type": "loft",
+                    "values": {"ruled": 1.0, "result": "surface"},
                     "cache": {"key": "bottom"}
                 },
                 {
@@ -318,8 +326,8 @@ mod tests {
                 }
             ],
             "connections": [
-                {"from": "s1", "to": "bottom", "in": "sections", "out": "sketch"},
-                {"from": "s2", "to": "bottom", "in": "sections", "out": "sketch"},
+                {"from": "s1", "to": "bottom", "in": "bottom", "out": "sketch"},
+                {"from": "s2", "to": "bottom", "in": "top", "out": "sketch"},
                 {"from": "bottom", "to": "top", "in": "shape", "out": "shape"},
                 {"from": "bottom", "to": "front", "in": "shape", "out": "shape"},
                 {"from": "bottom", "to": "back", "in": "shape", "out": "shape"},

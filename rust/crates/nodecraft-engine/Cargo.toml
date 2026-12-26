@@ -27,6 +27,7 @@ nodecraft-solidcore = { path = "../nodecraft-solidcore" }
 nodecraft-wedge = { path = "../nodecraft-wedge" }
 nodecraft-step = { path = "../nodecraft-step" }
 nodecraft-extrude = { path = "../nodecraft-extrude" }
+nodecraft-optics = { path = "../nodecraft-optics" }
 scx-blend = { workspace = true }
 scx-boolean = { workspace = true }
 scx-brep = { workspace = true }
@@ -55,4 +56,5 @@ serde.workspace = true
 serde_json.workspace = true
 base64 = "0.22"
 flate2 = "1.1"
+i_overlay = { workspace = true }
 sha2 = "0.11"

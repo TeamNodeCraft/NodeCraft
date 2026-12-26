@@ -3,11 +3,13 @@
 //! A task is everything a worker kernel needs: no `&mut Eval`, no caches, no
 //! graph borrows. The coordinator keeps cache/error ownership.
 
+use crate::extrude_run::Run;
 use crate::kernel_pool::{CancelToken, Kernel, shared_pool};
 use nodecraft_protocol::Node;
 use nodecraft_solidcore::Brep;
 use nodecraft_solidcore::SolidBody;
 use scx_boolean::BooleanOp;
+use scx_brep::FaceId;
 
 /// Typed value crossing the node boundary. Node ids are always flat graph ids;
 /// UI nesting is presentation only.
@@ -130,11 +132,12 @@ pub(crate) enum ExactNodeTask {
     Extrude {
         body: SolidBody,
         face_index: usize,
-        amount: f64,
+        run: Run,
     },
     ExtrudeSketch {
         output: std::sync::Arc<crate::SketchOutput>,
-        amount: f64,
+        /// The least and greatest height above the sketch, in the sketch's own units.
+        span: [f64; 2],
     },
     Fillet {
         body: SolidBody,
@@ -149,18 +152,9 @@ pub(crate) enum ExactNodeTask {
         brep: Brep,
         values: serde_json::Value,
     },
-    LoftSketch {
-        bottom: crate::SketchOutput,
-        top: crate::SketchOutput,
-        ruled: bool,
-    },
     Chamfer {
         body: SolidBody,
         values: serde_json::Value,
-    },
-    SurfaceLoft {
-        sections: Vec<crate::SketchOutput>,
-        ruled: bool,
     },
     BooleanLists {
         op: BooleanOp,
@@ -170,8 +164,8 @@ pub(crate) enum ExactNodeTask {
     ExtrudeFeature {
         body: SolidBody,
         face_index: usize,
-        amount: f64,
-        operation: String,
+        run: Run,
+        op: BooleanOp,
     },
     OffsetFaces {
         body: SolidBody,
@@ -185,12 +179,6 @@ pub(crate) enum ExactNodeTask {
     Realize {
         body: SolidBody,
         placement: nodecraft_exact::Placement,
-    },
-    FaceLoft {
-        bottom: Brep,
-        top: Brep,
-        ruled: bool,
-        cap_ends: bool,
     },
     Script {
         language: String,
@@ -230,7 +218,6 @@ impl ExactNodeTask {
                 | "shell"
                 | "mirror"
                 | "loft"
-                | "surfaceloft"
                 | "chamfer"
                 | "script"
         )
@@ -240,34 +227,16 @@ impl ExactNodeTask {
         match self {
             Self::Primitive(node) => crate::nodes::primitive_brep_with_kernel(kernel, &node)
                 .map(|brep| NodeOutput::Shape(SolidBody::new(brep))),
-            Self::ExtrudeSketch { output, amount } => {
-                crate::sketch_extrude_brep(kernel, &output, amount).map(NodeOutput::Shape)
+            Self::ExtrudeSketch { output, span } => {
+                crate::sketch_extrude_brep(kernel, &output, span).map(NodeOutput::Shape)
             }
-            Self::Extrude { body, face_index, amount } => {
-                // Extrusion follows the face's outward normal, so an unknown or inside-out
-                // body must be decided before the geometry is built.
-                body.prove().map_err(|error| format!("extrude: {error}"))?;
-                let face = body
-                    .brep()
-                    .faces()
-                    .nth(face_index)
-                    .map(|face| face.id())
-                    .ok_or_else(|| format!("Extrude face {face_index} does not exist"))?;
-                nodecraft_extrude::extrude_planar_face_exact(body.brep(), face, amount)
-                    .map(|brep| NodeOutput::Shape(SolidBody::new(brep)))
-                    .map_err(|error| format!("extrude: {error}"))
+            Self::Extrude { body, face_index, run } => {
+                extrude_face(kernel, &body, face_index, run, None)
+                    .map(|(tool, _)| NodeOutput::Shape(tool))
             }
             Self::Chamfer { body, values } => {
                 let (brep, _) = run_edge_session(kernel, "chamfer", &body, &values)?;
                 Ok(NodeOutput::Shape(SolidBody::new(brep)))
-            }
-            Self::SurfaceLoft { sections, ruled } => {
-                crate::multi_section_surface_loft(kernel, &sections, ruled, false)
-                    .map(|brep| NodeOutput::Shape(SolidBody::new(brep)))
-            }
-            Self::LoftSketch { bottom, top, ruled } => {
-                crate::loft_sketch(kernel, &bottom, &top, ruled, true)
-                    .map(|brep| NodeOutput::Shape(SolidBody::new(brep)))
             }
             Self::Mirror { brep, values } => {
                 let mut brep = brep;
@@ -296,23 +265,16 @@ impl ExactNodeTask {
                 let (results, _warnings) = boolean_solids(kernel, &a, &b, op)?;
                 Ok(NodeOutput::Shapes(results))
             }
-            Self::ExtrudeFeature { body, face_index, amount, operation } => {
-                body.prove().map_err(|error| format!("extrude: {error}"))?;
-                let face = body
-                    .brep()
-                    .faces()
-                    .nth(face_index)
-                    .map(|face| face.id())
-                    .ok_or_else(|| format!("Extrude face {face_index} does not exist"))?;
-                let tool = nodecraft_extrude::extrude_planar_face_exact(body.brep(), face, amount)
-                    .map_err(|error| format!("extrude: {error}"))?;
-                let op = match operation.as_str() {
-                    "remove" => BooleanOp::Subtract,
-                    "intersect" => BooleanOp::Intersect,
-                    _ => BooleanOp::Union,
-                };
-                let result = crate::boolean_breps_ops_with_kernel(kernel, body.brep(), &tool, op)?;
-                Ok(NodeOutput::Shape(SolidBody::new(result)))
+            Self::ExtrudeFeature { body, face_index, run, op } => {
+                let (mut tool, face) = extrude_face(kernel, &body, face_index, run, Some(op))?;
+                // The new faces are the picked face moved along, so they keep its colour.
+                if let Some(&colour) = body.brep().face_colors().get(&face) {
+                    tool = SolidBody::new(tool.brep().clone().with_uniform_color(colour));
+                }
+                crate::scx_ops::boolean_outcome(kernel, &body, &tool, op)
+                    .map_err(|error| format!("Boolean: {error}"))?
+                    .map(NodeOutput::Shape)
+                    .ok_or_else(|| "Boolean produced no solids".to_owned())
             }
             Self::OffsetFaces { body, faces, distance } => {
                 // Offsets move faces along their outward normals: prove the input first.
@@ -345,10 +307,6 @@ impl ExactNodeTask {
                 }
                 Ok(NodeOutput::Shape(realized))
             }
-            Self::FaceLoft { bottom, top, ruled, cap_ends } => {
-                crate::loft_breps(kernel, bottom, top, ruled, cap_ends)
-                    .map(|brep| NodeOutput::Shape(SolidBody::new(brep)))
-            }
             Self::Boolean { op, a, b } => {
                 let (results, _warnings) = boolean_solids(kernel, &a, &b, op)?;
                 boolean_shape(kernel, results)
@@ -370,6 +328,40 @@ pub(crate) const EMPTY_BOOLEAN_WARNING: &str = "The result is empty: the shapes 
 /// each.
 fn copy_solids(solids: &[SolidBody]) -> Vec<SolidBody> {
     solids.to_vec()
+}
+
+/// The solid a face of `body` sweeps over `run`, and that face. `op` is how the solid is to join
+/// the body, or `None` for a new one.
+fn extrude_face(
+    kernel: &mut Kernel,
+    body: &SolidBody,
+    face_index: usize,
+    run: Run,
+    op: Option<BooleanOp>,
+) -> Result<(SolidBody, FaceId), String> {
+    // Extrusion follows the face's outward normal, so an unknown or inside-out body must be
+    // decided before the geometry is built.
+    body.prove().map_err(|error| format!("extrude: {error}"))?;
+    let face = body
+        .brep()
+        .faces()
+        .nth(face_index)
+        .map(|face| face.id())
+        .ok_or_else(|| format!("Extrude face {face_index} does not exist"))?;
+    let (frame, region) = nodecraft_extrude::planar_face_region(body.brep(), face)
+        .map_err(|error| format!("extrude: {error}"))?;
+    // A join, or a new solid, is outside the picked face. A cut works on the material behind
+    // it: nothing of the body lies outside the face to cut.
+    let span = match op {
+        None => Some(run.span(1.0)),
+        Some(op) => {
+            let forward = if op == BooleanOp::Union { 1.0 } else { -1.0 };
+            run.span_on(kernel, (&frame, &region), forward, std::slice::from_ref(body), op)?
+        }
+    };
+    let [start, end] =
+        span.ok_or_else(|| format!("Extrude: face {face_index} has no surface to start at"))?;
+    crate::extrude_region(kernel, &frame, &region, [start, end]).map(|tool| (tool, face))
 }
 
 /// One side of a Boolean: a Part's solids as one body.

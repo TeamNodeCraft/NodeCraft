@@ -184,6 +184,9 @@ fn push_polyline_lines(path: &SketchOutput, curve_index: usize, pieces: &mut Vec
 }
 
 fn sketch_to_pieces(path: &SketchOutput) -> Result<Vec<scx_make::Piece>, String> {
+    if path.curves.is_some() && path.path_3d_fit.is_none() {
+        return exact_pieces(path);
+    }
     if let Some(pts) = path.path_3d_world() {
         let mut pieces = Vec::new();
         for pair in pts.windows(2) {
@@ -262,6 +265,33 @@ fn sketch_to_pieces(path: &SketchOutput) -> Result<Vec<scx_make::Piece>, String>
         return Err("Sweep path sketch contains no curve geometry.".into());
     }
     Ok(chain_pieces(pieces))
+}
+
+/// The pieces of a path that carries exact curves: its lines and arcs as they are, and
+/// free-form curves as chords.
+fn exact_pieces(path: &SketchOutput) -> Result<Vec<scx_make::Piece>, String> {
+    let mut pieces = Vec::new();
+    for span in path.exact_path("Sweep path")?.spans {
+        for seg in span.path_segs()? {
+            match seg {
+                PathSeg::Line { a, b } => pieces.push(scx_make::Piece::Line { from: a, to: b }),
+                PathSeg::Arc { a, centre, axis, angle } => {
+                    let axis = axis.normalized().ok_or("Sweep path arc has no axis.")?;
+                    pieces.push(scx_make::Piece::Arc { centre, axis, start: a, angle });
+                }
+                free => {
+                    let mut from = free.start();
+                    for to in free.points_after_start(1.0e-2) {
+                        if (to - from).length() > 1.0e-7 {
+                            pieces.push(scx_make::Piece::Line { from, to });
+                        }
+                        from = to;
+                    }
+                }
+            }
+        }
+    }
+    Ok(pieces)
 }
 
 fn rotate_about(point: Point3, centre: Point3, axis: UnitVec3, angle: f64) -> Point3 {
@@ -764,7 +794,7 @@ fn push_spline_or_line(fit: Vec<Point3>, pieces: &mut Vec<PathPiece>) {
     }
 }
 
-fn sketch_to_point_path(path: &SketchOutput) -> Result<PointPath, String> {
+pub(super) fn sketch_to_point_path(path: &SketchOutput) -> Result<PointPath, String> {
     if let Some(fit) = path.path_3d_fit_world() {
         let fit3: Vec<Point3> = fit.into_iter().map(pt3).collect();
         if fit3.len() < 2 {
@@ -776,6 +806,13 @@ fn sketch_to_point_path(path: &SketchOutput) -> Result<PointPath, String> {
             return Err("Path curve contains no geometry.".into());
         }
         return Ok(PointPath { pieces });
+    }
+    if path.curves.is_some() {
+        let mut segs = Vec::new();
+        for span in path.exact_path("Sweep path")?.spans {
+            segs.extend(span.path_segs()?);
+        }
+        return Ok(PointPath { pieces: vec![PathPiece::Segs(segs)] });
     }
     if let Some(pts) = path.path_3d_world() {
         let pts3: Vec<Point3> = pts.into_iter().map(pt3).collect();
@@ -899,7 +936,7 @@ fn sketch_to_point_path(path: &SketchOutput) -> Result<PointPath, String> {
     Ok(PointPath { pieces })
 }
 
-fn point_path_start_frame(
+pub(super) fn point_path_start_frame(
     point_path: &PointPath,
 ) -> Result<nodecraft_solidcore::scx_num::frame::Frame, String> {
     use nodecraft_solidcore::scx_num::frame::Frame;
@@ -1103,6 +1140,24 @@ fn pipe_along_path(
     Ok(SolidBody::new(Brep::new(made.body)))
 }
 
+/// Whether a refused sweep is built by the station sweep instead. The profile leans into a bend
+/// it cannot follow: the kernel refuses it as a law that crosses (`Crossing`, `LeastCrossing`)
+/// or, for a tighter bend, a law that folds (`Folds`, which the newer kernel reports where it
+/// used to report `Crossing`), or as mitred corners that meet (`MitreCrossing`). Matched by
+/// type, not by the error's text.
+pub(super) fn takes_station_sweep(error: &scx_paths::PathSweepCause) -> bool {
+    matches!(
+        error,
+        scx_paths::PathSweepCause::Make(scx_make::MakeError::Refused(
+            scx_make::Refusal::Law(
+                scx_make::LawFault::Crossing { .. }
+                    | scx_make::LawFault::LeastCrossing(_)
+                    | scx_make::LawFault::Folds { .. }
+            ) | scx_make::Refusal::MitreCrossing { .. },
+        ))
+    )
+}
+
 fn sweep_sketches(
     kernel: &mut crate::kernel_pool::Kernel,
     profile: &SketchOutput,
@@ -1141,7 +1196,7 @@ fn sweep_sketches(
         scx_paths::sweep_point_path(&region, &plane, &point_path, &path_frame, cx, &mut budget)
     }) {
         Ok(made) => Ok(SolidBody::new(Brep::new(made.body))),
-        Err(error) if format!("{error:?}").contains("Crossing") => {
+        Err(error) if takes_station_sweep(&error) => {
             let pieces = sketch_to_pieces(path)?;
             sweep_region_stations(kernel, &geometry.region, &pieces, shape)
         }
@@ -1608,6 +1663,95 @@ mod tests {
         let brep = &out.exact_parts["sweep"].bodies[0].brep;
         let vol = volume(brep);
         assert!(vol > 100.0, "expected positive sweep volume, got {vol}");
+        let face_count = brep.faces().count();
+        assert!(
+            face_count <= 4,
+            "sweep_stations should emit 1 continuous face per profile edge + 2 caps (no station edge rings), got {face_count} faces"
+        );
+    }
+
+    /// Regression: the two-arc sketch scaled to 0.2 on the same cubic spline, with its plane
+    /// at 0.4. The kernel refuses this sweep as a law fold (`LawFault::Folds`), which the
+    /// station sweep must still build.
+    #[test]
+    fn sweep_two_arc_sketch_scaled_by_fifth_builds_by_station_fallback() {
+        const S: f64 = 0.2;
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["sweep"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "spline",
+                    "type": "spline",
+                    "cache": {"key": "spline"},
+                    "values": {
+                        "control": false,
+                        "degree": 3,
+                        "periodic": false,
+                        "points": [
+                            {"x": -80.0, "y": 0.0},
+                            {"x": -25.0, "y": 45.0},
+                            {"x": 25.0, "y": -45.0},
+                            {"x": 80.0, "y": 0.0}
+                        ]
+                    }
+                },
+                {
+                    "id": "plane",
+                    "type": "plane",
+                    "cache": {"key": "plane"},
+                    "values": {"distance": 0.4, "mode": "along-path"}
+                },
+                {
+                    "id": "sketch",
+                    "type": "sketch",
+                    "cache": {"key": "sketch"},
+                    "values": {
+                        "sketch": {
+                            "constraints": [],
+                            "curves": [
+                                {"centerline": false, "construction": false, "id": "c2", "infinite": false, "kind": {"a": 3, "b": 4, "c": 2, "type": "arc"}},
+                                {"centerline": false, "construction": false, "id": "c3", "infinite": false, "kind": {"a": 4, "b": 3, "c": 1, "type": "arc"}}
+                            ],
+                            "points": [
+                                {"fixed": true, "id": "origin", "pos": {"x": 0.0, "y": 0.0}},
+                                {"fixed": false, "id": "p2", "pos": {"x": 0.0, "y": 0.0}},
+                                {"fixed": false, "id": "p3", "pos": {"x": 13.0 * S, "y": -11.0 * S}},
+                                {"fixed": false, "id": "p4", "pos": {"x": 0.4296635217107969 * S, "y": -13.446761292523602 * S}},
+                                {"fixed": false, "id": "p5", "pos": {"x": 13.332405443806445 * S, "y": 1.8019337063167082 * S}}
+                            ],
+                            "view": {"hide_constraints": false, "hide_construction": false, "hide_dimensions": false, "hide_points": false, "hide_projected": false, "no_snap": false, "slice": false, "three_d": false}
+                        }
+                    }
+                },
+                {
+                    "id": "sweep",
+                    "type": "sweep",
+                    "cache": {"key": "sweep"},
+                    "values": {}
+                }
+            ],
+            "connections": [
+                {"from": "spline", "to": "plane", "in": "shape", "out": "sketch"},
+                {"from": "plane", "to": "sketch", "in": "plane", "out": "shape"},
+                {"from": "spline", "to": "sweep", "in": "path", "out": "sketch"},
+                {"from": "sketch", "to": "sweep", "in": "profile", "out": "sketch"}
+            ]
+        }))
+        .expect("request");
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(out.response.node_errors.is_empty(), "errors: {:?}", out.response.node_errors);
+        let part = &out.exact_parts["sweep"];
+        assert_eq!(part.bodies.len(), 1, "expected exactly one swept body");
+        let brep = &part.bodies[0].brep;
+        let vol = volume(brep);
+        let expected = 9642.437;
+        assert!(
+            (vol - expected).abs() <= expected * 0.001,
+            "expected sweep volume {expected} mm³ within 0.1%, got {vol} mm³"
+        );
         let face_count = brep.faces().count();
         assert!(
             face_count <= 4,

@@ -245,6 +245,8 @@ mod tests {
                 Arc::new(brep),
             )],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         }
     }
 

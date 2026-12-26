@@ -19,13 +19,22 @@ Interaction produces `NodeEditorAction` values:
 - `SelectNode { id, additive }`
 - `SelectCable { key, additive }`
 - `SetLassoSelection { nodes, additive }`
-- `MoveNodes { positions }`
+- `MoveNodes { positions, notes, gesture }`
+- `MoveGroup { id, x, y, gesture }` for a Frame with no members
+- `AddNodesToGroup` / `RemoveNodesFromGroup { group_id, nodes, notes, gesture }`
 - `SetPositions(Vec<(id, x, y)>)`
 - `CleanupLayout { mode }`
 - `Deselect`
 
-The app translates those actions into session `Command`s. Group drags are
-coalesced under `move:nodes`; layout cleanup is one `cleanup-layout` transaction.
+The app translates those actions into session `Command`s. Everything one drag
+does has the same `gesture` and is one undo step, however long it takes: moving
+nodes and notes, and joining or leaving a Frame on the way. A layout cleanup is
+one gesture as well.
+
+A Frame (`NodeGroup`) holds nodes and notes. Its bounds enclose both, and moving
+it moves both. Layout cleanup keeps a note beside the nodes of its Frame, and
+Convert to Graph moves it into the new Graph. Frames and notes are not part of
+evaluation, so their commands are layout-only.
 
 ## Identity
 

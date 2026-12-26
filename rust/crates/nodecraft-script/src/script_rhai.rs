@@ -1467,6 +1467,17 @@ fn extract_param_map(
 
 pub use nodecraft_data::ScriptDataOutput;
 
+/// Whether [`evaluate_script_data`] runs this script: Rhai code that never names `scx`. Such a
+/// script gives values, unless it returns `()`.
+#[must_use]
+pub fn may_compute_data(code: &str, values: &serde_json::Value) -> bool {
+    let rhai = values
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|lang| lang.trim().is_empty() || lang == "rhai");
+    rhai && !code.trim().is_empty() && !mentions_identifier(code, "scx")
+}
+
 /// Evaluate a pure-data Rhai script (no `scx` calls) with optional wired
 /// `DataValue` inputs overlaid on its controls/values. Returns `Ok(None)` for
 /// geometry scripts that reference `scx` or return `()`.
@@ -1478,14 +1489,7 @@ pub fn evaluate_script_data(
     if cancel::current_stop().is_set() {
         return Err("cancelled".to_owned());
     }
-    if values
-        .get("language")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|lang| !lang.trim().is_empty() && lang != "rhai")
-    {
-        return Ok(None);
-    }
-    if code.trim().is_empty() || mentions_identifier(code, "scx") {
+    if !may_compute_data(code, values) {
         return Ok(None);
     }
     let ast = compile_cached(code)?;

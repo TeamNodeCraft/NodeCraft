@@ -181,7 +181,7 @@ pub fn blend_brep_with_session(
 
     let mut marks: Vec<(FaceId, BlendFaceKind)> =
         blended.made.iter().map(|f| (f.face(), face_kind)).collect();
-    for fill in &blended.fills {
+    for fill in blended.fills() {
         for &face in fill.faces() {
             marks.push((face, BlendFaceKind::Corner));
         }

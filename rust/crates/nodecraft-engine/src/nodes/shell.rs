@@ -13,7 +13,6 @@
 //! that would remove every face are all errors before geometry.
 
 use super::{BuiltinNode, NodeView, PartEval};
-use crate::face_ref::resolve_face_references;
 use crate::node_task::ExactNodeTask;
 use crate::{Part, RequestIndex};
 
@@ -55,12 +54,12 @@ impl BuiltinNode for Shell {
         // Parse and resolve every opening before touching geometry. A malformed
         // or unresolvable reference is an error; silently dropping one would
         // turn the requested shell into a closed shell of the wrong shape.
-        let references = super::merge_face_references(node.values, ctx, solids[0].brep())?;
-        let body_faces: Vec<usize> =
-            solids.iter().map(|solid| solid.brep().faces().count()).collect();
-        let openings = resolve_face_references(&references, &body_faces)?;
-        for (body, count) in body_faces.iter().enumerate() {
-            if *count > 0 && openings[body].len() == *count {
+        // Nothing selected is a closed shell.
+        let openings = super::selected_body_faces("Shell", node.values, ctx, &source)?
+            .unwrap_or_else(|| vec![Vec::new(); solids.len()]);
+        for (solid, openings) in solids.iter().zip(&openings) {
+            let count = solid.brep().faces().count();
+            if count > 0 && openings.len() == count {
                 return Err(
                     "Can't remove every face — keep at least one face to make a wall.".to_owned()
                 );
@@ -105,7 +104,7 @@ impl BuiltinNode for Shell {
                 face_origins,
             });
         }
-        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

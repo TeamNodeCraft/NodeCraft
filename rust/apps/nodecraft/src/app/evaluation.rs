@@ -17,6 +17,9 @@ mod test_support {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
+    /// The document of the worker tests. Other tests run workers of their own at
+    /// the same time, and their jobs must not be paused or counted here.
+    pub(super) const DOCUMENT: &str = "worker-test";
     static PAUSE_AFTER_PICK_MS: AtomicU64 = AtomicU64::new(0);
     static PICKED: AtomicU64 = AtomicU64::new(0);
     /// The order in which the worker thread took messages off its channel.
@@ -39,7 +42,10 @@ mod test_support {
         RECEIVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     }
 
-    pub(super) fn record_received(kind: u8) {
+    pub(super) fn record_received(document_id: &str, kind: u8) {
+        if document_id != DOCUMENT {
+            return;
+        }
         RECEIVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(kind);
     }
 
@@ -55,7 +61,10 @@ mod test_support {
         PICKED.load(Ordering::SeqCst)
     }
 
-    pub(super) fn after_pick() {
+    pub(super) fn after_pick(document_id: &str) {
+        if document_id != DOCUMENT {
+            return;
+        }
         PICKED.fetch_add(1, Ordering::SeqCst);
         let ms = PAUSE_AFTER_PICK_MS.load(Ordering::SeqCst);
         if ms > 0 {
@@ -1180,7 +1189,7 @@ impl PendingJobs {
         match message {
             WorkerMessage::Foreground(mut job) => {
                 #[cfg(test)]
-                test_support::record_received(test_support::FOREGROUND);
+                test_support::record_received(&job.document_id, test_support::FOREGROUND);
                 // Only the newest foreground request matters, but an explicit
                 // clear request must not be lost when a newer edit coalesces
                 // into it.
@@ -1192,7 +1201,7 @@ impl PendingJobs {
             }
             WorkerMessage::Validation(job) => {
                 #[cfg(test)]
-                test_support::record_received(test_support::VALIDATION);
+                test_support::record_received(&job.document_id, test_support::VALIDATION);
                 if let Some(index) =
                     self.validations.iter().position(|pending| pending.same_request(&job))
                 {
@@ -1268,6 +1277,7 @@ fn empty_validation_evaluation(target: String, error: Option<String>) -> engine_
         brep_hits: 0,
         part_hits: 0,
         exact_parts: Default::default(),
+        node_curves: Default::default(),
         proof_generation: 0,
     }
 }
@@ -1399,7 +1409,7 @@ impl EvalWorker {
                         eprintln!("[t {}] worker picked", job.id);
                     }
                     #[cfg(test)]
-                    test_support::after_pick();
+                    test_support::after_pick(&job.document_id);
                     nodecraft_engine::kernel_pool::set_current_revision_token(job.token.clone());
                     // `clear_cache` means "bypass cache lookups for this run", not
                     // "free every cache". The evaluator already keys entries by
@@ -1423,6 +1433,7 @@ impl EvalWorker {
                                 brep_hits: 0,
                                 part_hits: 0,
                                 exact_parts: Default::default(),
+                                node_curves: Default::default(),
                                 proof_generation: 0,
                             });
                             states.insert(job.document_id.clone(), state);
@@ -1489,6 +1500,7 @@ impl EvalWorker {
                                 brep_hits: 0,
                                 part_hits: 0,
                                 exact_parts: Default::default(),
+                                node_curves: Default::default(),
                                 proof_generation: 0,
                             });
                             state.cache = cache;
@@ -1680,6 +1692,8 @@ impl NodeCraftApp {
         self.proof_generation = Some(evaluation.proof_generation);
         self.base_node_warnings = map_eval_warnings(binding, &evaluation.node_warnings);
         self.node_reports = evaluation.node_reports.clone();
+        // Data nodes may read values this evaluation measured.
+        self.sync_data_eval();
         // The displayed result replaces the base diagnostics; validation
         // diagnostics for the current selection are merged on top.
         self.refresh_diagnostics();
@@ -1777,6 +1791,23 @@ impl NodeCraftApp {
         }
     }
 
+    /// Take the reports of a result that is not the one on screen, with its
+    /// node ids mapped to the open graph, and refresh the data nodes that read
+    /// a value measured there.
+    pub(super) fn merge_node_reports(
+        &mut self,
+        binding: Option<&EvalBinding>,
+        reports: &nodecraft_engine::data_eval::NodeReports,
+    ) {
+        for (node_id, report) in reports {
+            let body_id = binding
+                .and_then(|binding| map_eval_id_to_body(binding, node_id))
+                .unwrap_or_else(|| node_id.clone());
+            self.node_reports.insert(body_id, report.clone());
+        }
+        self.sync_data_eval();
+    }
+
     /// Build the low-priority validation jobs for a foreground request without
     /// sending them. The caller submits the foreground job first, then this
     /// batch, so channel order is the worker's priority order.
@@ -1818,13 +1849,7 @@ impl NodeCraftApp {
             {
                 // Cached nodes cost nothing: reuse their diagnostics and reports
                 // even when the foreground result on screen did not include this target.
-                for (node_id, report) in &cached.node_reports {
-                    let body_id = binding
-                        .as_ref()
-                        .and_then(|b| map_eval_id_to_body(b, node_id))
-                        .unwrap_or_else(|| node_id.clone());
-                    self.node_reports.insert(body_id, report.clone());
-                }
+                self.merge_node_reports(binding.as_ref(), &cached.node_reports);
                 self.validation_results.insert(
                     body_target,
                     ValidationDiagnostics {
@@ -2259,13 +2284,7 @@ impl NodeCraftApp {
             if !pending.key.is_current(self.session_generation, revision) {
                 continue;
             }
-            for (node_id, report) in &evaluation.node_reports {
-                let body_id = binding
-                    .as_ref()
-                    .and_then(|b| map_eval_id_to_body(b, node_id))
-                    .unwrap_or_else(|| node_id.clone());
-                self.node_reports.insert(body_id, report.clone());
-            }
+            self.merge_node_reports(binding.as_ref(), &evaluation.node_reports);
             self.validation_results.insert(
                 pending.body_target,
                 ValidationDiagnostics {
@@ -2336,7 +2355,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn box_document() -> GraphDocument {
-        let mut document = GraphDocument::new("worker-test");
+        let mut document = GraphDocument::new(test_support::DOCUMENT);
         for id in ["p", "q"] {
             document.nodes.push(nodecraft_session::GraphNode {
                 expressions: Default::default(),
@@ -2384,7 +2403,7 @@ mod tests {
     fn key_at(target: &str, revision: u64) -> ExactKey {
         ExactKey::new(
             1,
-            "worker-test".to_owned(),
+            test_support::DOCUMENT.to_owned(),
             revision,
             Some(target.to_owned()),
             None,
@@ -2401,7 +2420,7 @@ mod tests {
         EvalJob {
             id,
             tab_id: 1,
-            document_id: "worker-test".to_owned(),
+            document_id: test_support::DOCUMENT.to_owned(),
             linked_documents: Default::default(),
             document: box_document(),
             imports: Default::default(),
@@ -2431,7 +2450,7 @@ mod tests {
         ValidationJob {
             id,
             tab_id: 1,
-            document_id: "worker-test".to_owned(),
+            document_id: test_support::DOCUMENT.to_owned(),
             linked_documents: Default::default(),
             document: std::sync::Arc::new(document),
             imports: Default::default(),

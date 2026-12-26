@@ -142,6 +142,8 @@ pub(super) struct AppSettings {
     pub(super) cable_routing: String,
     #[serde(default)]
     pub(super) tool_dock_offset_y: f32,
+    #[serde(default)]
+    pub(super) dock_mode: String,
     #[serde(default = "default_tool_dock_shortcut")]
     pub(super) tool_dock_shortcut: String,
     #[serde(default = "default_tool_search_shortcut")]
@@ -192,6 +194,7 @@ pub(super) fn save_app_settings(
     debug_tab: DebugTab,
     cable_routing: CableRouting,
     tool_dock_offset_y: f32,
+    dock_mode: nodecraft_node_contract::DockMode,
     tool_dock_shortcut: &str,
     tool_search_shortcut: &str,
     recent_files: &[PathBuf],
@@ -213,6 +216,7 @@ pub(super) fn save_app_settings(
         debug_tab,
         cable_routing: cable_routing.setting_id().to_owned(),
         tool_dock_offset_y,
+        dock_mode: dock_mode.key().to_owned(),
         tool_dock_shortcut: tool_dock_shortcut.to_owned(),
         tool_search_shortcut: tool_search_shortcut.to_owned(),
         recent_files: recent_files.iter().map(|path| path.display().to_string()).collect(),

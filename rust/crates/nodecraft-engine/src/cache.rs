@@ -10,6 +10,7 @@ use std::sync::Arc;
 use nodecraft_protocol::Node;
 
 use crate::Part;
+use crate::nodes::DataOutputs;
 
 /// Shared key for every content-addressed cache entry: node identity plus the
 /// node's content hash. Dirty nodes must bypass lookups using this key.
@@ -41,6 +42,8 @@ pub struct EngineCache {
     part_limit: usize,
     parts_hits: u64,
     warnings: HashMap<CacheKey, Vec<String>>,
+    /// Data output values of the cached Parts, kept as long as their Part.
+    data_outputs: HashMap<CacheKey, Arc<DataOutputs>>,
     failures: HashMap<CacheKey, String>,
     failure_order: std::collections::VecDeque<CacheKey>,
     failure_hits: u64,
@@ -77,6 +80,7 @@ impl EngineCache {
             part_limit: DEFAULT_PART_CACHE_ENTRIES,
             parts_hits: 0,
             warnings: HashMap::new(),
+            data_outputs: HashMap::new(),
             failures: HashMap::new(),
             failure_order: std::collections::VecDeque::new(),
             failure_hits: 0,
@@ -160,6 +164,7 @@ impl EngineCache {
             };
             self.parts.remove(&oldest);
             self.warnings.remove(&oldest);
+            self.data_outputs.remove(&oldest);
         }
     }
 
@@ -174,10 +179,21 @@ impl EngineCache {
         self.warnings.get(key).cloned()
     }
 
+    pub(crate) fn data_outputs(&self, key: &CacheKey) -> Option<Arc<DataOutputs>> {
+        self.data_outputs.get(key).cloned()
+    }
+
+    pub(crate) fn insert_data_outputs(&mut self, key: CacheKey, outputs: Arc<DataOutputs>) {
+        if Self::accepts_writes() && self.parts.contains_key(&key) {
+            self.data_outputs.insert(key, outputs);
+        }
+    }
+
     pub(crate) fn insert_part(&mut self, key: CacheKey, part: Arc<Part>) {
         if !Self::accepts_writes() {
             return;
         }
+        self.data_outputs.remove(&key);
         if self.parts.insert(key.clone(), part).is_none() {
             self.part_order.push_back(key);
         }
@@ -187,6 +203,7 @@ impl EngineCache {
             };
             self.parts.remove(&oldest);
             self.warnings.remove(&oldest);
+            self.data_outputs.remove(&oldest);
         }
     }
 

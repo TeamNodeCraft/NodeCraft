@@ -9,6 +9,9 @@ pub(super) struct NodeClipboard {
     pub(super) connections: Vec<GraphConnection>,
     #[serde(default)]
     pub(super) definitions: Vec<nodecraft_session::GraphDefinition>,
+    /// Back to front, as in the document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) notes: Vec<nodecraft_session::CanvasNote>,
 }
 
 pub(super) const PASTE_OFFSET: f64 = 32.0;
@@ -59,6 +62,61 @@ pub(super) fn delete_selection_commands(
     commands
 }
 
+/// Delete the selected notes that still exist.
+pub(super) fn delete_note_commands(
+    document: &GraphDocument,
+    notes: &HashSet<String>,
+) -> Vec<Command> {
+    document
+        .notes
+        .iter()
+        .filter(|note| notes.contains(&note.id))
+        .map(|note| Command::RemoveNote { id: note.id.clone() })
+        .collect()
+}
+
+/// "2 nodes and 1 note", leaving out what there is none of.
+pub(super) fn describe_counts(counts: &[(usize, &str)]) -> String {
+    let parts: Vec<String> = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, name)| format!("{count} {name}{}", if *count == 1 { "" } else { "s" }))
+        .collect();
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((only, _)) => only.clone(),
+        None => "nothing".to_owned(),
+    }
+}
+
+/// The wires that bring a Loft its sections, in the order the loft runs through them.
+pub(super) fn loft_section_wires(document: &GraphDocument, node: &str) -> Vec<GraphConnection> {
+    nodecraft_node_contract::LOFT_SECTION_PORTS
+        .iter()
+        .flat_map(|port| {
+            document.connections.iter().filter(move |link| link.to == node && link.input == *port)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Put a Loft's sections in `order`, the place each has in `wires` now. The ports stay as they
+/// are and the sections move between them.
+pub(super) fn reorder_loft_commands(wires: &[GraphConnection], order: &[usize]) -> Vec<Command> {
+    let take_off = wires.iter().map(|link| Command::Disconnect {
+        from: link.from.clone(),
+        to: link.to.clone(),
+        input: link.input.clone(),
+    });
+    let put_on = wires.iter().zip(order).map(|(place, &section)| Command::Connect {
+        from: wires[section].from.clone(),
+        to: place.to.clone(),
+        input: place.input.clone(),
+        out: wires[section].out.clone(),
+    });
+    take_off.chain(put_on).collect()
+}
+
 /// Remove cables that cross the boundary of `selected`, keeping cables whose
 /// two endpoints are both selected. Used by the shake-to-detach gesture.
 pub(super) fn disconnection_commands_for_selection(
@@ -84,6 +142,7 @@ pub(super) fn parse_node_clipboard(text: &str) -> Result<NodeClipboard, String> 
             nodes: serde_json::from_value(value).map_err(|error| error.to_string())?,
             connections: Vec::new(),
             definitions: Vec::new(),
+            notes: Vec::new(),
         });
     }
     if value.get("nodes").is_some() {
@@ -94,6 +153,7 @@ pub(super) fn parse_node_clipboard(text: &str) -> Result<NodeClipboard, String> 
             nodes: vec![serde_json::from_value(value).map_err(|error| error.to_string())?],
             connections: Vec::new(),
             definitions: Vec::new(),
+            notes: Vec::new(),
         });
     }
     Err("expected node object, node array, or { nodes: [...] }".to_owned())
@@ -102,10 +162,13 @@ pub(super) fn parse_node_clipboard(text: &str) -> Result<NodeClipboard, String> 
 pub(super) fn clipboard_payload(
     document: &GraphDocument,
     selected: &HashSet<&str>,
+    selected_notes: &HashSet<String>,
 ) -> Option<NodeClipboard> {
     let nodes: Vec<GraphNode> =
         document.nodes.iter().filter(|node| selected.contains(node.id.as_str())).cloned().collect();
-    if nodes.is_empty() {
+    let notes: Vec<nodecraft_session::CanvasNote> =
+        document.notes.iter().filter(|note| selected_notes.contains(&note.id)).cloned().collect();
+    if nodes.is_empty() && notes.is_empty() {
         return None;
     }
     // Copy only connections whose endpoints are both part of the selection.
@@ -141,7 +204,7 @@ pub(super) fn clipboard_payload(
         }
         definitions.push(definition);
     }
-    Some(NodeClipboard { nodes, connections, definitions })
+    Some(NodeClipboard { nodes, connections, definitions, notes })
 }
 
 fn unique_definition_name(base: &str, names: &std::collections::BTreeSet<String>) -> String {
@@ -204,6 +267,7 @@ fn stub_graph_definition(id: &str, node: &GraphNode) -> nodecraft_session::Graph
         nodes,
         connections,
         groups: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -243,14 +307,20 @@ fn order_definitions(
     out
 }
 
+/// Commands that paste `payload`, then the ids of the pasted nodes and notes.
+/// Everything keeps its place relative to the rest; the top-left goes to `origin`.
 pub(super) fn paste_plan(
     document: &GraphDocument,
     payload: NodeClipboard,
     origin: Option<egui::Pos2>,
-) -> (Vec<Command>, HashSet<String>, Option<String>) {
-    let NodeClipboard { nodes, connections, definitions } = payload;
-    let min_x = nodes.iter().map(|node| node.x).fold(f64::INFINITY, f64::min);
-    let min_y = nodes.iter().map(|node| node.y).fold(f64::INFINITY, f64::min);
+) -> (Vec<Command>, HashSet<String>, HashSet<String>) {
+    let NodeClipboard { nodes, connections, definitions, notes } = payload;
+    let corners = || {
+        let nodes = nodes.iter().map(|node| (node.x, node.y));
+        nodes.chain(notes.iter().map(|note| (note.x, note.y)))
+    };
+    let min_x = corners().map(|(x, _)| x).fold(f64::INFINITY, f64::min);
+    let min_y = corners().map(|(_, y)| y).fold(f64::INFINITY, f64::min);
     let (origin_x, origin_y) = origin
         .map(|position| (f64::from(position.x), f64::from(position.y)))
         .unwrap_or((min_x + PASTE_OFFSET, min_y + PASTE_OFFSET));
@@ -361,9 +431,23 @@ pub(super) fn paste_plan(
         }
         commands.push(Command::Connect { from, to, input: link.input, out: link.out });
     }
-    let selected: HashSet<String> = ids.values().cloned().collect();
-    let pasted_last = nodes.last().and_then(|node| ids.get(&node.id)).cloned();
-    (commands, selected, pasted_last)
+    let mut used_notes: HashSet<String> =
+        document.notes.iter().map(|note| note.id.clone()).collect();
+    let mut selected_notes = HashSet::new();
+    for note in &notes {
+        let id = unique_node_id(&note.id, &mut used_notes);
+        selected_notes.insert(id.clone());
+        commands.push(Command::AddNote {
+            note: nodecraft_session::CanvasNote {
+                id,
+                x: origin_x + (note.x - min_x),
+                y: origin_y + (note.y - min_y),
+                ..note.clone()
+            },
+            index: None,
+        });
+    }
+    (commands, ids.into_values().collect(), selected_notes)
 }
 
 /// Resolve a tab drag to a final insertion index and the active index after it.

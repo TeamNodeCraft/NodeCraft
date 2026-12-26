@@ -133,6 +133,13 @@ impl SolidBody {
         &self.brep
     }
 
+    /// Whether this is `other` itself, not an equal body made again. An operation that leaves
+    /// a body as it was hands back the body it was given.
+    #[must_use]
+    pub fn is_same(&self, other: &SolidBody) -> bool {
+        Arc::ptr_eq(&self.brep, &other.brep)
+    }
+
     /// The shared allocation itself.
     #[must_use]
     pub fn shared(&self) -> Arc<Brep> {

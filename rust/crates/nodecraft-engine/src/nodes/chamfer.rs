@@ -1,13 +1,12 @@
-//! Chamfer: bevel selected edges of one exact body through `OpsSession::blend`.
+//! Chamfer: bevel selected edges of every exact body through `OpsSession::blend`.
 //!
 //! The blend itself stays `node_task::run_edge_session`, shared with Fillet: it
 //! proves the input body, validates the `EdgeTreatment` from the contract
-//! fields, resolves the tangent chain and calls `OpsSession`. This module owns
-//! only the node-shaped parts: the shape input, the no-edges pass-through, the
-//! one-body requirement, warning collection and the placement/display
-//! behaviour.
+//! fields, resolves the tangent chain and calls `OpsSession`. The body loop, the
+//! edge selection, the pass-through and the warnings are `nodes::blend_bodies`.
 
 use super::{BuiltinNode, NodeView, PartEval};
+use crate::blend::EdgeTreatment;
 use crate::node_task::ExactNodeTask;
 use crate::{Part, RequestIndex};
 
@@ -20,29 +19,15 @@ impl BuiltinNode for Chamfer {
     }
 
     fn evaluate(&self, node: NodeView<'_>, ctx: &mut dyn PartEval) -> Result<Part, String> {
-        let Some(source_part) = ctx.input_part(&["shape"])? else {
+        let Some(source) = ctx.input_part(&["shape"])? else {
             return Err("Chamfer has no shape input".into());
         };
-        let mut solids = source_part.realized_bodies()?;
-        if solids.len() != 1 {
-            if !super::has_edges(node.values) {
-                return Ok((*source_part).clone());
-            }
-            return Err(format!("Chamfer requires exactly one solid body, got {}", solids.len()));
-        }
-        let source = solids.pop().expect("one solid body");
-        // A fresh edge node has no selected edges yet (and no wired SelectEdges):
-        // pass the input through until the user picks edges or wires a query.
-        let Some(mut values) = super::merge_edge_values(node.values, ctx, source.brep()) else {
-            return Ok((*source_part).clone());
-        };
-        values["mode"] = serde_json::json!("chamfer");
-        let result = ctx.execute_warned(ExactNodeTask::Chamfer { body: source, values })?;
-        let crate::node_task::TaskResult { output, warnings } = result;
-        // Keep the blend's user-facing warnings on this node instead of
-        // dropping them with the task output.
-        ctx.warn(warnings);
-        super::edge_blend_part(output, "chamfer", node.id, source_part.bodies.first())
+        let values = |edges: &[usize]| super::edge_treatment_values(node.values, "chamfer", edges);
+        let reads_world_up = EdgeTreatment::from_node_values(&values(&[]))
+            .is_ok_and(|treatment| treatment.reads_world_up());
+        super::blend_bodies(node, "Chamfer", ctx, &source, reads_world_up, |body, edges| {
+            ExactNodeTask::Chamfer { body, values: values(edges) }
+        })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -55,15 +40,11 @@ impl BuiltinNode for Chamfer {
 
     fn body_layout(
         &self,
-        node: NodeView<'_>,
+        _node: NodeView<'_>,
         inputs: &[(&str, Vec<String>)],
     ) -> Option<Vec<String>> {
-        let input = super::input_layout(inputs, "shape")?;
-        if super::has_edges(node.values) {
-            Some(vec![node.id.to_owned()])
-        } else {
-            Some(input.to_vec())
-        }
+        // One body per input body, in the same order, whether it was blended or not.
+        super::input_layout(inputs, "shape").map(<[String]>::to_vec)
     }
 }
 
@@ -117,10 +98,10 @@ mod tests {
         assert!((after - before).abs() < 1.0e-6, "pass-through volume {after} vs {before}");
     }
 
-    /// A chamfer edits exactly one body; a multi-body Part is an error rather
-    /// than silently beveling the first body.
+    /// A pick without a body on a multi-body Part is an error rather than
+    /// silently beveling the first body.
     #[test]
-    fn multiple_bodies_are_an_error() {
+    fn an_unscoped_pick_on_multiple_bodies_is_an_error() {
         let request: Request = serde_json::from_value(serde_json::json!({
             "requestId": 2, "targets": ["chamfer"], "meshTargets": [], "binaryMesh": false,
             "nodes": [
@@ -141,7 +122,7 @@ mod tests {
         .expect("multi-body chamfer request");
         let output = crate::evaluate_exact(request, crate::EngineCache::new(), None);
         let error = output.response.node_errors.get("chamfer").expect("multi-body error");
-        assert!(error.contains("exactly one solid body"), "{error}");
+        assert!(error.contains("which of the 2 bodies"), "{error}");
     }
 
     /// Beveling a box edge removes material: the chamfer's exact volume is
@@ -184,27 +165,22 @@ mod tests {
         );
     }
 
-    /// The layout follows the source until edges are selected, then the bevel
-    /// is one new display body.
+    /// Every source body comes out once, in order, so the display layout is the
+    /// source's with or without selected edges.
     #[test]
-    fn body_layout_follows_the_source_until_edges_are_selected() {
+    fn body_layout_is_the_source_layout() {
         let builtin = crate::nodes::find("chamfer").expect("chamfer registered");
-        let no_edges = serde_json::json!({});
-        let source = vec!["box".to_owned()];
-        assert_eq!(
-            builtin.body_layout(
-                crate::nodes::NodeView::new("chamfer", "chamfer", &no_edges, false),
-                &[("shape", source.clone())],
-            ),
-            Some(source),
-        );
-        let edges = serde_json::json!({"edges": [{"ordinal": 0}]});
-        assert_eq!(
-            builtin.body_layout(
-                crate::nodes::NodeView::new("chamfer", "chamfer", &edges, false),
-                &[("shape", vec!["box".to_owned()])],
-            ),
-            Some(vec!["chamfer".to_owned()]),
-        );
+        let source = vec!["box".to_owned(), "post".to_owned()];
+        for values in
+            [serde_json::json!({}), serde_json::json!({"edges": [{"id": "body:1:edge:0"}]})]
+        {
+            assert_eq!(
+                builtin.body_layout(
+                    crate::nodes::NodeView::new("chamfer", "chamfer", &values, false),
+                    &[("shape", source.clone())],
+                ),
+                Some(source.clone()),
+            );
+        }
     }
 }

@@ -50,13 +50,11 @@ fn parse_continuation(raw: &str) -> Result<Continuation, String> {
     }
 }
 
-fn resolve_boundary_edges(
-    brep: &Brep,
-    values: &serde_json::Value,
-    ctx: &dyn PartEval,
-) -> Result<Vec<EdgeId>, String> {
-    if let Some(merged) = super::merge_edge_values(values, ctx, brep) {
-        let selections = crate::blend::select_edges_from_values(brep, &merged)
+/// The free boundary edges to extend: the `selected` ordinals, or every open edge when
+/// nothing is selected.
+fn resolve_boundary_edges(brep: &Brep, selected: Option<&[usize]>) -> Result<Vec<EdgeId>, String> {
+    if let Some(ordinals) = selected {
+        let selections = crate::blend::select_edges_by_ordinals(brep, ordinals)
             .map_err(|error| format!("Surface Extend edge selection: {error}"))?;
         let boundary: Vec<EdgeId> = selections
             .into_iter()
@@ -160,8 +158,7 @@ impl BuiltinNode for SurfaceExtendNode {
         let Some(source) = ctx.input_part(&["shape"])? else {
             return Err("Surface Extend has no shape input".into());
         };
-        let solids = source.realized_bodies()?;
-        if solids.is_empty() {
+        if source.bodies.is_empty() {
             return Err("Surface Extend source Part is empty".into());
         }
 
@@ -172,21 +169,35 @@ impl BuiltinNode for SurfaceExtendNode {
         let mode_raw = field_text("surface_extend", node.values, "mode", "linear");
         let continuation = parse_continuation(mode_raw.as_ref())?;
 
-        let mut bodies = Vec::with_capacity(solids.len());
-        for (index, solid) in solids.into_iter().enumerate() {
+        let selected = super::selected_body_edges("Surface Extend", node.values, ctx, &source)?;
+        let mut bodies = Vec::with_capacity(source.bodies.len());
+        for (index, instance) in source.bodies.iter().enumerate() {
+            let selected = selected.as_ref().map(|bodies| bodies[index].as_slice());
+            if selected.is_some_and(<[usize]>::is_empty) {
+                bodies.push(instance.clone());
+                continue;
+            }
+            let solid = instance.realized_body()?;
             if solid.brep().is_solid() {
                 return Err("Surface Extend requires an open sheet body, not a closed solid".into());
             }
-            let edge_ids = resolve_boundary_edges(solid.brep(), node.values, ctx)?;
-            let source_inst = source.bodies.get(index);
+            let edge_ids = resolve_boundary_edges(solid.brep(), selected)
+                .map_err(|error| super::on_body(&source, index, error))?;
 
-            let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
+            let task = ExactNodeTask::custom(move |kernel| {
                 let brep = solid.brep();
                 let by = Length::from_mm(distance);
                 let mut warnings = Vec::new();
 
                 let extended_brep = match kernel.with_cx(|cx| {
-                    scx_local::extend_sheet(brep.inner(), &edge_ids, by, continuation, cx)
+                    scx_local::extend_sheet(
+                        brep.inner(),
+                        &edge_ids,
+                        by,
+                        continuation,
+                        scx_local::Measure::AtMiddle,
+                        cx,
+                    )
                 }) {
                     Ok(done) => brep.carry_changes(done.body, &done.changes, &[]),
                     Err(batch_err) if edge_ids.len() > 1 => {
@@ -205,6 +216,7 @@ impl BuiltinNode for SurfaceExtendNode {
                                     &[edge],
                                     by,
                                     continuation,
+                                    scx_local::Measure::AtMiddle,
                                     cx,
                                 )
                             }) {
@@ -234,32 +246,31 @@ impl BuiltinNode for SurfaceExtendNode {
                     output: NodeOutput::Shape(SolidBody::new(extended_brep)),
                     warnings,
                 })
-            }))?;
-
-            let TaskResult { output, warnings } = result;
+            });
+            let TaskResult { output, warnings } =
+                ctx.execute_warned(task).map_err(|error| super::on_body(&source, index, error))?;
             ctx.warn(warnings);
             let body = output
                 .into_shape()
                 .ok_or_else(|| "Surface Extend task returned no shape".to_owned())?;
             let new_face_count = body.brep().faces().count();
-            let face_origins = source_inst
-                .map(|u| crate::inherited_face_origins(&u.face_origins, new_face_count, node.id))
-                .unwrap_or_default();
+            let face_origins =
+                crate::inherited_face_origins(&instance.face_origins, new_face_count, node.id);
             bodies.push(crate::BodyInstance {
                 body,
                 placement: nodecraft_exact::Placement::identity(),
                 realized: Default::default(),
                 source: None,
                 source_body: 0,
-                name: source_inst.and_then(|u| u.name.clone()),
-                color: source_inst.and_then(|u| u.color),
-                material: source_inst.and_then(|u| u.material),
-                provenance: source_inst.map(|u| u.provenance.clone()).unwrap_or_default(),
+                name: instance.name.clone(),
+                color: instance.color,
+                material: instance.material,
+                provenance: instance.provenance.clone(),
                 face_origins,
             });
         }
 
-        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new() })
+        Ok(Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -419,5 +430,32 @@ mod tests {
             .evaluate(NodeView::new("ext-zero", "surface_extend", &bad_vals, false), &mut ctx2)
             .expect_err("zero distance must be rejected");
         assert!(err2.contains("positive"), "{err2}");
+    }
+
+    /// A pick belongs to one sheet of a multi-body Part; the other sheet is handed on as it is.
+    #[test]
+    fn a_pick_extends_only_the_sheet_it_names() {
+        let sheets = Part::from_bodies(
+            [0.0, 50.0].map(|x| SolidBody::new(crate::scx_test_sheet([x, 0.0, 0.0], [10.0, 10.0]))),
+        );
+        let size = |part: &Part, body: usize| {
+            let (lo, hi) = part.bodies[body].body.brep().bounds().expect("bounds");
+            (hi[0] - lo[0]) + (hi[1] - lo[1])
+        };
+        let mut ctx = TestExtendEval { shape: Some(Arc::new(sheets)), warnings: Vec::new() };
+        let vals = serde_json::json!({"distance": 4.0, "mode": "linear", "edges": [{"id": "body:1:edge:0"}]});
+        let out = SurfaceExtendNode
+            .evaluate(NodeView::new("ext", "surface_extend", &vals, false), &mut ctx)
+            .expect("extend the second sheet");
+        assert_eq!(out.bodies.len(), 2);
+        assert!((size(&out, 0) - 20.0).abs() < 1e-3, "first sheet {}", size(&out, 0));
+        assert!((size(&out, 1) - 24.0).abs() < 1e-3, "second sheet {}", size(&out, 1));
+
+        let unscoped =
+            serde_json::json!({"distance": 4.0, "mode": "linear", "edges": [{"ordinal": 0}]});
+        let error = SurfaceExtendNode
+            .evaluate(NodeView::new("ext", "surface_extend", &unscoped, false), &mut ctx)
+            .expect_err("a pick must name its sheet");
+        assert!(error.contains("which of the 2 bodies"), "{error}");
     }
 }

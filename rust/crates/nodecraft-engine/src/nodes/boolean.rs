@@ -39,8 +39,22 @@ impl BuiltinNode for Boolean {
         if let Some(run) = ctx.union_run(node) {
             let mut operands = Vec::new();
             let mut merged_provenance = Vec::new();
+            let mut saw_3d = false;
+            let mut saw_2d = false;
             for operand in run.into_operands() {
                 let part = operand?;
+                if !part.bodies.is_empty() {
+                    saw_3d = true;
+                }
+                if !part.sketches.is_empty() {
+                    saw_2d = true;
+                }
+                if saw_3d && saw_2d {
+                    return Err(
+                        "Boolean requires matching operand kinds: port A and port B cannot mix 3D solids and 2D sketches"
+                            .to_owned(),
+                    );
+                }
                 for body in &part.bodies {
                     for id in &body.provenance {
                         crate::push_provenance(&mut merged_provenance, id);
@@ -82,19 +96,24 @@ impl BuiltinNode for Boolean {
             if bodies.is_empty() && sketches.is_empty() && datums.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(Part { bodies, sketches, datums }))
+                Ok(Some(Part { bodies, sketches, datums, physics: None, optics: None }))
             }
         };
         let a = collect_port(ctx, "a", a_state)?;
         let b = collect_port(ctx, "b", b_state)?;
 
-        // 2D Sketch Boolean path: when connected operands carry sketches (and no 3D
-        // solids), evaluate an exact planar boolean via unit-height slab extrusion
-        // and extract the resulting exact lines/arcs back into a Sketch.
+        // Operand kind validation: Boolean is polymorphic over 3D solids and
+        // 2D sketches, but both operands must be the same kind.
         let has_3d = a.as_ref().is_some_and(|p| !p.bodies.is_empty())
             || b.as_ref().is_some_and(|p| !p.bodies.is_empty());
         let has_2d = a.as_ref().is_some_and(|p| !p.sketches.is_empty())
             || b.as_ref().is_some_and(|p| !p.sketches.is_empty());
+        if has_3d && has_2d {
+            return Err(
+                "Boolean requires matching operand kinds: port A and port B cannot mix 3D solids and 2D sketches"
+                    .to_owned(),
+            );
+        }
         if !has_3d && has_2d {
             return evaluate_2d_sketch_boolean(node, ctx, a, b);
         }
@@ -220,171 +239,45 @@ impl BuiltinNode for Boolean {
 /// Exact 2D planar boolean over Sketch inputs (`Union`, `Subtract`, `Intersect`,
 /// including multi-input Union All on port `a`).
 ///
-/// Extrudes each realized sketch into a unit-height slab (`z = 0..1`), runs the
-/// shared exact `ExactNodeTask::BooleanLists` kernel, and extracts the resulting
-/// `z = 0` planar face loops (exact lines and circular arcs) back into a `Sketch`.
+/// Delegates to `planar2d::boolean_sketches` (`scx_planar::boolean_chorded`
+/// with an integer-snapped `i_overlay` fallback for dense or degenerate inputs).
 fn evaluate_2d_sketch_boolean(
     node: NodeView<'_>,
     ctx: &mut dyn PartEval,
     a: Option<Part>,
     b: Option<Part>,
 ) -> Result<Part, String> {
-    use nodecraft_solidcore::scx_brep::EdgeShape;
-    use nodecraft_solidcore::scx_curve::Curve;
-    use nodecraft_solidcore::scx_surface::Surface;
-    use std::f64::consts::TAU;
-
     let (op, reverse) = crate::boolean_mode(node.values)?;
-    let extrude_sketches = |ctx: &mut dyn PartEval,
-                            part: &Part|
-     -> Result<Vec<nodecraft_solidcore::SolidBody>, String> {
-        let mut slabs = Vec::new();
-        for inst in &part.sketches {
-            let realized = inst.realized();
-            if realized.profiles.len() <= 1 {
-                let brep = ctx
-                    .execute_warned(ExactNodeTask::ExtrudeSketch {
-                        output: std::sync::Arc::new(realized),
-                        amount: 1.0,
-                    })?
-                    .output
-                    .into_brep()
-                    .ok_or_else(|| "2D Boolean: sketch extrude returned no slab".to_owned())?;
-                slabs.push(nodecraft_solidcore::SolidBody::new(brep));
-            } else {
-                for profile in &realized.profiles {
-                    let mut single = realized.clone();
-                    single.profiles = vec![profile.clone()];
-                    let brep = ctx
-                        .execute_warned(ExactNodeTask::ExtrudeSketch {
-                            output: std::sync::Arc::new(single),
-                            amount: 1.0,
-                        })?
-                        .output
-                        .into_brep()
-                        .ok_or_else(|| "2D Boolean: sketch extrude returned no slab".to_owned())?;
-                    slabs.push(nodecraft_solidcore::SolidBody::new(brep));
-                }
-            }
-        }
-        Ok(slabs)
+    let region_op = match op {
+        scx_boolean::BooleanOp::Union => scx_planar::RegionOp::Union,
+        scx_boolean::BooleanOp::Subtract => scx_planar::RegionOp::Subtract,
+        scx_boolean::BooleanOp::Intersect => scx_planar::RegionOp::Intersect,
     };
 
-    let (a_slabs, b_slabs) = match (a, b) {
-        (Some(a), Some(b)) => {
-            let (a, b) = if reverse { (b, a) } else { (a, b) };
-            (extrude_sketches(ctx, &a)?, extrude_sketches(ctx, &b)?)
-        }
-        (Some(a), None) => {
-            if op == scx_boolean::BooleanOp::Union && a.sketches.len() > 1 {
-                (extrude_sketches(ctx, &a)?, Vec::new())
-            } else {
-                return Ok(a);
+    let (a_realized, b_realized): (Vec<crate::SketchOutput>, Vec<crate::SketchOutput>) =
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                let (a, b) = if reverse { (b, a) } else { (a, b) };
+                (
+                    a.sketches.iter().map(|s| s.realized()).collect(),
+                    b.sketches.iter().map(|s| s.realized()).collect(),
+                )
             }
-        }
-        (None, Some(b)) => return Ok(b),
-        (None, None) => return Ok(Part::empty()),
-    };
-
-    let result = ctx.execute_warned(ExactNodeTask::BooleanLists { op, a: a_slabs, b: b_slabs })?;
-    ctx.warn(result.warnings);
-    let shapes = result
-        .output
-        .into_shapes()
-        .ok_or_else(|| "2D Boolean task returned no shapes".to_owned())?;
-
-    let mut sketch = crate::sketch::Sketch::new();
-    for body in &shapes {
-        for face in body.brep().faces() {
-            let Surface::Plane(plane) = face.surface() else {
-                continue;
-            };
-            let n = plane.frame().z().as_vec();
-            if n.z.abs() < 0.99 || plane.frame().origin().z.abs() > 1.0e-3 {
-                continue;
-            }
-            for face_loop in face.loops() {
-                for edge_use in face_loop.uses() {
-                    let edge = edge_use.edge();
-                    match edge.shape() {
-                        EdgeShape::Curve { curve, interval } => {
-                            let t0 = interval.min();
-                            let t1 = interval.max();
-                            match curve {
-                                Curve::Line(_) => {
-                                    let p0 = curve.point(t0);
-                                    let p1 = curve.point(t1);
-                                    let a2 = crate::sketch::Vec2::new(p0.x, p0.y);
-                                    let b2 = crate::sketch::Vec2::new(p1.x, p1.y);
-                                    if a2.dist(b2) > 1.0e-5 {
-                                        let ia = sketch
-                                            .add_point(a2, None)
-                                            .map_err(|e| format!("2D Boolean line a: {e}"))?;
-                                        let ib = sketch
-                                            .add_point(b2, None)
-                                            .map_err(|e| format!("2D Boolean line b: {e}"))?;
-                                        let _ = sketch.add_line_pts(ia, ib, None);
-                                    }
-                                }
-                                Curve::Circle(circ) => {
-                                    let c = circ.frame().origin();
-                                    let center = crate::sketch::Vec2::new(c.x, c.y);
-                                    let r = circ.radius().mm();
-                                    let span = (t1 - t0).abs();
-                                    if span >= TAU - 1.0e-4 {
-                                        let _ = sketch.add_circle(center, r, None, None);
-                                    } else {
-                                        let p0 = curve.point(t0);
-                                        let p1 = curve.point(t1);
-                                        let v0 = crate::sketch::Vec2::new(p0.x, p0.y);
-                                        let v1 = crate::sketch::Vec2::new(p1.x, p1.y);
-                                        if v0.dist(v1) > 1.0e-5 {
-                                            let ccw = circ.frame().z().as_vec().z >= 0.0;
-                                            let (sa, sb) = if ccw { (v0, v1) } else { (v1, v0) };
-                                            let ia = sketch
-                                                .add_point(sa, None)
-                                                .map_err(|e| format!("2D Boolean arc a: {e}"))?;
-                                            let ib = sketch
-                                                .add_point(sb, None)
-                                                .map_err(|e| format!("2D Boolean arc b: {e}"))?;
-                                            let _ = sketch.add_arc(
-                                                center,
-                                                sa,
-                                                sb,
-                                                [None, Some(ia), Some(ib)],
-                                                None,
-                                            );
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    let steps = 16usize;
-                                    let mut prev_idx = None;
-                                    for i in 0..=steps {
-                                        let t = t0 + (t1 - t0) * (i as f64 / steps as f64);
-                                        let p = curve.point(t);
-                                        let pt = crate::sketch::Vec2::new(p.x, p.y);
-                                        let idx = sketch
-                                            .add_point(pt, None)
-                                            .map_err(|e| format!("2D Boolean sample: {e}"))?;
-                                        if let Some(prev) = prev_idx
-                                            && prev != idx
-                                        {
-                                            let _ = sketch.add_line_pts(prev, idx, None);
-                                        }
-                                        prev_idx = Some(idx);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+            (Some(a), None) => {
+                if op == scx_boolean::BooleanOp::Union && a.sketches.len() > 1 {
+                    (a.sketches.iter().map(|s| s.realized()).collect(), Vec::new())
+                } else {
+                    return Ok(a);
                 }
             }
-        }
-    }
+            (None, Some(b)) => return Ok(b),
+            (None, None) => return Ok(Part::empty()),
+        };
 
-    let output = std::sync::Arc::new(crate::SketchOutput::new(sketch));
+    let a_refs: Vec<&crate::SketchOutput> = a_realized.iter().collect();
+    let b_refs: Vec<&crate::SketchOutput> = b_realized.iter().collect();
+    let output =
+        std::sync::Arc::new(super::planar2d::boolean_sketches(&a_refs, &b_refs, region_op)?);
     ctx.publish_sketch(node, output.clone());
     Ok(Part::from_sketch(output))
 }
@@ -619,6 +512,97 @@ mod tests {
         assert_eq!(
             builtin.merge_provenance(view, &connections[..1], &selected),
             MergeProvenance::Preserved,
+        );
+    }
+
+    #[test]
+    fn boolean_rejects_mixed_solid_and_sketch_operands() {
+        for (a_port, b_port) in [("a", "b"), ("b", "a")] {
+            let req: Request = serde_json::from_value(serde_json::json!({
+                "requestId": 1,
+                "targets": ["u"],
+                "meshTargets": [],
+                "nodes": [
+                    part("solid_a", "primitive", serde_json::json!({"primitiveType": "box", "length": 20.0, "width": 20.0, "height": 20.0})),
+                    part("sketch_b", "profile2d", serde_json::json!({"shape": "polygon", "sides": 4, "radius": 10.0})),
+                    part("u", "boolean", serde_json::json!({"mode": "union"}))
+                ],
+                "connections": [
+                    {"from": "solid_a", "to": "u", "in": a_port, "out": "shape"},
+                    {"from": "sketch_b", "to": "u", "in": b_port, "out": "sketch"}
+                ]
+            }))
+            .expect("mixed boolean request");
+            let output = evaluate(req);
+            let err = output
+                .response
+                .node_errors
+                .get("u")
+                .expect("mixing 3D solid and 2D sketch on Boolean must produce a node error");
+            assert!(
+                err.contains("cannot mix 3D solids and 2D sketches"),
+                "unexpected mixed-kind error ({a_port}/{b_port}): {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn boolean_2d_sketches_uses_exact_scx_planar_and_preserves_arcs() {
+        let make_rect = |half: f64| {
+            let mut s = crate::sketch::Sketch::new();
+            let a = s.add_point(crate::sketch::Vec2::new(-half, -half), None).unwrap();
+            let b = s.add_point(crate::sketch::Vec2::new(half, -half), None).unwrap();
+            let c = s.add_point(crate::sketch::Vec2::new(half, half), None).unwrap();
+            let d = s.add_point(crate::sketch::Vec2::new(-half, half), None).unwrap();
+            s.add_line_pts(a, b, None).unwrap();
+            s.add_line_pts(b, c, None).unwrap();
+            s.add_line_pts(c, d, None).unwrap();
+            s.add_line_pts(d, a, None).unwrap();
+            crate::SketchOutput::new(s)
+        };
+        let make_circle = |cx: f64, cy: f64, r: f64| {
+            let mut s = crate::sketch::Sketch::new();
+            s.add_circle(crate::sketch::Vec2::new(cx, cy), r, None, None).unwrap();
+            crate::SketchOutput::new(s)
+        };
+
+        let rect = make_rect(10.0); // 20 x 20 = 400
+        let hole = make_circle(0.0, 0.0, 4.0); // pi * 16 ~= 50.2655
+        let sub = super::super::planar2d::boolean_sketches(
+            &[&rect],
+            &[&hole],
+            scx_planar::RegionOp::Subtract,
+        )
+        .expect("2D subtract");
+        assert_eq!(sub.profiles.len(), 1);
+        assert_eq!(sub.profiles[0].region.holes.len(), 1, "subtracted circle should remain a hole");
+        let expected_sub = 400.0 - std::f64::consts::PI * 16.0;
+        assert!(
+            (sub.profiles[0].area - expected_sub).abs() < 0.5,
+            "subtract area = {}, expected ~{expected_sub}",
+            sub.profiles[0].area
+        );
+
+        let side_circle = make_circle(10.0, 0.0, 5.0);
+        let union = super::super::planar2d::boolean_sketches(
+            &[&rect],
+            &[&side_circle],
+            scx_planar::RegionOp::Union,
+        )
+        .expect("2D union");
+        assert_eq!(union.profiles.len(), 1);
+        let has_exact_arc = union.profiles[0]
+            .region
+            .outer
+            .segs
+            .iter()
+            .any(|s| matches!(s, crate::sketch::Seg2::Arc { .. }));
+        assert!(has_exact_arc, "exact scx_planar 2D union must preserve circular arc segments");
+        let expected_union = 400.0 + 0.5 * std::f64::consts::PI * 25.0;
+        assert!(
+            (union.profiles[0].area - expected_union).abs() < 0.5,
+            "union area = {}, expected ~{expected_union}",
+            union.profiles[0].area
         );
     }
 }

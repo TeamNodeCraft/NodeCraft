@@ -211,6 +211,13 @@ fn length3(a: [f64; 3]) -> f64 {
 /// Registered for the `measure` contract id.
 pub(crate) struct Measure;
 
+/// `part` measured with the density stored on `node`, in g/cm3 or (above 50) kg/m3.
+fn measurements(node: NodeView<'_>, part: &Part) -> PartMeasurements {
+    let raw_density = crate::contract_number("measure", node.values, "density");
+    let density_g_cm3 = if raw_density > 50.0 { raw_density / 1000.0 } else { raw_density };
+    compute_part_measurements(part, density_g_cm3)
+}
+
 impl BuiltinNode for Measure {
     fn node_types(&self) -> &'static [&'static str] {
         &["measure"]
@@ -239,14 +246,45 @@ impl BuiltinNode for Measure {
         super::input_layout(inputs, "shape").map(<[String]>::to_vec)
     }
 
+    fn data_outputs(
+        &self,
+        node: NodeView<'_>,
+        part: &Part,
+        _ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        use crate::data_eval::DataValue::{Number, Vec3};
+        let m = measurements(node, part);
+        if m.area_mm2 <= 0.0 {
+            return Err("there is no body to measure".into());
+        }
+        let mut out: super::DataOutputs = [
+            ("mass", m.mass_kg * 1000.0),
+            ("volume", m.volume_mm3),
+            ("area", m.area_mm2),
+            ("sizeX", m.size[0]),
+            ("sizeY", m.size[1]),
+            ("sizeZ", m.size[2]),
+            ("minZ", m.min[2]),
+            ("maxZ", m.max[2]),
+            ("comX", m.com[0]),
+            ("comY", m.com[1]),
+            ("comZ", m.com[2]),
+        ]
+        .into_iter()
+        .map(|(port, value)| (port.to_owned(), Number(value)))
+        .collect();
+        // The same size and centre of mass as points, for fields that take one.
+        out.insert("bbox".into(), Vec3(m.size));
+        out.insert("com".into(), Vec3(m.com));
+        Ok(out)
+    }
+
     fn node_report(
         &self,
         node: NodeView<'_>,
         part: &Part,
     ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
-        let raw_density = crate::contract_number("measure", node.values, "density");
-        let density_g_cm3 = if raw_density > 50.0 { raw_density / 1000.0 } else { raw_density };
-        let m = compute_part_measurements(part, density_g_cm3);
+        let m = measurements(node, part);
         let mut out = std::collections::BTreeMap::new();
         out.insert("volume_mm3".into(), serde_json::json!((m.volume_mm3 * 100.0).round() / 100.0));
         out.insert("area_mm2".into(), serde_json::json!((m.area_mm2 * 100.0).round() / 100.0));

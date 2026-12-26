@@ -109,7 +109,7 @@ impl BuiltinNode for ProjectCurveNode {
             })
             .collect();
 
-        Ok(Part { bodies: Vec::new(), sketches, datums: Vec::new() })
+        Ok(Part { bodies: Vec::new(), sketches, datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -192,24 +192,7 @@ fn sample_count(values: &serde_json::Value) -> usize {
 /// directly from `path_3d_world()`; 2D sketches sample every non-construction
 /// curve and chain adjacent polylines that share endpoints.
 fn extract_polylines(sketch_out: &SketchOutput) -> Vec<Vec<[f64; 3]>> {
-    if let Some(pts) = sketch_out.path_3d_world() {
-        return if pts.len() >= 2 { vec![pts] } else { Vec::new() };
-    }
-
-    let mut raw_segments: Vec<Vec<[f64; 3]>> = Vec::new();
-    for (idx, curve) in sketch_out.sketch.curves.iter().enumerate() {
-        if curve.construction || curve.centerline {
-            continue;
-        }
-        let pts2 = sketch_out.sketch.polyline(idx);
-        if pts2.len() < 2 {
-            continue;
-        }
-        let pts3: Vec<[f64; 3]> = pts2.into_iter().map(|p| sketch_out.point(p.x, p.y)).collect();
-        raw_segments.push(pts3);
-    }
-
-    chain_polylines(raw_segments)
+    chain_polylines(sketch_out.world_polylines())
 }
 
 /// Greedily chain open polylines whose endpoints coincide within [`CHAIN_TOL`].

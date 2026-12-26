@@ -227,7 +227,7 @@ fn finish_blended(source: &Brep, blended: scx_blend::Blended) -> (Brep, Vec<Stri
     let warnings = collect_blend_warnings(&blended);
     let mut marks: Vec<(FaceId, BlendFaceKind)> =
         blended.made.iter().map(|f| (f.face(), BlendFaceKind::Round)).collect();
-    for fill in &blended.fills {
+    for fill in blended.fills() {
         for &face in fill.faces() {
             marks.push((face, BlendFaceKind::Corner));
         }
@@ -266,16 +266,14 @@ impl BuiltinNode for VariableFilletNode {
             field_text("variable_fillet", node.values, "mode", "variable").as_ref(),
         )?;
 
-        let mut solids = source_part.realized_bodies()?;
-
         // Face-to-face sheet fillet when given two open sheet bodies in `face` mode.
         if mode == FilletMode::Face
-            && solids.len() == 2
-            && !solids[0].brep().is_solid()
-            && !solids[1].brep().is_solid()
+            && let [first, second] = source_part.bodies.as_slice()
+            && !first.body.brep().is_solid()
+            && !second.body.brep().is_solid()
         {
-            let second = solids.pop().expect("second sheet");
-            let first = solids.pop().expect("first sheet");
+            let first = first.realized_body()?;
+            let second = second.realized_body()?;
             let section = continuity.section();
             let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
                 let avg = if mid_radius > 0.0 {
@@ -322,108 +320,92 @@ impl BuiltinNode for VariableFilletNode {
             );
         }
 
-        if solids.len() != 1 {
-            if !super::has_edges(node.values) {
-                return Ok((*source_part).clone());
-            }
-            return Err(format!(
-                "Variable Fillet requires exactly one solid body, got {}",
-                solids.len()
-            ));
-        }
+        super::blend_bodies(node, "Variable Fillet", ctx, &source_part, false, |body, edges| {
+            let edges = edges.to_vec();
+            ExactNodeTask::custom(move |kernel| {
+                body.prove().map_err(|error| format!("Variable Fillet: {error}"))?;
+                let brep = body.brep();
+                let edge_ids: Vec<EdgeId> = crate::blend::select_edges_by_ordinals(brep, &edges)
+                    .map_err(|error| format!("Variable Fillet edge selection: {error}"))?
+                    .iter()
+                    .map(|selection| selection.edge)
+                    .collect();
 
-        let source = solids.pop().expect("one solid body");
-        let Some(merged_values) = super::merge_edge_values(node.values, ctx, source.brep()) else {
-            return Ok((*source_part).clone());
-        };
-
-        let result = ctx.execute_warned(ExactNodeTask::custom(move |kernel| {
-            source.prove().map_err(|error| format!("Variable Fillet: {error}"))?;
-            let brep = source.brep();
-            let selections = crate::blend::select_edges_from_values(brep, &merged_values)
-                .map_err(|error| format!("Variable Fillet edge selection: {error}"))?;
-            let edge_ids: Vec<EdgeId> = selections.iter().map(|s| s.edge).collect();
-            if edge_ids.is_empty() {
-                return Err("Variable Fillet: no edges selected".into());
-            }
-
-            let opts = BlendOptions::default();
-            let primary_asks = build_asks(
-                brep,
-                &edge_ids,
-                mode,
-                start_radius,
-                mid_radius,
-                end_radius,
-                continuity.section(),
-            )?;
-
-            if let Ok(blended) = kernel
-                .with_cx(|cx| scx_blend::blend_with(brep.inner(), &primary_asks, &opts, cx))
-            {
-                let (out_brep, warnings) = finish_blended(brep, blended);
-                return Ok(TaskResult { output: NodeOutput::Shape(SolidBody::new(out_brep)), warnings });
-            }
-
-            // Fallback 1: if G2 continuity failed, retry the same variable/chordal law with G1 circular.
-            let mut diag_warnings = Vec::new();
-            if continuity == FilletContinuity::G2 {
-                let g1_asks = build_asks(
+                let opts = BlendOptions::default();
+                let primary_asks = build_asks(
                     brep,
                     &edge_ids,
                     mode,
                     start_radius,
                     mid_radius,
                     end_radius,
-                    Section::Circle,
+                    continuity.section(),
                 )?;
-                if let Ok(blended) =
-                    kernel.with_cx(|cx| scx_blend::blend_with(brep.inner(), &g1_asks, &opts, cx))
+
+                if let Ok(blended) = kernel
+                    .with_cx(|cx| scx_blend::blend_with(brep.inner(), &primary_asks, &opts, cx))
                 {
-                    let (out_brep, mut warnings) = finish_blended(brep, blended);
-                    warnings.push(
-                        "Variable Fillet: G2 continuity was not supported on the selected edges; fell back to G1 circular section".to_owned(),
-                    );
+                    let (out_brep, warnings) = finish_blended(brep, blended);
                     return Ok(TaskResult {
                         output: NodeOutput::Shape(SolidBody::new(out_brep)),
                         warnings,
                     });
                 }
-            }
 
-            // Fallback 2: constant radius/chord width at the mean requested size.
-            let avg = if mid_radius > 0.0 {
-                (start_radius + mid_radius + end_radius) / 3.0
-            } else {
-                0.5 * (start_radius + end_radius)
-            };
-            let fallback_size = match mode {
-                FilletMode::Chordal => Size::ChordWidth(Length::from_mm(avg)),
-                FilletMode::Variable | FilletMode::Face => Size::Radius(Length::from_mm(avg)),
-            };
-            let fallback_asks = vec![BlendAsk {
-                edges: edge_ids,
-                size: fallback_size,
-                section: Section::Circle,
-            }];
-            let blended = kernel
-                .with_cx(|cx| scx_blend::blend_with(brep.inner(), &fallback_asks, &opts, cx))
-                .map_err(|error| format!("Variable Fillet failed (including constant fallback): {error}"))?;
-            let (out_brep, mut warnings) = finish_blended(brep, blended);
-            diag_warnings.push(format!(
+                // Fallback 1: if G2 continuity failed, retry the same variable/chordal law with G1 circular.
+                let mut diag_warnings = Vec::new();
+                if continuity == FilletContinuity::G2 {
+                    let g1_asks = build_asks(
+                        brep,
+                        &edge_ids,
+                        mode,
+                        start_radius,
+                        mid_radius,
+                        end_radius,
+                        Section::Circle,
+                    )?;
+                    if let Ok(blended) = kernel
+                        .with_cx(|cx| scx_blend::blend_with(brep.inner(), &g1_asks, &opts, cx))
+                    {
+                        let (out_brep, mut warnings) = finish_blended(brep, blended);
+                        warnings.push(
+                        "Variable Fillet: G2 continuity was not supported on the selected edges; fell back to G1 circular section".to_owned(),
+                    );
+                        return Ok(TaskResult {
+                            output: NodeOutput::Shape(SolidBody::new(out_brep)),
+                            warnings,
+                        });
+                    }
+                }
+
+                // Fallback 2: constant radius/chord width at the mean requested size.
+                let avg = if mid_radius > 0.0 {
+                    (start_radius + mid_radius + end_radius) / 3.0
+                } else {
+                    0.5 * (start_radius + end_radius)
+                };
+                let fallback_size = match mode {
+                    FilletMode::Chordal => Size::ChordWidth(Length::from_mm(avg)),
+                    FilletMode::Variable | FilletMode::Face => Size::Radius(Length::from_mm(avg)),
+                };
+                let fallback_asks = vec![BlendAsk {
+                    edges: edge_ids,
+                    size: fallback_size,
+                    section: Section::Circle,
+                }];
+                let blended = kernel
+                    .with_cx(|cx| scx_blend::blend_with(brep.inner(), &fallback_asks, &opts, cx))
+                    .map_err(|error| {
+                        format!("Variable Fillet failed (including constant fallback): {error}")
+                    })?;
+                let (out_brep, mut warnings) = finish_blended(brep, blended);
+                diag_warnings.push(format!(
                 "Variable Fillet: variable law could not be applied on the selected edges; fell back to constant fillet (size {avg:.3} mm)"
             ));
-            warnings.extend(diag_warnings);
-            Ok(TaskResult { output: NodeOutput::Shape(SolidBody::new(out_brep)), warnings })
-        }))?;
-
-        ctx.warn(result.warnings);
-        super::edge_blend_part(
-            result.output,
-            "variable_fillet",
-            node.id,
-            source_part.bodies.first(),
-        )
+                warnings.extend(diag_warnings);
+                Ok(TaskResult { output: NodeOutput::Shape(SolidBody::new(out_brep)), warnings })
+            })
+        })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -440,11 +422,14 @@ impl BuiltinNode for VariableFilletNode {
         inputs: &[(&str, Vec<String>)],
     ) -> Option<Vec<String>> {
         let input = super::input_layout(inputs, "shape")?;
-        if super::has_edges(node.values) {
-            Some(vec![node.id.to_owned()])
-        } else {
-            Some(input.to_vec())
+        // Two open sheets in `face` mode are joined into one body; two solids are not, and the
+        // layout alone cannot tell which these are.
+        let mode = field_text("variable_fillet", node.values, "mode", "variable");
+        if input.len() == 2 && FilletMode::parse(&mode) == Ok(FilletMode::Face) {
+            return None;
         }
+        // Otherwise one body per input body, in the same order, whether it was blended or not.
+        Some(input.to_vec())
     }
 }
 
@@ -643,5 +628,23 @@ mod tests {
         assert_eq!(part.bodies.len(), 1);
         let after = volume(part.bodies[0].body.brep());
         assert!((after - before).abs() < 1e-6);
+    }
+
+    /// Only `face` mode on two inputs can change the body count (two open sheets become one).
+    #[test]
+    fn body_layout_is_the_source_layout_unless_two_sheets_may_join() {
+        let edges = serde_json::json!([{"id": "body:1:edge:0"}]);
+        let layout = |mode: &str, bodies: &[&str]| {
+            let values = serde_json::json!({"mode": mode, "edges": edges});
+            let bodies = bodies.iter().map(|body| (*body).to_owned()).collect();
+            VariableFilletNode.body_layout(
+                NodeView::new("vf", "variable_fillet", &values, false),
+                &[("shape", bodies)],
+            )
+        };
+        let two = Some(vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(layout("variable", &["a", "b"]), two);
+        assert_eq!(layout("face", &["a", "b"]), None);
+        assert_eq!(layout("face", &["a"]), Some(vec!["a".to_owned()]));
     }
 }

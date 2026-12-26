@@ -20,6 +20,7 @@ struct Args {
     targets: Vec<String>,
     all_targets: bool,
     check: bool,
+    verify: Option<PathBuf>,
     mesh: bool,
     save: bool,
     export: Option<PathBuf>,
@@ -32,12 +33,13 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
-    let graph = args.next().ok_or("usage: nodecraft GRAPH.nodecraft [--check] [--target ID] [--all-targets] [--mesh] [--time] [--set NODE:FIELD=VALUE] [--save] [--log PATH] [--export PATH] [--json]")?;
+    let graph = args.next().ok_or("usage: nodecraft GRAPH.nodecraft [--check] [--verify RULES.json] [--target ID] [--all-targets] [--mesh] [--time] [--set NODE:FIELD=VALUE] [--save] [--log PATH] [--export PATH] [--json]")?;
     let mut out = Args {
         graph: PathBuf::from(graph),
         targets: Vec::new(),
         all_targets: false,
         check: false,
+        verify: None,
         mesh: false,
         save: false,
         export: None,
@@ -52,6 +54,10 @@ fn parse_args() -> Result<Args, String> {
             "--target" => out.targets.push(args.next().ok_or("--target needs a node id")?),
             "--all-targets" | "--all" => out.all_targets = true,
             "--check" => out.check = true,
+            "--verify" => {
+                out.verify =
+                    Some(PathBuf::from(args.next().ok_or("--verify needs a rules JSON path")?))
+            }
             "--mesh" => out.mesh = true,
             "--save" => out.save = true,
             "--json" => out.json = true,
@@ -275,7 +281,7 @@ fn run() -> Result<(), String> {
         "binaryMesh": true,
         "runExporters": args.export.is_some(),
     });
-    if args.check {
+    if args.check || args.verify.is_some() {
         return run_exact_check(&args, request, &original_targets);
     }
     let worker = worker_binary()?;
@@ -477,12 +483,48 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
         target_reports.insert(id.clone(), Value::Object(entry));
     }
 
+    let mut verify_report: Option<nodecraft_verify::VerificationReport> = None;
+    if let Some(rules_path) = &args.verify {
+        let raw = std::fs::read_to_string(rules_path)
+            .map_err(|error| format!("{}: {error}", rules_path.display()))?;
+        let rules: Vec<nodecraft_verify::Rule> = serde_json::from_str(&raw)
+            .map_err(|error| format!("{}: invalid rules JSON: {error}", rules_path.display()))?;
+        let mut verified_bodies = Vec::new();
+        for id in targets {
+            let Some(part) = output.exact_parts.get(id) else {
+                continue;
+            };
+            let realized = part.realized_breps()?;
+            let multi = realized.len() > 1;
+            for (idx, brep) in realized.into_iter().enumerate() {
+                let body_id = if multi { format!("{id}#{idx}") } else { id.clone() };
+                let brep = std::sync::Arc::new(brep);
+                let display = nodecraft_layers::tessellate_kernel(&brep, 0.25)?;
+                let exact_body = part.bodies.get(idx);
+                let provenance = exact_body
+                    .map(|b| b.provenance.clone())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| vec![id.clone()]);
+                let face_origins = exact_body.map(|b| b.face_origins.clone()).unwrap_or_default();
+                verified_bodies.push(nodecraft_verify::VerifiedBody {
+                    id: body_id,
+                    brep,
+                    mesh: display.mesh,
+                    provenance,
+                    face_origins,
+                });
+            }
+        }
+        verify_report = Some(nodecraft_verify::verify_all(&verified_bodies, &rules)?);
+    }
+
     if args.time {
         println!("TIME {:.3} ms", output.response.evaluation_ms);
     }
-    let ok = output.response.node_errors.is_empty() && display_errors.is_empty();
+    let verify_failed = verify_report.as_ref().is_some_and(|r| !r.passed);
+    let ok = output.response.node_errors.is_empty() && display_errors.is_empty() && !verify_failed;
     if args.json {
-        let summary = json!({
+        let mut summary = json!({
             "graph": args.graph.to_string_lossy(),
             "ok": ok,
             "evaluationMs": output.response.evaluation_ms,
@@ -491,6 +533,9 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
             "nodeWarnings": output.response.node_warnings,
             "targets": target_reports,
         });
+        if let Some(report) = &verify_report {
+            summary["verification"] = serde_json::to_value(report).unwrap_or(Value::Null);
+        }
         println!("{}", serde_json::to_string_pretty(&summary).unwrap());
     } else {
         for (id, msg) in &output.response.node_errors {
@@ -527,6 +572,26 @@ fn run_exact_check(args: &Args, raw_request: Value, targets: &[String]) -> Resul
                 .map(|list| format!(" datums={}", list.len()))
                 .unwrap_or_default();
             println!("{id}: bodies={bodies} faces={faces} edges={edges}{bounds}{datums}");
+        }
+        if let Some(report) = &verify_report {
+            for r in &report.results {
+                match &r.outcome {
+                    nodecraft_verify::RuleOutcome::Certified { measured, margin, unit } => {
+                        println!(
+                            "CERTIFIED {}: {:.4} {} (margin {:+.4})",
+                            r.rule, measured, unit, margin
+                        );
+                    }
+                    nodecraft_verify::RuleOutcome::Violated { witness, .. } => {
+                        println!(
+                            "VIOLATED {}: {} [features: {}]",
+                            r.rule,
+                            witness.summary,
+                            witness.feature_nodes.join(", ")
+                        );
+                    }
+                }
+            }
         }
         if ok {
             println!("OK");
@@ -578,6 +643,7 @@ mod tests {
                 out: "shape".into(),
             }],
             groups: vec![],
+            notes: vec![],
         });
         doc.nodes.push(GraphNode {
             id: "g1".into(),

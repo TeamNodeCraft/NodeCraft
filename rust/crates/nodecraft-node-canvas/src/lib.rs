@@ -5,6 +5,7 @@
 
 pub mod canvas;
 pub mod gesture;
+pub mod note_text;
 pub mod routing;
 pub mod squircle;
 pub mod theme;

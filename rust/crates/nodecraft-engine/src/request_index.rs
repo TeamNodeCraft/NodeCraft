@@ -18,6 +18,8 @@ use std::collections::HashMap;
 
 use nodecraft_protocol::{Connection, Node};
 
+use crate::dataflow::{Dataflow, MEASURED_INPUT};
+
 #[cfg(test)]
 pub(crate) mod test_counters {
     use std::cell::Cell;
@@ -59,6 +61,23 @@ pub(crate) struct RequestIndex<'a> {
     by_id: HashMap<&'a str, usize>,
     incoming: HashMap<&'a str, Vec<&'a Connection>>,
     outgoing: HashMap<&'a str, Vec<&'a Connection>>,
+    /// Nodes whose values a node reads, by reader. Not geometry inputs.
+    measured: HashMap<&'a str, Vec<&'a str>>,
+    /// Holds the nodes whose values are completed during the evaluation.
+    dataflow: Option<&'a Dataflow>,
+}
+
+/// The link on the first of `ports` that has one, where `port` names a link's port.
+///
+/// `ports` is an order of preference, so which wire the user drew first does not change what a
+/// node reads. It only decides between links to the same port. Both Part evaluators and every
+/// pass-through of a suppressed node read their inputs through this.
+pub(crate) fn first_of_ports<'l, L>(
+    links: &'l [L],
+    ports: &[&str],
+    port: impl Fn(&L) -> &str,
+) -> Option<&'l L> {
+    ports.iter().find_map(|wanted| links.iter().find(|link| port(link) == *wanted))
 }
 
 impl<'a> RequestIndex<'a> {
@@ -76,7 +95,12 @@ impl<'a> RequestIndex<'a> {
 
         let mut incoming: HashMap<&'a str, Vec<&'a Connection>> = HashMap::new();
         let mut outgoing: HashMap<&'a str, Vec<&'a Connection>> = HashMap::new();
+        let mut measured: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
         for link in &request.connections {
+            if link.input == MEASURED_INPUT {
+                measured.entry(link.to.as_str()).or_default().push(link.from.as_str());
+                continue;
+            }
             incoming.entry(link.to.as_str()).or_default().push(link);
             outgoing.entry(link.from.as_str()).or_default().push(link);
         }
@@ -88,7 +112,29 @@ impl<'a> RequestIndex<'a> {
             by_id,
             incoming,
             outgoing,
+            measured,
+            dataflow: None,
         }
+    }
+
+    pub(crate) fn with_dataflow(
+        request: &'a nodecraft_protocol::Request,
+        dataflow: &'a Dataflow,
+    ) -> Self {
+        Self { dataflow: Some(dataflow), ..Self::new(request) }
+    }
+
+    /// Whether fields of `id` get their values only during the evaluation, so nothing may be
+    /// decided from them before.
+    pub(crate) fn is_late(&self, id: &str) -> bool {
+        self.dataflow.is_some_and(|dataflow| dataflow.is_late(id))
+    }
+
+    /// Every node that must be evaluated before `node_id`: its geometry inputs and the nodes
+    /// whose values it reads.
+    pub(crate) fn dependencies(&self, node_id: &str) -> impl Iterator<Item = &'a str> + '_ {
+        let measured = self.measured.get(node_id).into_iter().flatten().copied();
+        self.incoming(node_id).map(|link| link.from.as_str()).chain(measured)
     }
 
     pub(crate) fn targets(&self) -> &'a [String] {
@@ -101,16 +147,21 @@ impl<'a> RequestIndex<'a> {
 
     /// Every node in request order. Bulk walks (prewarm, effect collection)
     /// use this instead of reaching through the request.
-    pub(crate) fn nodes(&self) -> &'a [Node] {
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = &'a Node> + '_ {
         #[cfg(test)]
         test_counters::note_lookup();
-        self.nodes
+        self.nodes.iter().map(|node| self.current(node))
     }
 
     pub(crate) fn node(&self, id: &str) -> Option<&'a Node> {
         #[cfg(test)]
         test_counters::note_lookup();
-        self.by_id.get(id).map(|&index| &self.nodes[index])
+        self.by_id.get(id).map(|&index| self.current(&self.nodes[index]))
+    }
+
+    /// `node` with its measured values, as soon as they are known.
+    fn current(&self, node: &'a Node) -> &'a Node {
+        self.dataflow.and_then(|dataflow| dataflow.bound(&node.id)).unwrap_or(node)
     }
 
     /// Every connection entering `node_id`, in request order.
@@ -127,9 +178,8 @@ impl<'a> RequestIndex<'a> {
         self.incoming.get(node_id)?.iter().copied().find(|link| link.input == input)
     }
 
-    /// The first connection entering `node_id` on any of `ports`, in request
-    /// order. This is the single-port lookup callers with a port preference
-    /// list used to express with a filtered linear scan.
+    /// The connection entering `node_id` on the first of `ports` that has one
+    /// ([`first_of_ports`]).
     pub(crate) fn first_incoming_any(
         &self,
         node_id: &str,
@@ -137,11 +187,27 @@ impl<'a> RequestIndex<'a> {
     ) -> Option<&'a Connection> {
         #[cfg(test)]
         test_counters::note_lookup();
-        self.incoming
-            .get(node_id)?
-            .iter()
-            .copied()
-            .find(|link| ports.contains(&link.input.as_str()))
+        first_of_ports(self.incoming.get(node_id)?, ports, |link| &link.input).copied()
+    }
+
+    /// The selection node above `node_id` whose `field` query (`edges` or `faces`) is not wired
+    /// into it: a feature reads only the node directly on its input. The search ends at a node
+    /// that takes such a selection itself, because the query was meant for that one.
+    pub(crate) fn selection_out_of_reach(&self, node_id: &str, field: &str) -> Option<&'a str> {
+        use nodecraft_node_contract::{output_ports, selection_spec};
+        let mut seen = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<&'a str> =
+            self.incoming(node_id).map(|link| link.from.as_str()).collect();
+        while let Some(id) = queue.pop_front() {
+            let Some(node) = self.node(id).filter(|_| seen.insert(id)) else { continue };
+            if output_ports(&node.node_type).is_some_and(|ports| ports.contains(&field)) {
+                return Some(id);
+            }
+            if selection_spec(&node.node_type).is_none_or(|spec| spec.field != field) {
+                queue.extend(self.incoming(id).map(|link| link.from.as_str()));
+            }
+        }
+        None
     }
 
     /// Every connection leaving `node_id`, in request order.
@@ -291,5 +357,24 @@ mod tests {
             "connection order is request order",
         );
         assert_eq!(index.outgoing("other").count(), 1);
+    }
+
+    /// A list of ports is an order of preference; the order of the links only decides between
+    /// links to the same port.
+    #[test]
+    fn a_list_of_ports_is_an_order_of_preference() {
+        let mut request = chain_request(4);
+        request.connections = vec![
+            link("n0", "n3", "shape"),
+            link("n1", "n3", "profile"),
+            link("n2", "n3", "profile"),
+        ];
+        let index = RequestIndex::new(&request);
+        let source =
+            |ports: &[&str]| index.first_incoming_any("n3", ports).map(|link| link.from.as_str());
+        assert_eq!(source(&["profile", "shape"]), Some("n1"));
+        assert_eq!(source(&["shape", "profile"]), Some("n0"));
+        assert_eq!(source(&["path", "shape"]), Some("n0"));
+        assert_eq!(source(&["path"]), None);
     }
 }

@@ -5,6 +5,8 @@
 //! tessellates and renders with wgpu. The editor never reduces the viewport size: it
 //! is an overlay over the full 3D view.
 
+mod notes;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -13,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use nodecraft_session::GraphDocument;
+
+pub use notes::{note_bounds, note_fitted_to_text};
 
 use crate::gpu::{
     CableVertex, GeometryBuilder, NodeCallback, NodeDraw, NodeGeometry, NodeText, ShapeInstance,
@@ -25,6 +29,9 @@ use crate::routing::CableRouting;
 /// the top/bottom ports. Cards only grow when their port count or title needs it.
 pub const NODE_MIN_WIDTH: f32 = 152.0;
 pub const NODE_HEIGHT: f32 = 104.0;
+/// Shared corner radius for operation cards (GPU SDF, shadow, glow, Lyon path,
+/// and CPU fallback all read this single constant).
+pub const NODE_CORNER_RADIUS: f32 = 14.0;
 /// Minimum (and target) center-to-center spacing between adjacent ports on a card edge.
 /// Cards stay at `NODE_MIN_WIDTH` when fewer ports need less room, clumping ports around
 /// the center at this spacing, and grow only when a port row exceeds the minimum width.
@@ -52,7 +59,7 @@ const PANEL_MAX_FRACTION: f32 = 0.72;
 const PANEL_INSET: f32 = 12.0;
 const PANEL_RADIUS: f32 = 14.0;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutMode {
     Timeline,
     Centered,
@@ -87,6 +94,7 @@ impl ConnectionKey {
     }
 }
 
+#[derive(Debug)]
 pub enum NodeEditorAction {
     SelectNode {
         id: String,
@@ -143,10 +151,25 @@ pub enum NodeEditorAction {
     },
     SetLassoSelection {
         nodes: HashSet<String>,
+        notes: HashSet<String>,
         live: bool,
     },
+    /// Move nodes and notes together. Every move of one drag has the same
+    /// `gesture`, so the whole drag is one undo step.
     MoveNodes {
         positions: Vec<(String, f64, f64)>,
+        notes: Vec<(String, f64, f64)>,
+        gesture: u64,
+    },
+    SelectNote {
+        id: String,
+        additive: bool,
+    },
+    /// Replace a note after a resize, a keystroke, or opening or collapsing it.
+    /// `gesture` groups one drag or one typing session into a single undo step.
+    SetNote {
+        note: nodecraft_session::CanvasNote,
+        gesture: u64,
     },
     /// The user shook the selected nodes left/right: detach the selection from
     /// cables crossing its boundary, keeping cables inside the selection.
@@ -163,18 +186,26 @@ pub enum NodeEditorAction {
     EditGroup {
         id: String,
     },
+    /// Move a Frame that has no members to move instead.
     MoveGroup {
         id: String,
         x: f64,
         y: f64,
+        gesture: u64,
     },
+    /// Dragged nodes and notes joined the Frame being edited. `gesture` is the
+    /// drag's, so moving in and joining undo together.
     AddNodesToGroup {
         group_id: String,
         nodes: Vec<String>,
+        notes: Vec<String>,
+        gesture: u64,
     },
     RemoveNodesFromGroup {
         group_id: String,
         nodes: Vec<String>,
+        notes: Vec<String>,
+        gesture: u64,
     },
     Deselect,
 }
@@ -182,6 +213,7 @@ pub enum NodeEditorAction {
 struct GroupDrag {
     id: String,
     last_pointer: Pos2,
+    gesture: u64,
 }
 
 enum ViewAnimationTarget {
@@ -258,8 +290,12 @@ impl ShakeDetector {
 }
 
 struct NodeDrag {
-    primary: String,
+    /// The node under the pointer; `None` when a note is what was grabbed.
+    primary: Option<String>,
     ids: Vec<String>,
+    /// Notes moving with the nodes.
+    notes: Vec<String>,
+    gesture: u64,
     last_pointer: Pos2,
     shake: ShakeDetector,
 }
@@ -349,7 +385,14 @@ pub struct NodeEditor {
     lasso: Option<(Pos2, Pos2)>,
     lasso_base: Option<HashSet<String>>,
     lasso_additive: bool,
-    lasso_last: Option<HashSet<String>>,
+    lasso_last: Option<(HashSet<String>, HashSet<String>)>,
+    lasso_note_base: HashSet<String>,
+    selected_notes: HashSet<String>,
+    note_press: Option<notes::NotePress>,
+    note_resize: Option<notes::NoteResize>,
+    note_edit: Option<notes::NoteEdit>,
+    note_layouts: notes::NoteLayouts,
+    gesture_serial: u64,
     z_order: Vec<String>,
     node_drag: Option<NodeDrag>,
     group_drag: Option<GroupDrag>,
@@ -433,6 +476,13 @@ impl Default for NodeEditor {
             lasso_base: None,
             lasso_additive: false,
             lasso_last: None,
+            lasso_note_base: HashSet::new(),
+            selected_notes: HashSet::new(),
+            note_press: None,
+            note_resize: None,
+            note_edit: None,
+            note_layouts: notes::NoteLayouts::default(),
+            gesture_serial: 0,
             z_order: Vec::new(),
             node_drag: None,
             group_drag: None,
@@ -553,6 +603,15 @@ impl NodeEditor {
     }
 
     /// Screen rects whose clicks belong to a host overlay, not the canvas.
+    fn allow_idle_port_hover(&self, chrome_clicked: bool) -> bool {
+        !self.layout_menu_open
+            && !chrome_clicked
+            && self.lasso.is_none()
+            && self.node_drag.is_none()
+            && self.group_drag.is_none()
+            && self.minimap_drag.is_none()
+    }
+
     pub fn set_pointer_blockers(&mut self, rects: Vec<Rect>) {
         self.pointer_blockers = rects;
     }
@@ -667,10 +726,7 @@ impl NodeEditor {
     pub fn ensure_graph_rect_visible(&mut self, viewport: Rect, graph: Rect, padding: f32) {
         let panel = self.panel_rect(viewport);
         let canvas = panel_canvas(panel);
-        let screen = Rect::from_min_size(
-            canvas.min + self.pan + graph.min.to_vec2() * self.zoom,
-            graph.size() * self.zoom,
-        );
+        let screen = graph_to_screen(graph, canvas, self.pan, self.zoom);
         let mut delta = ensure_visible_delta(canvas, screen, padding);
         // Keep the added node clear of the minimap. Move the canvas up just enough
         // if the target would sit underneath it.
@@ -761,6 +817,9 @@ impl NodeEditor {
         self.lasso_base = None;
         self.lasso_additive = false;
         self.lasso_last = None;
+        self.note_press = None;
+        self.note_resize = None;
+        self.note_edit = None;
         self.resize_start = None;
         self.resize_dragging = false;
         self.layout_menu_open = false;
@@ -853,7 +912,7 @@ impl NodeEditor {
     /// the first frame has established the panel viewport.
     pub fn graph_pos(&self, screen: Pos2) -> Option<Pos2> {
         let canvas = self.visible_graph_rect(self.last_viewport?);
-        Some(((screen - canvas.min - self.pan) / self.zoom).to_pos2())
+        Some(screen_to_graph(screen, canvas, self.pan, self.zoom))
     }
 
     /// Routed cable paths in graph coordinates, optionally using temporary node
@@ -903,7 +962,8 @@ impl NodeEditor {
         if !ctx.input(|input| input.modifiers.shift) {
             return None;
         }
-        let node = document.nodes.iter().find(|node| node.id == drag.primary)?;
+        let primary = drag.primary.as_ref()?;
+        let node = document.nodes.iter().find(|node| &node.id == primary)?;
         let (input, out) = insertion_ports(node)?;
         // Interactive drags probe from the pointer. Headless/MCP insertion has
         // no pointer, so use the centre of the dragged node instead.
@@ -937,11 +997,11 @@ impl NodeEditor {
             ) == Some(held.clone()))
             .then_some(held.clone())
         })?;
-        if connection.from == drag.primary || connection.to == drag.primary {
+        if &connection.from == primary || &connection.to == primary {
             return None;
         }
         Some(InsertCandidate {
-            node: drag.primary.clone(),
+            node: primary.clone(),
             connection,
             input: input.to_owned(),
             out: out.to_owned(),
@@ -1425,10 +1485,13 @@ impl NodeEditor {
         // A double-clicked node is activated after selection has been emitted;
         // see the action ordering at the end of this frame.
         let mut activated: Option<String> = None;
-        let mut moved_nodes: Option<Vec<(String, f64, f64)>> = None;
+        let mut moved_nodes = None;
         let mut actions = Vec::new();
-        let drag_owned_at_start =
-            self.node_drag.is_some() || self.wire_drag.is_some() || self.lasso.is_some();
+        let drag_owned_at_start = self.node_drag.is_some()
+            || self.note_resize.is_some()
+            || self.wire_drag.is_some()
+            || self.lasso.is_some();
+        let mut over_note = false;
         let mut chrome_clicked = false;
         let mut divider_active = false;
         let mut empty_canvas_clicked = false;
@@ -1643,8 +1706,17 @@ impl NodeEditor {
                         layer.order >= egui::Order::Foreground && layer.id != canvas_layer.id
                     })
                 });
+                self.sync_note_edit(ui.ctx(), document, &mut actions);
+                // Notes cover what is under them, so nothing below one reacts.
+                over_note = self.note_press.is_some()
+                    || pointer.is_some_and(|pointer| {
+                        panel.contains(pointer)
+                            && !mini.contains(pointer)
+                            && self.note_at(&document.notes, canvas, pointer).is_some()
+                    });
                 if self.wire_drag.is_none()
                     && !pointer_over_foreground
+                    && !over_note
                     && pointer.is_some_and(|pointer| panel.contains(pointer))
                     && ui.ctx().input(|input| input.pointer.primary_pressed())
                 {
@@ -1659,16 +1731,7 @@ impl NodeEditor {
                     egui::Id::new("node-editor-canvas"),
                     Sense::click_and_drag(),
                 );
-                if response.dragged_by(egui::PointerButton::Middle)
-                    || response.dragged_by(egui::PointerButton::Secondary)
-                {
-                    let delta = response.drag_delta();
-                    if delta != Vec2::ZERO {
-                        self.view_animation = None;
-                        self.pan_animation = None;
-                        self.pan += delta;
-                    }
-                }
+                self.pan_by_drag(&response);
                 // Start the lasso on the press, not after egui's drag threshold.
                 // Waiting for drag_started makes the rubber band visibly lag the
                 // pointer by several pixels. The node/minimap hit checks keep a
@@ -1678,9 +1741,10 @@ impl NodeEditor {
                     && ui.ctx().input(|input| input.pointer.primary_pressed())
                     && let Some(pointer) = pointer
                 {
-                    let over_node = document.nodes.iter().any(|node| {
-                        node_bounds(node, canvas, self.pan, self.zoom).contains(pointer)
-                    });
+                    let over_node = over_note
+                        || document.nodes.iter().any(|node| {
+                            node_bounds(node, canvas, self.pan, self.zoom).contains(pointer)
+                        });
                     let want_lasso = ui.ctx().input(|i| i.modifiers.command || i.modifiers.shift);
                     let mut group_handled = false;
                     if !over_node && panel.contains(pointer) && !mini.contains(pointer) {
@@ -1695,8 +1759,12 @@ impl NodeEditor {
                             if !want_lasso && outer.contains(pointer) {
                                 actions
                                     .push(NodeEditorAction::SelectGroup { id: group.id.clone() });
-                                self.group_drag =
-                                    Some(GroupDrag { id: group.id.clone(), last_pointer: pointer });
+                                let gesture = self.next_gesture();
+                                self.group_drag = Some(GroupDrag {
+                                    id: group.id.clone(),
+                                    last_pointer: pointer,
+                                    gesture,
+                                });
                                 group_handled = true;
                                 break;
                             }
@@ -1709,6 +1777,7 @@ impl NodeEditor {
                     {
                         self.lasso = Some((pointer, pointer));
                         self.lasso_base = Some(selected_nodes.clone());
+                        self.lasso_note_base = self.selected_notes.clone();
                         self.lasso_additive = want_lasso;
                         self.lasso_last = None;
                     }
@@ -1727,9 +1796,9 @@ impl NodeEditor {
                         }
                     }
                     if !ui.ctx().input(|input| input.pointer.primary_down()) {
-                        let target = ui.ctx().pointer_latest_pos().and_then(|pointer| {
-                            port_at(document, canvas, self.pan, self.zoom, pointer)
-                        });
+                        let target = ui.ctx().pointer_latest_pos().filter(|_| !over_note).and_then(
+                            |pointer| port_at(document, canvas, self.pan, self.zoom, pointer),
+                        );
                         if let Some(target) = target {
                             let (from, to, input, out) = if drag.origin.is_input {
                                 (
@@ -1794,9 +1863,24 @@ impl NodeEditor {
                         self.lasso_base.as_ref().unwrap_or(&selected_nodes),
                         self.lasso_additive,
                     );
-                    if self.lasso_last.as_ref() != Some(&nodes) {
-                        self.lasso_last = Some(nodes.clone());
-                        actions.push(NodeEditorAction::SetLassoSelection { nodes, live: true });
+                    let notes = notes::lasso_notes(
+                        &document.notes,
+                        canvas,
+                        self.pan,
+                        self.zoom,
+                        lasso_rect,
+                        &self.lasso_note_base,
+                        self.lasso_additive,
+                    );
+                    let selection = (nodes, notes);
+                    if self.lasso_last.as_ref() != Some(&selection) {
+                        self.lasso_last = Some(selection.clone());
+                        let (nodes, notes) = selection;
+                        actions.push(NodeEditorAction::SetLassoSelection {
+                            nodes,
+                            notes,
+                            live: true,
+                        });
                     }
                 }
                 if !ui.ctx().input(|input| input.pointer.primary_down()) {
@@ -1811,9 +1895,22 @@ impl NodeEditor {
                             self.lasso_base.as_ref().unwrap_or(&selected_nodes),
                             self.lasso_additive,
                         );
+                        let notes = notes::lasso_notes(
+                            &document.notes,
+                            canvas,
+                            self.pan,
+                            self.zoom,
+                            lasso_rect,
+                            &self.lasso_note_base,
+                            self.lasso_additive,
+                        );
                         self.lasso_base = None;
                         self.lasso_last = None;
-                        actions.push(NodeEditorAction::SetLassoSelection { nodes, live: false });
+                        actions.push(NodeEditorAction::SetLassoSelection {
+                            nodes,
+                            notes,
+                            live: false,
+                        });
                     }
                 }
                 // Navigation gestures belong to the panel, not to whatever widget is
@@ -1846,26 +1943,22 @@ impl NodeEditor {
                         if delta != Vec2::ZERO
                             && let Some(group) = document.groups.iter().find(|g| g.id == drag.id)
                         {
-                            let dx = (delta.x / self.zoom) as f64;
-                            let dy = (delta.y / self.zoom) as f64;
-                            let positions: Vec<(String, f64, f64)> = group
-                                .nodes
-                                .iter()
-                                .filter_map(|id| {
-                                    document
-                                        .nodes
-                                        .iter()
-                                        .find(|n| &n.id == id)
-                                        .map(|n| (n.id.clone(), n.x + dx, n.y + dy))
-                                })
-                                .collect();
-                            if !positions.is_empty() {
-                                actions.push(NodeEditorAction::MoveNodes { positions });
-                            } else {
+                            let delta = delta / self.zoom;
+                            let gesture = drag.gesture;
+                            let (positions, notes) =
+                                moved_by(document, &group.nodes, &group.notes, delta);
+                            if positions.is_empty() && notes.is_empty() {
                                 actions.push(NodeEditorAction::MoveGroup {
                                     id: group.id.clone(),
-                                    x: group.x + dx,
-                                    y: group.y + dy,
+                                    x: group.x + f64::from(delta.x),
+                                    y: group.y + f64::from(delta.y),
+                                    gesture,
+                                });
+                            } else {
+                                actions.push(NodeEditorAction::MoveNodes {
+                                    positions,
+                                    notes,
+                                    gesture,
                                 });
                             }
                         }
@@ -1879,7 +1972,8 @@ impl NodeEditor {
                 if let Some(drag) = &mut self.node_drag {
                     let down = ui.ctx().input(|i| i.pointer.primary_down());
                     if !down {
-                        let dragged_ids = drag.ids.clone();
+                        let gesture = drag.gesture;
+                        let dropped = moved_by(document, &drag.ids, &drag.notes, Vec2::ZERO);
                         let detached_from = self.detached_from_group.take();
                         self.node_drag = None;
                         let mut inserting = false;
@@ -1900,41 +1994,12 @@ impl NodeEditor {
                         if inserting {
                             self.insert_preview = None;
                         }
-                        // Only the group currently in edit mode accepts dropped nodes.
+                        // Only the group currently in edit mode accepts what is dropped.
                         if let Some(edit_gid) = self.editing_group.clone()
                             && detached_from.as_deref() != Some(edit_gid.as_str())
                             && let Some(group) = document.groups.iter().find(|g| g.id == edit_gid)
                         {
-                            let release_pan = Vec2::new(
-                                (self.pan.x * ppp).round() / ppp,
-                                (self.pan.y * ppp).round() / ppp,
-                            );
-                            let (outer, _) =
-                                group_rect(group, document, canvas, release_pan, self.zoom);
-                            let mut selection_box = Rect::NOTHING;
-                            for id in &dragged_ids {
-                                if let Some(n) = document.nodes.iter().find(|n| &n.id == id) {
-                                    selection_box = selection_box.union(node_bounds(
-                                        n,
-                                        canvas,
-                                        release_pan,
-                                        self.zoom,
-                                    ));
-                                }
-                            }
-                            if selection_box.is_positive() && outer.intersects(selection_box) {
-                                let newly_inside: Vec<String> = dragged_ids
-                                    .iter()
-                                    .filter(|id| !group.nodes.iter().any(|m| m == *id))
-                                    .cloned()
-                                    .collect();
-                                if !newly_inside.is_empty() {
-                                    actions.push(NodeEditorAction::AddNodesToGroup {
-                                        group_id: group.id.clone(),
-                                        nodes: newly_inside,
-                                    });
-                                }
-                            }
+                            actions.extend(joining_group(group, document, &dropped, gesture));
                         }
                     } else if let Some(pointer) = ui.ctx().pointer_latest_pos() {
                         let pointer_delta = pointer - drag.last_pointer;
@@ -1954,80 +2019,37 @@ impl NodeEditor {
                             self.pan -= autoscroll;
                         }
                         let delta = pointer_delta + autoscroll;
-                        if drag.shake.push(delta, Instant::now()) {
+                        if drag.shake.push(delta, Instant::now()) && !drag.ids.is_empty() {
                             actions.push(NodeEditorAction::ShakeSelection {
                                 nodes: drag.ids.iter().cloned().collect(),
                             });
                         }
                         if delta != Vec2::ZERO {
-                            let positions: Vec<(String, f64, f64)> = drag
-                                .ids
-                                .iter()
-                                .filter_map(|id| document.nodes.iter().find(|node| &node.id == id))
-                                .map(|node| {
-                                    (
-                                        node.id.clone(),
-                                        node.x + f64::from(delta.x / self.zoom),
-                                        node.y + f64::from(delta.y / self.zoom),
-                                    )
-                                })
-                                .collect();
-                            if !positions.is_empty() {
-                                // Only the group with edit mode enabled allows pulling nodes
-                                // in or out: pulling a member far enough away detaches it, and
-                                // bringing an outside node into the edited group expands it.
-                                if let Some(edit_gid) = self.editing_group.clone()
-                                    && let Some(group) =
-                                        document.groups.iter().find(|g| g.id == edit_gid)
+                            let gesture = drag.gesture;
+                            let moved =
+                                moved_by(document, &drag.ids, &drag.notes, delta / self.zoom);
+                            // Only the group with edit mode enabled allows pulling nodes
+                            // and notes in or out: pulling a member far enough away
+                            // detaches it, and bringing an outside one into the edited
+                            // group expands it.
+                            if let Some(edit_gid) = self.editing_group.clone()
+                                && let Some(group) =
+                                    document.groups.iter().find(|g| g.id == edit_gid)
+                            {
+                                if let Some(leave) = leaving_group(group, document, &moved, gesture)
                                 {
-                                    let rest_world =
-                                        group_world_bounds_without(group, document, &drag.ids);
-                                    let selection_box =
-                                        selection_world_bounds(document, &positions);
-                                    if let Some(sel_bounds) = selection_box {
-                                        let inside_ids: Vec<String> = positions
-                                            .iter()
-                                            .filter(|(id, _, _)| {
-                                                group.nodes.iter().any(|m| m == id)
-                                            })
-                                            .map(|(id, _, _)| id.clone())
-                                            .collect();
-                                        if !inside_ids.is_empty()
-                                            && rect_distance_outside_rect(sel_bounds, rest_world)
-                                                > GROUP_DETACH_DISTANCE
-                                        {
-                                            self.detached_from_group = Some(edit_gid.clone());
-                                            actions.push(NodeEditorAction::RemoveNodesFromGroup {
-                                                group_id: edit_gid.clone(),
-                                                nodes: inside_ids,
-                                            });
-                                        }
-
-                                        let g_world = group_world_bounds(group, document);
-                                        let outside_ids: Vec<String> = positions
-                                            .iter()
-                                            .filter(|(id, _, _)| {
-                                                !group.nodes.iter().any(|m| m == id)
-                                            })
-                                            .map(|(id, _, _)| id.clone())
-                                            .collect();
-                                        if !outside_ids.is_empty()
-                                            && rect_distance_outside_rect(sel_bounds, g_world)
-                                                <= 0.0
-                                        {
-                                            if self.detached_from_group.as_deref()
-                                                == Some(edit_gid.as_str())
-                                            {
-                                                self.detached_from_group = None;
-                                            }
-                                            actions.push(NodeEditorAction::AddNodesToGroup {
-                                                group_id: edit_gid,
-                                                nodes: outside_ids,
-                                            });
-                                        }
-                                    }
+                                    self.detached_from_group = Some(edit_gid);
+                                    actions.push(leave);
                                 }
-                                moved_nodes = Some(positions);
+                                if let Some(join) = joining_group(group, document, &moved, gesture)
+                                {
+                                    self.detached_from_group = None;
+                                    actions.push(join);
+                                }
+                            }
+                            let (positions, notes) = moved;
+                            if !positions.is_empty() || !notes.is_empty() {
+                                moved_nodes = Some((positions, notes, gesture));
                             }
                         }
                         if autoscroll != Vec2::ZERO {
@@ -2065,8 +2087,16 @@ impl NodeEditor {
                 // Creating a widget for every visible node makes the graph cost
                 // scale with the viewport, not with the pointer's neighbourhood.
                 let pointer = ui.ctx().pointer_latest_pos();
+                // A press that began on a node stays with it when the pointer moves
+                // onto a note.
+                let pressed_off_notes = self.note_press.is_none()
+                    && ui.input(|input| {
+                        (input.pointer.primary_down() && !input.pointer.primary_pressed())
+                            || input.pointer.primary_released()
+                    });
+                let nodes_react = !over_note || pressed_off_notes;
                 let interactive_nodes: Vec<&nodecraft_session::GraphNode> = match pointer {
-                    Some(pointer) if panel.contains(pointer) => visible_nodes
+                    Some(pointer) if panel.contains(pointer) && nodes_react => visible_nodes
                         .iter()
                         .copied()
                         .filter(|node| {
@@ -2187,9 +2217,17 @@ impl NodeEditor {
                         } else {
                             vec![node.id.clone()]
                         };
+                        let notes = if selected_nodes.contains(node.id.as_str()) {
+                            self.selected_notes.iter().cloned().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let gesture = self.next_gesture();
                         self.node_drag = response.interact_pointer_pos().map(|pointer| NodeDrag {
-                            primary: node.id.clone(),
+                            primary: Some(node.id.clone()),
                             ids,
+                            notes,
+                            gesture,
                             last_pointer: pointer,
                             shake: ShakeDetector::default(),
                         });
@@ -2251,15 +2289,22 @@ impl NodeEditor {
                     self.zoom.to_bits().hash(&mut hasher);
                     hasher.finish()
                 };
-                let blockers_by_node = if self.occlusion_key == Some(occlusion_key) {
-                    self.occlusion.clone().unwrap_or_default()
-                } else {
-                    let map =
-                        occlusion_map(&visible_nodes, &self.z_order, canvas, draw_pan, self.zoom);
-                    self.occlusion = Some(map.clone());
-                    self.occlusion_key = Some(occlusion_key);
-                    map
-                };
+                let blockers_by_node =
+                    if self.occlusion_key == Some(occlusion_key) && self.node_fades.is_empty() {
+                        self.occlusion.clone().unwrap_or_default()
+                    } else {
+                        let map = occlusion_map(
+                            &visible_nodes,
+                            &self.z_order,
+                            &node_fades,
+                            canvas,
+                            draw_pan,
+                            self.zoom,
+                        );
+                        self.occlusion = Some(map.clone());
+                        self.occlusion_key = Some(occlusion_key);
+                        map
+                    };
                 for node in &visible_nodes {
                     let rect = node_rect(node, canvas, draw_pan, self.zoom);
                     let text_size = 11.0 * self.zoom;
@@ -2373,8 +2418,9 @@ impl NodeEditor {
                         let title =
                             if group.name.trim().is_empty() { "Frame" } else { group.name.trim() };
                         let edit_rect = group_edit_button_rect(header, self.zoom);
-                        let edit_hovered = pointer
-                            .is_some_and(|p| edit_rect.contains(p) && !pointer_over_foreground);
+                        let edit_hovered = pointer.is_some_and(|p| {
+                            edit_rect.contains(p) && !pointer_over_foreground && !over_note
+                        });
                         group_overlays.push((
                             title.to_owned(),
                             outer,
@@ -2412,8 +2458,7 @@ impl NodeEditor {
                                 Stroke::NONE,
                             ));
                         }
-                        let icon_inset = (6.0 * self.zoom).clamp(2.0, 12.0);
-                        let icon_rect = edit_rect.shrink(icon_inset);
+                        let icon_rect = header_action_icon_rect(*edit_rect, self.zoom);
                         if icon_rect.is_positive() {
                             let tint = Color32::from_rgba_unmultiplied(
                                 255,
@@ -2542,7 +2587,7 @@ impl NodeEditor {
                         );
                         painter.add(crate::squircle::shape(
                             rect,
-                            26.0 * self.zoom,
+                            NODE_CORNER_RADIUS * self.zoom,
                             self.theme.color(self.theme.card),
                             Stroke::new(border_width, self.theme.color(border_color)),
                         ));
@@ -2618,61 +2663,54 @@ impl NodeEditor {
                     }
                 }
 
-                // Port captions are immediate-mode so they work for both the GPU
-                // card draw and the CPU fallback.
-                let port_label_size = 9.0 * self.zoom;
-                for node in &visible_nodes {
-                    if node.node_type != "loft" && node.node_type != "surfaceloft" {
-                        continue;
-                    }
-                    if port_label_size < 7.0 {
-                        break;
-                    }
-                    let rect = node_rect(node, canvas, draw_pan, self.zoom);
-                    for (index, port) in node_inputs(node).iter().enumerate() {
-                        let x = port_x(rect, index, node_inputs(node).len(), self.zoom);
-                        painter.text(
-                            Pos2::new(x, rect.min.y - 8.0 * self.zoom.max(0.6)),
-                            egui::Align2::CENTER_BOTTOM,
-                            *port,
-                            egui::FontId::proportional((9.0 * self.zoom).clamp(8.0, 12.0)),
-                            self.theme.color(self.theme.muted),
-                        );
-                    }
-                }
-
                 // Node-type icons sit above the card, below the divider. The SVG
                 // is rasterized once per type into a texture; per-frame icon work
                 // is then a single textured quad, not an SVG parse for every node.
+                // Nodes whose contract declares a `CardBadge` (e.g. Convert /
+                // Swizzle) render a generic two-tone pill badge in that slot.
                 for node in &visible_nodes {
                     let rect = node_rect(node, canvas, draw_pan, self.zoom);
                     let size = 56.0 * self.zoom;
                     if size < 8.0 {
                         break;
                     }
-                    let icon_rect = Rect::from_center_size(
-                        Pos2::new(rect.center().x, rect.center().y - 4.0 * self.zoom),
-                        Vec2::splat(size),
-                    );
                     let blockers = blockers_by_node.get(&node.id).cloned().unwrap_or_default();
-                    let (name, source) = icon_for(node);
                     let node_fade = self.node_fade_alpha(&node.id, now);
-                    let texture = self.icon_texture(ui.ctx(), name, source, self.theme.text);
-                    // Large, low-opacity silhouette, clipped against any card
-                    // that is in front of this node.
-                    let visible = subtract_rects(icon_rect, &blockers);
-                    for part in visible {
-                        painter.with_clip_rect(part).image(
-                            texture.id(),
-                            icon_rect,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::from_rgba_unmultiplied(
-                                255,
-                                255,
-                                255,
-                                (150.0 * node_fade) as u8,
-                            ),
+                    if let Some(badge) =
+                        nodecraft_node_contract::card_badge(&node.node_type, &node.values)
+                    {
+                        paint_card_badge(
+                            &painter,
+                            &badge,
+                            rect,
+                            self.zoom,
+                            &blockers,
+                            node_fade,
+                            &self.theme,
                         );
+                    } else {
+                        let icon_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.center().y - 4.0 * self.zoom),
+                            Vec2::splat(size),
+                        );
+                        let (name, source) = icon_for(node);
+                        let texture = self.icon_texture(ui.ctx(), name, source, self.theme.text);
+                        // Large, low-opacity silhouette, clipped against any card
+                        // that is in front of this node.
+                        let visible = subtract_rects(icon_rect, &blockers);
+                        for part in visible {
+                            painter.with_clip_rect(part).image(
+                                texture.id(),
+                                icon_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    255,
+                                    255,
+                                    (150.0 * node_fade) as u8,
+                                ),
+                            );
+                        }
                     }
                     let (suppress_center, view_center) = button_centers(rect);
                     for (enabled, name, source, center, size) in [
@@ -2713,6 +2751,25 @@ impl NodeEditor {
                     }
                 }
 
+                let pointer_is_free = !pointer_over_foreground
+                    && self.wire_drag.is_none()
+                    && self.lasso.is_none()
+                    && self.node_drag.is_none();
+                let note_view = notes::NoteView {
+                    panel,
+                    canvas,
+                    draw_pan,
+                    pointer: pointer.filter(|pointer| {
+                        over_note
+                            && pointer_is_free
+                            && !self.pointer_blockers.iter().any(|rect| rect.contains(*pointer))
+                    }),
+                    pressed: pointer_over_panel
+                        && !pointer_over_foreground
+                        && ui.input(|input| input.pointer.primary_pressed()),
+                };
+                self.show_notes(ui, document, selected_nodes, note_view, &mut actions);
+
                 divider_active = self.interact_panel_resize(ui, viewport, panel);
                 if divider_active {
                     // The divider straddles the panel edge. Suppress every canvas action
@@ -2730,15 +2787,15 @@ impl NodeEditor {
                     Stroke::new(1.0, self.theme.color(self.theme.minimap_border)),
                 ));
 
-                if !document.nodes.is_empty() {
+                if !document.nodes.is_empty() || !document.notes.is_empty() {
                     // Fit both the graph and the current viewport ROI. When the
                     // viewport pans away from the nodes, the node marks shrink so
                     // both stay visible in the minimap.
                     let roi = minimap_view_bounds(canvas, self.pan, self.zoom);
                     let (mut min_x, mut min_y) = (roi.min.x, roi.min.y);
                     let (mut max_x, mut max_y) = (roi.max.x, roi.max.y);
-                    for node in &document.nodes {
-                        let r = graph_rect(node);
+                    let note_rects = document.notes.iter().map(notes::note_bounds);
+                    for r in document.nodes.iter().map(graph_rect).chain(note_rects.clone()) {
                         min_x = min_x.min(r.min.x);
                         min_y = min_y.min(r.min.y);
                         max_x = max_x.max(r.max.x);
@@ -2755,6 +2812,15 @@ impl NodeEditor {
                     // `offset` is already an absolute screen position: do not add
                     // mini.min again or the patch lands outside the minimap.
                     let map = |p: Pos2| offset + Vec2::new(p.x, p.y) * scale;
+                    for r in note_rects {
+                        let rect = Rect::from_min_max(map(r.min).to_pos2(), map(r.max).to_pos2());
+                        painter.add(crate::squircle::shape(
+                            rect,
+                            minimap_mark_radius(rect),
+                            Color32::TRANSPARENT,
+                            Stroke::new(1.0, self.theme.color(self.theme.minimap_node)),
+                        ));
+                    }
                     let stride = (document.nodes.len() / 2048).max(1);
                     for (index, node) in document.nodes.iter().enumerate().step_by(stride) {
                         let r = graph_rect(node);
@@ -2765,7 +2831,7 @@ impl NodeEditor {
                             selected_nodes.contains(document.nodes[index].id.as_str());
                         painter.add(crate::squircle::shape(
                             rect,
-                            2.5,
+                            minimap_mark_radius(rect),
                             if selected_here {
                                 self.theme.color(self.theme.accent)
                             } else {
@@ -2962,44 +3028,48 @@ impl NodeEditor {
 
                 if self.layout_menu_open {
                     let menu_width = layout_menu_width(ui);
-                    let menu_height = 3.0 * 26.0 + 2.0 * 2.0 + 16.0;
+                    let menu_height = layout_menu_height(LayoutMode::ALL.len());
                     let menu_pos =
                         Pos2::new(cleanup_icon.min.x - menu_width - 8.0, cleanup_icon.max.y + 4.0);
                     let mut chosen = None;
-                    let menu_response = egui::Area::new(egui::Id::new("node-layout-mode-menu"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(menu_pos)
-                        .show(ui.ctx(), |ui| {
-                            let frame = egui::Rect::from_min_size(
-                                menu_pos,
-                                egui::vec2(menu_width, menu_height),
-                            );
-                            ui.painter().add(crate::squircle::shape(
-                                frame,
-                                10.0,
-                                self.theme.color(self.theme.popup),
-                                egui::Stroke::new(1.0, self.theme.color(self.theme.border)),
-                            ));
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(frame.shrink2(egui::vec2(8.0, 8.0))),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                                    ui.set_min_width(menu_width - 16.0);
-                                    for mode in LayoutMode::ALL {
-                                        let response = layout_menu_row(
-                                            ui,
-                                            &self.theme,
-                                            self.layout_mode == mode,
-                                            mode.label(),
-                                        );
-                                        if response.clicked() {
-                                            chosen = Some(mode);
+                    let menu_response =
+                        egui::Area::new(egui::Id::new("node-layout-mode-menu"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(menu_pos)
+                            .show(ui.ctx(), |ui| {
+                                let frame = egui::Rect::from_min_size(
+                                    menu_pos,
+                                    egui::vec2(menu_width, menu_height),
+                                );
+                                ui.painter().add(crate::squircle::shape(
+                                    frame,
+                                    10.0,
+                                    self.theme.color(self.theme.popup),
+                                    egui::Stroke::new(1.0, self.theme.color(self.theme.border)),
+                                ));
+                                ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(frame.shrink2(egui::vec2(
+                                        LAYOUT_MENU_PADDING,
+                                        LAYOUT_MENU_PADDING,
+                                    ))),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing =
+                                            egui::vec2(6.0, LAYOUT_MENU_ROW_GAP);
+                                        ui.set_min_width(menu_width - LAYOUT_MENU_PADDING * 2.0);
+                                        for mode in LayoutMode::ALL {
+                                            let response = layout_menu_row(
+                                                ui,
+                                                &self.theme,
+                                                self.layout_mode == mode,
+                                                mode.label(),
+                                            );
+                                            if response.clicked() {
+                                                chosen = Some(mode);
+                                            }
                                         }
-                                    }
-                                },
-                            );
-                        });
+                                    },
+                                );
+                            });
                     if !toggled_layout_menu && menu_response.response.clicked_elsewhere() {
                         self.layout_menu_open = false;
                     }
@@ -3060,6 +3130,7 @@ impl NodeEditor {
                     .pointer_latest_pos()
                     .filter(|p| {
                         canvas.contains(*p)
+                            && !over_note
                             && !self.pointer_blockers.iter().any(|rect| rect.contains(*p))
                     })
                     .and_then(|pointer| port_at(document, canvas, draw_pan, self.zoom, pointer))
@@ -3078,7 +3149,8 @@ impl NodeEditor {
                                 Some((active_port, invalid))
                             }
                         }
-                        None => (!self.layout_menu_open && !chrome_clicked)
+                        None => self
+                            .allow_idle_port_hover(chrome_clicked)
                             .then_some((active_port, false)),
                     });
                 let hovered_alpha =
@@ -3112,10 +3184,10 @@ impl NodeEditor {
                 if let Some(drag) = &self.wire_drag {
                     let mut end = drag.current;
                     let mut invalid_snap = false;
-                    if let Some(target) = ui
-                        .ctx()
-                        .pointer_latest_pos()
-                        .and_then(|pointer| port_at(document, canvas, draw_pan, self.zoom, pointer))
+                    if let Some(target) =
+                        ui.ctx().pointer_latest_pos().filter(|_| !over_note).and_then(|pointer| {
+                            port_at(document, canvas, draw_pan, self.zoom, pointer)
+                        })
                     {
                         let same_port = target.node_id == drag.origin.node_id
                             && target.is_input == drag.origin.is_input
@@ -3223,15 +3295,15 @@ impl NodeEditor {
                 empty_canvas_clicked = response.clicked() && !chrome_clicked && clicked.is_none();
             });
 
-        if let Some(positions) = moved_nodes {
-            actions.push(NodeEditorAction::MoveNodes { positions });
+        if let Some((positions, notes, gesture)) = moved_nodes {
+            actions.push(NodeEditorAction::MoveNodes { positions, notes, gesture });
         }
         if let Some(id) = clicked {
             self.bring_to_front(&id);
             let additive = ctx.input(|i| i.modifiers.command || i.modifiers.shift);
             actions.push(NodeEditorAction::SelectNode { id, additive });
         } else if let Some(pointer) = ctx.pointer_latest_pos() {
-            if panel.contains(pointer) && ctx.input(|i| i.pointer.primary_clicked()) {
+            if !over_note && panel.contains(pointer) && ctx.input(|i| i.pointer.primary_clicked()) {
                 let additive = ctx.input(|i| i.modifiers.command || i.modifiers.shift);
                 if let Some(key) =
                     cable_hit_for(self.cable_routing, document, panel, self.pan, self.zoom, pointer)
@@ -3262,10 +3334,11 @@ impl NodeEditor {
             // The divider straddles the panel edge. Suppress every canvas action
             // for the press/drag/release so resizing can never select, deselect or
             // start a lasso.
-            actions.clear();
+            drop_pointer_actions(&mut actions);
         }
         let drag_owned = drag_owned_at_start
             || self.node_drag.is_some()
+            || self.note_resize.is_some()
             || self.wire_drag.is_some()
             || self.lasso.is_some();
         if !drag_owned
@@ -3273,7 +3346,7 @@ impl NodeEditor {
                 self.pointer_blockers.iter().any(|rect| rect.contains(pointer))
             })
         {
-            actions.clear();
+            drop_pointer_actions(&mut actions);
         }
         actions
     }
@@ -3415,6 +3488,18 @@ impl NodeEditor {
         self.zoom = zoom;
     }
 
+    /// Pan the view with a middle- or secondary-button drag.
+    fn pan_by_drag(&mut self, response: &egui::Response) {
+        if (response.dragged_by(egui::PointerButton::Middle)
+            || response.dragged_by(egui::PointerButton::Secondary))
+            && response.drag_delta() != Vec2::ZERO
+        {
+            self.view_animation = None;
+            self.pan_animation = None;
+            self.pan += response.drag_delta();
+        }
+    }
+
     fn zoom_about(&mut self, canvas: Rect, anchor: Pos2, factor: f32) {
         self.view_animation = None;
         self.pan_animation = None;
@@ -3433,6 +3518,7 @@ impl NodeEditor {
 fn occlusion_map(
     nodes: &[&nodecraft_session::GraphNode],
     z_order: &[String],
+    fades: &HashMap<String, f32>,
     canvas: Rect,
     pan: Vec2,
     zoom: f32,
@@ -3494,6 +3580,10 @@ fn occlusion_map(
         }
         for candidate in candidates {
             let (front_rank, front) = cards[candidate];
+            let front_fade = fades.get(&nodes[candidate].id).copied().unwrap_or(1.0);
+            if front_fade < 0.05 {
+                continue;
+            }
             if front_rank > rank && bounds[candidate].intersects(bound) {
                 let blockers = map.entry(node.id.clone()).or_default();
                 blockers.push(front);
@@ -3584,20 +3674,33 @@ fn lasso_selection(
     base: &HashSet<String>,
     additive: bool,
 ) -> HashSet<String> {
+    let rects =
+        document.nodes.iter().map(|node| (node.id.as_str(), node_bounds(node, canvas, pan, zoom)));
+    lasso_hits(rects, lasso, base, additive)
+}
+
+/// Ids whose screen rect the lasso touches. An additive lasso toggles them
+/// against `base`.
+fn lasso_hits<'a>(
+    rects: impl Iterator<Item = (&'a str, Rect)>,
+    lasso: Rect,
+    base: &HashSet<String>,
+    additive: bool,
+) -> HashSet<String> {
     let mut selection: HashSet<String> = if additive { base.clone() } else { HashSet::new() };
-    for node in &document.nodes {
-        if !node_bounds(node, canvas, pan, zoom).intersects(lasso) {
-            continue;
-        }
-        if additive {
-            if !selection.remove(&node.id) {
-                selection.insert(node.id.clone());
-            }
-        } else {
-            selection.insert(node.id.clone());
+    for (id, _) in rects.filter(|(_, rect)| rect.intersects(lasso)) {
+        if !additive || !selection.remove(id) {
+            selection.insert(id.to_owned());
         }
     }
     selection
+}
+
+/// Discard what the pointer did over host chrome. A note's own change always goes
+/// through: typing does not come from the pointer, and [`NodeEditor::show_notes`]
+/// starts nothing over chrome.
+fn drop_pointer_actions(actions: &mut Vec<NodeEditorAction>) {
+    actions.retain(|action| matches!(action, NodeEditorAction::SetNote { .. }));
 }
 
 fn wire_points_for(
@@ -3684,6 +3787,7 @@ fn icon_bytes_by_name(name: &str) -> &'static [u8] {
         "subtract-reverse" => include_bytes!("../../../../vendor/icons/boolean/subtract-b-a.svg"),
         "split" => include_bytes!("../../../../vendor/iconify-design/nodes/split.svg"),
         "combine" => include_bytes!("../../../../vendor/iconify-design/nodes/combine.svg"),
+        "physics" => include_bytes!("../../../../vendor/iconify-design/nodes/physics.svg"),
         "chamfer" => include_bytes!("../../../../vendor/iconify-design/nodes/chamfer.svg"),
         "fillet" => include_bytes!("../../../../vendor/iconify-design/nodes/fillet.svg"),
         "look" => include_bytes!("../../../../vendor/iconify-design/nodes/look.svg"),
@@ -3696,12 +3800,13 @@ fn icon_bytes_by_name(name: &str) -> &'static [u8] {
         "draft" => include_bytes!("../../../../vendor/iconify-design/nodes/draft.svg"),
         "hole" => include_bytes!("../../../../vendor/iconify-design/nodes/hole.svg"),
         "nodegroup" => include_bytes!("../../../../vendor/iconify-design/nodes/group.svg"),
+        "note" => include_bytes!("../../../../vendor/iconify-design/nodes/note.svg"),
         "extrude" => include_bytes!("../../../../vendor/iconify-design/nodes/extrude.svg"),
         "revolve" => include_bytes!("../../../../vendor/iconify-design/nodes/revolve.svg"),
         "sweep" => include_bytes!("../../../../vendor/iconify-design/nodes/sweep.svg"),
         "pipe" => include_bytes!("../../../../vendor/iconify-design/nodes/pipe.svg"),
         "loft" => include_bytes!("../../../../vendor/iconify-design/nodes/loft.svg"),
-        "surfaceloft" => include_bytes!("../../../../vendor/iconify-design/nodes/surfaceloft.svg"),
+        "surface" => include_bytes!("../../../../vendor/iconify-design/nodes/surface.svg"),
         "scatter" => include_bytes!("../../../../vendor/iconify-design/nodes/scatter.svg"),
         "linearpattern" => {
             include_bytes!("../../../../vendor/iconify-design/nodes/linearpattern.svg")
@@ -3763,7 +3868,6 @@ fn icon_bytes_by_name(name: &str) -> &'static [u8] {
             include_bytes!("../../../../vendor/iconify-design/nodes/scenetransform.svg")
         }
         "animjoint" => include_bytes!("../../../../vendor/iconify-design/nodes/animjoint.svg"),
-        "pocket" => include_bytes!("../../../../vendor/iconify-design/nodes/pocket.svg"),
         "rib" => include_bytes!("../../../../vendor/iconify-design/nodes/rib.svg"),
         "boss" => include_bytes!("../../../../vendor/iconify-design/nodes/boss.svg"),
         "sheetmetal" => include_bytes!("../../../../vendor/iconify-design/nodes/sheetmetal.svg"),
@@ -3773,6 +3877,10 @@ fn icon_bytes_by_name(name: &str) -> &'static [u8] {
             include_bytes!("../../../../vendor/iconify-design/nodes/projectcurve.svg")
         }
         "patch" => include_bytes!("../../../../vendor/iconify-design/nodes/patch.svg"),
+        "joincurves" => include_bytes!("../../../../vendor/iconify-design/nodes/joincurves.svg"),
+        "blendsurface" => {
+            include_bytes!("../../../../vendor/iconify-design/nodes/blendsurface.svg")
+        }
         "bom" => include_bytes!("../../../../vendor/iconify-design/nodes/bom.svg"),
         "drawing" => include_bytes!("../../../../vendor/iconify-design/nodes/drawing.svg"),
         "maths" => include_bytes!("../../../../vendor/iconify-design/maths.svg"),
@@ -3820,7 +3928,8 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
     // Intentionally distinct port sets that do not map 1:1 to
     // `descriptor.inputs` + numeric contract fields.
     match node.node_type.as_str() {
-        "spline" | "linkedpart" | "stepimporter" => return Cow::Borrowed(&[]),
+        "linkedpart" | "stepimporter" => return Cow::Borrowed(&[]),
+        "spline" => return Cow::Borrowed(&["points"]),
         "sketch" => return Cow::Borrowed(&["plane"]),
         "axis" => {
             let mode = nodecraft_node_contract::resolve_choice("axis", &node.values, "mode");
@@ -3832,7 +3941,6 @@ fn node_inputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]>
                 _ => &["shape"],
             });
         }
-        "extrude" => return Cow::Borrowed(&["profile", "frame", "amount"]),
         "chamfer" | "fillet" => return Cow::Borrowed(&["shape", "edges", "length"]),
         "boolean" | "fuse" => return Cow::Borrowed(&["a", "b"]),
         "exporter" => return Cow::Borrowed(&["shape"]),
@@ -4155,6 +4263,31 @@ fn node_outputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]
     if node.node_type == "groupoutput" {
         return Cow::Owned(Vec::new());
     }
+    if node.node_type == "keyframe" || node.node_type == "motionplan" {
+        if let Some(layers) = node.values.get("layers").and_then(|v| v.as_array()) {
+            let names: Vec<&str> = layers
+                .iter()
+                .filter_map(|layer| layer.get("name").and_then(|n| n.as_str()))
+                .filter(|name| !name.is_empty())
+                .collect();
+            if !names.is_empty() {
+                return Cow::Owned(names);
+            }
+        }
+        if let Some(ports) =
+            node.values.get("outputs").and_then(|value| value.as_array()).map(|arr| {
+                arr.iter().filter_map(|p| p.as_str()).filter(|s| !s.is_empty()).collect::<Vec<_>>()
+            })
+            && !ports.is_empty()
+        {
+            return Cow::Owned(ports);
+        }
+        return if node.node_type == "motionplan" {
+            Cow::Borrowed(&["j1", "j2", "j3", "j4", "j5", "j6"])
+        } else {
+            Cow::Borrowed(&["value"])
+        };
+    }
     if node.node_type == "parameters" {
         if let Some(ports) = node
             .values
@@ -4171,29 +4304,8 @@ fn node_outputs<'a>(node: &'a nodecraft_session::GraphNode) -> Cow<'a, [&'a str]
         }
         return Cow::Borrowed(&["width", "height"]);
     }
-    Cow::Borrowed(match node.node_type.as_str() {
-        "exporter" => &[],
-        "sketch" | "spline" | "pattern2d" | "voronoi" | "offsetcurve" | "profile2d"
-        | "projectcurve" => &["sketch"],
-        "frame" => &["plane"],
-        "measure" => &["shape", "volume", "area", "mass", "bbox", "com"],
-        "selectfaces" => &["shape", "faces", "count"],
-        "selectedges" => &["shape", "edges", "count"],
-        "clearance" => &["shape", "minDistance", "interfering"],
-        "dfmcnc" => &["shape", "issues", "passed"],
-        "sheetmetal" => &["shape", "flat", "bendAllowance"],
-        "tubebend" => &["shape", "cutLength", "bends"],
-        "cableroute" => &["shape", "wireLength", "valid"],
-        "bom" => &["shape", "rows", "totalMass", "partCount"],
-        "drawing" => &["shape", "svg", "edgeCount"],
-        "populate" => &["points"],
-        "valuelist" | "range" | "listop" | "liststep" | "listslice" | "listcombine" => &["list"],
-        "listdispatch" => &["a", "b"],
-        "vector" => &["vec", "x", "y", "z", "w"],
-        "ik" => &["j1", "j2", "j3", "j4", "j5", "j6", "reachable", "error"],
-        "math" | "convert" => &["value"],
-        _ => &["shape"],
-    })
+    // Every other node has fixed ports, and the contract is their one table.
+    Cow::Borrowed(nodecraft_node_contract::output_ports(&node.node_type).unwrap_or(&["shape"]))
 }
 
 fn node_input_count(node: &nodecraft_session::GraphNode) -> usize {
@@ -4464,6 +4576,115 @@ fn port_types_compatible(out_type: &str, in_type: &str) -> bool {
     )
 }
 
+/// Paint a generic two-tone pill badge in the center of any node card whose
+/// contract returns `Some(CardBadge)`, using the same `node_rect` transform and
+/// `blockers` clipping path as every other node card overlay.
+fn paint_card_badge(
+    painter: &egui::Painter,
+    badge: &nodecraft_node_contract::CardBadge,
+    rect: Rect,
+    zoom: f32,
+    blockers: &[Rect],
+    fade: f32,
+    theme: &crate::theme::CanvasTheme,
+) {
+    if zoom * 14.0 < 6.0 || fade <= 0.01 {
+        return;
+    }
+    let max_badge_w = (rect.width() - 28.0 * zoom).max(24.0 * zoom);
+
+    let mut primary_font_size = (14.0 * zoom).clamp(7.0, 26.0);
+    let mut secondary_font_size = (10.5 * zoom).clamp(6.0, 20.0);
+    let accent_color = match badge.accent {
+        nodecraft_node_contract::CardBadgeAccent::Data => theme.color(theme.data_cable_selected),
+        nodecraft_node_contract::CardBadgeAccent::Geometry => theme.color(theme.accent),
+    };
+    let accent = fade_color32(accent_color, fade);
+    let primary_fg = fade_color32(theme.color(theme.text), fade);
+    let secondary_fg = fade_color32(Color32::from_rgb(16, 18, 22), fade);
+    let inset_bg = fade_color32(Color32::from_rgb(20, 22, 27), fade);
+
+    let mut primary_galley = painter.layout_no_wrap(
+        badge.primary.clone(),
+        egui::FontId::monospace(primary_font_size),
+        primary_fg,
+    );
+    let mut secondary_galley = badge.secondary.as_ref().map(|text| {
+        painter.layout_no_wrap(
+            text.clone(),
+            egui::FontId::monospace(secondary_font_size),
+            secondary_fg,
+        )
+    });
+
+    let pad_x = 8.0 * zoom;
+    let cap_pad_x = 6.5 * zoom;
+    let inset_margin = 2.0 * zoom;
+    let sec_w_raw = secondary_galley.as_ref().map_or(0.0, |g| g.size().x + cap_pad_x * 2.0);
+    let natural_w = primary_galley.size().x + pad_x * 2.0 + sec_w_raw + inset_margin * 2.0;
+    if natural_w > max_badge_w && natural_w > 1.0 {
+        let shrink = (max_badge_w / natural_w).clamp(0.55, 1.0);
+        primary_font_size = (primary_font_size * shrink).max(6.5);
+        secondary_font_size = (secondary_font_size * shrink).max(5.5);
+        primary_galley = painter.layout_no_wrap(
+            badge.primary.clone(),
+            egui::FontId::monospace(primary_font_size),
+            primary_fg,
+        );
+        secondary_galley = badge.secondary.as_ref().map(|text| {
+            painter.layout_no_wrap(
+                text.clone(),
+                egui::FontId::monospace(secondary_font_size),
+                secondary_fg,
+            )
+        });
+    }
+
+    let primary_w = primary_galley.size().x + pad_x * 2.0;
+    let cap_w = secondary_galley.as_ref().map_or(0.0, |g| g.size().x + cap_pad_x * 2.0);
+    let badge_w = (primary_w + cap_w + inset_margin * 2.0).min(max_badge_w);
+    let sec_h = secondary_galley.as_ref().map_or(0.0, |g| g.size().y);
+    let badge_h =
+        (primary_galley.size().y.max(sec_h) + 10.0 * zoom).clamp(18.0 * zoom, 38.0 * zoom);
+    let center = Pos2::new(rect.center().x, rect.center().y - 6.0 * zoom);
+    let badge_rect = Rect::from_center_size(center, Vec2::new(badge_w, badge_h));
+    let outer_r = (badge_h * 0.34).min(9.0 * zoom);
+    let inner_r = (outer_r - inset_margin).max(2.0);
+    let left_rect = Rect::from_min_max(
+        Pos2::new(badge_rect.min.x + inset_margin, badge_rect.min.y + inset_margin),
+        Pos2::new(
+            (badge_rect.max.x - cap_w - if cap_w > 0.0 { 0.0 } else { inset_margin })
+                .max(badge_rect.min.x + inset_margin + 4.0),
+            badge_rect.max.y - inset_margin,
+        ),
+    );
+    let right_rect =
+        Rect::from_min_max(Pos2::new(left_rect.max.x, badge_rect.min.y), badge_rect.max);
+
+    let primary_pos = Pos2::new(
+        left_rect.center().x - primary_galley.size().x * 0.5,
+        left_rect.center().y - primary_galley.size().y * 0.5,
+    );
+    let secondary_pos = secondary_galley.as_ref().map(|g| {
+        Pos2::new(
+            right_rect.center().x - g.size().x * 0.5,
+            right_rect.center().y - g.size().y * 0.5,
+        )
+    });
+
+    for part in subtract_rects(badge_rect, blockers) {
+        let p = painter.with_clip_rect(part);
+        // Outer accent pill (provides the border + solid right type cap).
+        p.rect_filled(badge_rect, outer_r, accent);
+        // Dark rounded inner recess on the left for the primary label.
+        p.rect_filled(left_rect, inner_r, inset_bg);
+        p.galley(primary_pos, primary_galley.clone(), primary_fg);
+        if let (Some(pos), Some(galley)) = (secondary_pos, secondary_galley.as_ref()) {
+            p.galley(pos, galley.clone(), secondary_fg);
+        }
+    }
+}
+
 /// Compact uppercase data-type badge shown in the coloured end cap of a port tag.
 /// Single source of truth for both hovered and sibling port tags so port names stay
 /// plain (`rot`, `pos`, `quantity`, `shape`) while the tag denotes the value type.
@@ -4546,6 +4767,9 @@ fn port_type_badge(
             _ => "FLOAT",
         };
     }
+    if node.node_type == "keyframe" || node.node_type == "motionplan" {
+        return "FLOAT";
+    }
     if node.node_type == "parameters" {
         let meta_kind = node
             .values
@@ -4578,8 +4802,8 @@ fn port_type_badge(
         "list" | "a" | "b" | "rows" | "issues" | "bends" => "LIST",
         "passed" | "interfering" | "valid" | "reachable" => "BOOL",
         "svg" => "SVG",
-        "bbox" | "com" => "XYZ",
-        "count" | "partCount" | "edgeCount" | "frame" => "INT",
+        "bbox" | "com" | "pos" => "XYZ",
+        "count" | "partCount" | "edgeCount" | "collisions" | "frame" => "INT",
         "shape" | "flat" => "3D",
         _ if outlet_is_data(node, port_name) => "FLOAT",
         _ => "3D",
@@ -5319,8 +5543,8 @@ fn cable_hit_with_hold_for(
 fn document_roi(document: &GraphDocument) -> Option<Rect> {
     let mut min = Pos2::new(f32::INFINITY, f32::INFINITY);
     let mut max = Pos2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for node in &document.nodes {
-        let rect = node_bounds(node, Rect::ZERO, Vec2::ZERO, 1.0);
+    let nodes = document.nodes.iter().map(|node| node_bounds(node, Rect::ZERO, Vec2::ZERO, 1.0));
+    for rect in nodes.chain(document.notes.iter().map(notes::note_bounds)) {
         min.x = min.x.min(rect.min.x);
         min.y = min.y.min(rect.min.y);
         max.x = max.x.max(rect.max.x);
@@ -5347,6 +5571,12 @@ fn minimap_view_bounds(canvas: Rect, pan: Vec2, zoom: f32) -> Rect {
 fn minimap_view_radius(rect: Rect) -> f32 {
     let short_side = rect.width().min(rect.height());
     if short_side < 8.0 { 0.0 } else { (short_side * 0.18).min(10.0) }
+}
+
+/// Corner radius for a node or note mark in the minimap. It follows the shorter
+/// side, so a small mark stays a card instead of turning into a pill.
+fn minimap_mark_radius(rect: Rect) -> f32 {
+    (rect.width().min(rect.height()) * 0.25).min(2.5)
 }
 
 fn node_minimap_rect(panel: Rect) -> Rect {
@@ -5624,7 +5854,13 @@ fn build_geometry(
         let fade = fades.get(&node.id).copied().unwrap_or(1.0);
         let (border_color, border_width) =
             card_border_style(selected_here, trace.node_highlight(node.id.as_str()), theme);
-        let card = squircle_rect_path(rect.min.x, rect.min.y, rect.width(), rect.height(), 26.0);
+        let card = squircle_rect_path(
+            rect.min.x,
+            rect.min.y,
+            rect.width(),
+            rect.height(),
+            NODE_CORNER_RADIUS,
+        );
         builder.fill_path(&card, fade_rgba(theme.f32(theme.card), fade));
         builder.stroke_path(&card, fade_rgba(theme.f32(border_color), fade), border_width);
         let (suppress_center, view_center) = button_centers(rect);
@@ -5739,7 +5975,7 @@ fn shape_glow(
         fill: [color[0], color[1], color[2], 0.55],
         // rg: activity timestamps, b: radius scale, a: static intensity.
         stroke: [start_ms, end_ms, radius_scale, intensity],
-        radius: 26.0,
+        radius: NODE_CORNER_RADIUS,
         stroke_width: 0.0,
         kind,
         _pad: 0.0,
@@ -5786,7 +6022,7 @@ fn build_shape_instances(
             size: [rect.width(), rect.height()],
             fill: [0.0, 0.0, 0.0, 0.18 * fade],
             stroke: [0.0, 0.0, 0.0, 0.0],
-            radius: 26.0,
+            radius: NODE_CORNER_RADIUS,
             stroke_width: 24.0,
             kind: 6.0,
             _pad: 0.0,
@@ -5808,7 +6044,7 @@ fn build_shape_instances(
             size: [rect.width(), rect.height()],
             fill,
             stroke,
-            radius: 26.0,
+            radius: NODE_CORNER_RADIUS,
             stroke_width: border_width,
             kind: 0.0,
             _pad: if has_suppress && node.suppressed { 1.0 } else { 0.0 },
@@ -6112,14 +6348,112 @@ const GROUP_PAD_BOTTOM: f32 = 26.0;
 const GROUP_GAP: f32 = 40.0;
 const GROUP_DETACH_DISTANCE: f32 = 48.0;
 
-/// Union bounding box of a set of dragged nodes at their proposed world positions,
-/// using the shared `node_bounds` helper (including suppress/eye button padding).
-fn selection_world_bounds(
+/// A node or note in a Frame. A node and a note may have the same id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FrameMember<'a> {
+    Node(&'a str),
+    Note(&'a str),
+}
+
+impl FrameMember<'_> {
+    /// A Frame may still list an item that has been deleted.
+    fn exists(self, document: &GraphDocument) -> bool {
+        match self {
+            Self::Node(id) => document.nodes.iter().any(|node| node.id == id),
+            Self::Note(id) => document.notes.iter().any(|note| note.id == id),
+        }
+    }
+
+    /// The item's card in graph units.
+    fn bounds(self, document: &GraphDocument) -> Option<Rect> {
+        match self {
+            Self::Node(id) => document
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node_bounds(node, Rect::ZERO, Vec2::ZERO, 1.0)),
+            Self::Note(id) => {
+                document.notes.iter().find(|note| note.id == id).map(notes::note_bounds)
+            }
+        }
+    }
+}
+
+fn frame_members<'a>(
+    nodes: impl IntoIterator<Item = &'a String>,
+    notes: impl IntoIterator<Item = &'a String>,
+) -> impl Iterator<Item = FrameMember<'a>> {
+    let nodes = nodes.into_iter().map(|id| FrameMember::Node(id));
+    nodes.chain(notes.into_iter().map(|id| FrameMember::Note(id)))
+}
+
+/// New graph positions of nodes, then of notes.
+type Moved = (Vec<(String, f64, f64)>, Vec<(String, f64, f64)>);
+
+/// Where a drag by `delta` graph units takes `nodes` and `notes`.
+fn moved_by(document: &GraphDocument, nodes: &[String], notes: &[String], delta: Vec2) -> Moved {
+    let (dx, dy) = (f64::from(delta.x), f64::from(delta.y));
+    let nodes = nodes.iter().filter_map(|id| document.nodes.iter().find(|node| &node.id == id));
+    let notes = notes.iter().filter_map(|id| document.notes.iter().find(|note| &note.id == id));
+    (
+        nodes.map(|node| (node.id.clone(), node.x + dx, node.y + dy)).collect(),
+        notes.map(|note| (note.id.clone(), note.x + dx, note.y + dy)).collect(),
+    )
+}
+
+/// The moved nodes and notes that are members of `group`, or that are not.
+fn moved_ids(
+    group: &nodecraft_session::NodeGroup,
+    (nodes, notes): &Moved,
+    members: bool,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let pick = |moved: &[(String, f64, f64)], in_group: &[String]| -> Vec<String> {
+        let ids = moved.iter().map(|(id, _, _)| id);
+        ids.filter(|id| in_group.contains(id) == members).cloned().collect()
+    };
+    let picked = (pick(nodes, &group.nodes), pick(notes, &group.notes));
+    (!picked.0.is_empty() || !picked.1.is_empty()).then_some(picked)
+}
+
+/// Members of `group` leave it when the whole selection is dragged clear of
+/// everything that stays.
+fn leaving_group(
+    group: &nodecraft_session::NodeGroup,
     document: &GraphDocument,
-    positions: &[(String, f64, f64)],
-) -> Option<Rect> {
+    moved: &Moved,
+    gesture: u64,
+) -> Option<NodeEditorAction> {
+    let (nodes, notes) = moved_ids(group, moved, true)?;
+    let excluded: Vec<FrameMember> =
+        frame_members(moved.0.iter().map(|(id, _, _)| id), moved.1.iter().map(|(id, _, _)| id))
+            .collect();
+    let rest = group_world_bounds_without(group, document, &excluded);
+    let selection = selection_world_bounds(document, moved)?;
+    (rect_distance_outside_rect(selection, rest) > GROUP_DETACH_DISTANCE).then(|| {
+        NodeEditorAction::RemoveNodesFromGroup { group_id: group.id.clone(), nodes, notes, gesture }
+    })
+}
+
+/// Nodes and notes join `group` when the selection they are in touches it.
+fn joining_group(
+    group: &nodecraft_session::NodeGroup,
+    document: &GraphDocument,
+    moved: &Moved,
+    gesture: u64,
+) -> Option<NodeEditorAction> {
+    let (nodes, notes) = moved_ids(group, moved, false)?;
+    let selection = selection_world_bounds(document, moved)?;
+    (rect_distance_outside_rect(selection, group_world_bounds(group, document)) <= 0.0).then(|| {
+        NodeEditorAction::AddNodesToGroup { group_id: group.id.clone(), nodes, notes, gesture }
+    })
+}
+
+/// Union bounding box of dragged nodes and notes at their proposed world positions,
+/// using the shared `node_bounds` (including suppress/eye button padding) and
+/// `note_bounds` helpers.
+fn selection_world_bounds(document: &GraphDocument, (nodes, notes): &Moved) -> Option<Rect> {
     let mut selection_box = Rect::NOTHING;
-    for (id, nx, ny) in positions {
+    for (id, nx, ny) in nodes {
         let bounds = if let Some(n) = document.nodes.iter().find(|n| n.id == *id) {
             node_bounds(n, Rect::ZERO, Vec2::ZERO, 1.0)
                 .translate(Vec2::new((nx - n.x) as f32, (ny - n.y) as f32))
@@ -6130,6 +6464,12 @@ fn selection_world_bounds(
             )
         };
         selection_box = selection_box.union(bounds);
+    }
+    for (id, x, y) in notes {
+        if let Some(note) = document.notes.iter().find(|note| &note.id == id) {
+            let to = Vec2::new((x - note.x) as f32, (y - note.y) as f32);
+            selection_box = selection_box.union(notes::note_bounds(note).translate(to));
+        }
     }
     selection_box.is_positive().then_some(selection_box)
 }
@@ -6145,47 +6485,40 @@ fn rect_distance_outside_rect(node: Rect, frame: [f32; 4]) -> f32 {
 fn group_active_members<'a>(
     group: &'a nodecraft_session::NodeGroup,
     document: &GraphDocument,
-    excluded_nodes: &[String],
-) -> Vec<&'a str> {
-    let mut members: Vec<&'a str> = group
-        .nodes
-        .iter()
-        .filter(|id| {
-            !excluded_nodes.iter().any(|ex| ex == *id)
-                && document.nodes.iter().any(|n| &n.id == *id)
-        })
-        .map(String::as_str)
+    excluded: &[FrameMember],
+) -> Vec<FrameMember<'a>> {
+    let mut members: Vec<FrameMember<'a>> = frame_members(&group.nodes, &group.notes)
+        .filter(|member| !excluded.contains(member) && member.exists(document))
         .collect();
     members.sort_unstable();
     members.dedup();
     members
 }
 
-/// True when `child_idx` is nested inside `parent_idx`: every active member node of
+/// True when `child_idx` is nested inside `parent_idx`: every active member of
 /// `child` belongs to `parent`, and `parent` is strictly larger (or earlier on equal sets).
 /// This defines a strict acyclic partial order across `document.groups`.
 fn group_index_is_nested_in(
     child_idx: usize,
     parent_idx: usize,
     document: &GraphDocument,
-    excluded_nodes: &[String],
+    excluded: &[FrameMember],
 ) -> bool {
     if child_idx == parent_idx {
         return false;
     }
-    let child_members = group_active_members(&document.groups[child_idx], document, excluded_nodes);
+    let child_members = group_active_members(&document.groups[child_idx], document, excluded);
     if child_members.is_empty() {
         return false;
     }
-    let parent_members =
-        group_active_members(&document.groups[parent_idx], document, excluded_nodes);
+    let parent_members = group_active_members(&document.groups[parent_idx], document, excluded);
     if parent_members.len() < child_members.len() {
         return false;
     }
     if parent_members.len() == child_members.len() && child_idx < parent_idx {
         return false;
     }
-    child_members.iter().all(|id| parent_members.binary_search(id).is_ok())
+    child_members.iter().all(|member| parent_members.binary_search(member).is_ok())
 }
 
 fn group_nesting_depth(index: usize, document: &GraphDocument) -> usize {
@@ -6205,7 +6538,7 @@ pub fn groups_in_paint_order(document: &GraphDocument) -> Vec<&nodecraft_session
 fn group_world_bounds_without(
     group: &nodecraft_session::NodeGroup,
     document: &GraphDocument,
-    excluded_nodes: &[String],
+    excluded: &[FrameMember],
 ) -> [f32; 4] {
     let mut bounds: Option<[f32; 4]> = None;
     let union = |bounds: &mut Option<[f32; 4]>, b: [f32; 4]| {
@@ -6214,12 +6547,8 @@ fn group_world_bounds_without(
             None => b,
         });
     };
-    for member_id in &group.nodes {
-        if excluded_nodes.iter().any(|ex| ex == member_id) {
-            continue;
-        }
-        if let Some(node) = document.nodes.iter().find(|n| &n.id == member_id) {
-            let rect = node_bounds(node, Rect::ZERO, Vec2::ZERO, 1.0);
+    for member in group_active_members(group, document, excluded) {
+        if let Some(rect) = member.bounds(document) {
             union(&mut bounds, [rect.min.x, rect.min.y, rect.max.x, rect.max.y]);
         }
     }
@@ -6227,8 +6556,8 @@ fn group_world_bounds_without(
     // parent frames always clear child titles, edit buttons, and borders with their own padding.
     if let Some(parent_idx) = document.groups.iter().position(|g| g.id == group.id) {
         for (child_idx, child) in document.groups.iter().enumerate() {
-            if group_index_is_nested_in(child_idx, parent_idx, document, excluded_nodes) {
-                let child_bounds = group_world_bounds_without(child, document, excluded_nodes);
+            if group_index_is_nested_in(child_idx, parent_idx, document, excluded) {
+                let child_bounds = group_world_bounds_without(child, document, excluded);
                 union(&mut bounds, child_bounds);
             }
         }
@@ -6251,7 +6580,7 @@ fn group_world_bounds_without(
 }
 
 /// Compute a frame's target world-space `[min_x, min_y, max_x, max_y]`,
-/// encompassing all member nodes.
+/// encompassing all member nodes and notes.
 pub fn group_world_bounds(
     group: &nodecraft_session::NodeGroup,
     document: &GraphDocument,
@@ -6259,17 +6588,17 @@ pub fn group_world_bounds(
     group_world_bounds_without(group, document, &[])
 }
 
-/// Separate any overlapping non-nested top-level frames in `positions` using the
-/// shared `group_world_bounds` (which accounts for actual `node_bounds` widths of
-/// wide multi-port nodes, eye buttons, headers, and nested child frame padding).
-/// Guarantees at least `GROUP_GAP` world units of clearance between sibling frames.
+/// Finish a layout that `positions` planned for the nodes. Each frame's notes go
+/// where its nodes go, then overlapping non-nested top-level frames are separated
+/// using the shared `group_world_bounds` (which accounts for actual `node_bounds`
+/// widths of wide multi-port nodes, eye buttons, notes, headers, and nested child
+/// frame padding). Guarantees at least `GROUP_GAP` world units of clearance between
+/// sibling frames. Returns the new position of every note that has to move.
+#[must_use]
 pub fn separate_overlapping_frames(
     document: &GraphDocument,
     positions: &mut HashMap<String, (f64, f64)>,
-) {
-    if document.groups.len() < 2 {
-        return;
-    }
+) -> HashMap<String, (f64, f64)> {
     let mut working = document.clone();
     for node in &mut working.nodes {
         if let Some(&(x, y)) = positions.get(&node.id) {
@@ -6277,14 +6606,60 @@ pub fn separate_overlapping_frames(
             node.y = y;
         }
     }
+    carry_frame_notes(document, &mut working);
+    push_frames_apart(document, &mut working);
+    for node in &working.nodes {
+        positions.insert(node.id.clone(), (node.x, node.y));
+    }
+    let before_and_after = document.notes.iter().zip(&working.notes);
+    before_and_after
+        .filter(|(before, after)| (before.x, before.y) != (after.x, after.y))
+        .map(|(_, after)| (after.id.clone(), (after.x, after.y)))
+        .collect()
+}
+
+/// Move the notes of each frame in `working` along with the frame's nodes, which
+/// have moved there from where they are in `document`. A note keeps its distance
+/// to the nodes' left and top edges or, when it is past the right or bottom one,
+/// to that edge. So a note beside the nodes stays beside them however much room
+/// they now take.
+fn carry_frame_notes(document: &GraphDocument, working: &mut GraphDocument) {
+    let nodes_rect = |group: &nodecraft_session::NodeGroup, document: &GraphDocument| {
+        let cards = group.nodes.iter().filter_map(|id| FrameMember::Node(id).bounds(document));
+        cards.reduce(Rect::union)
+    };
+    let shift = |note: f32, before: egui::Rangef, after: egui::Rangef| {
+        if note >= before.max { after.max - before.max } else { after.min - before.min }
+    };
+    for (index, note) in document.notes.iter().enumerate() {
+        // The innermost of nested frames has the fewest nodes.
+        let nodes = document
+            .groups
+            .iter()
+            .filter(|group| group.notes.contains(&note.id))
+            .filter_map(|group| Some((group, nodes_rect(group, document)?)))
+            .min_by_key(|(group, _)| group.nodes.len());
+        if let Some((group, before)) = nodes
+            && let Some(after) = nodes_rect(group, working)
+        {
+            let card = notes::note_bounds(note);
+            let dx = shift(card.min.x, before.x_range(), after.x_range());
+            let dy = shift(card.min.y, before.y_range(), after.y_range());
+            working.notes[index].x += f64::from(dx);
+            working.notes[index].y += f64::from(dy);
+        }
+    }
+}
+
+fn push_frames_apart(document: &GraphDocument, working: &mut GraphDocument) {
     let top_level: Vec<usize> =
-        (0..working.groups.len()).filter(|&idx| group_nesting_depth(idx, &working) == 0).collect();
+        (0..working.groups.len()).filter(|&idx| group_nesting_depth(idx, working) == 0).collect();
     if top_level.len() < 2 {
         return;
     }
-    let member_sets: Vec<HashSet<&str>> = top_level
+    let member_sets: Vec<Vec<FrameMember>> = top_level
         .iter()
-        .map(|&idx| document.groups[idx].nodes.iter().map(String::as_str).collect())
+        .map(|&idx| group_active_members(&document.groups[idx], document, &[]))
         .collect();
 
     const MAX_PASSES: usize = 32;
@@ -6292,12 +6667,12 @@ pub fn separate_overlapping_frames(
         let mut moved = false;
         let bounds: Vec<[f32; 4]> = top_level
             .iter()
-            .map(|&idx| group_world_bounds(&working.groups[idx], &working))
+            .map(|&idx| group_world_bounds(&working.groups[idx], working))
             .collect();
         let mut deltas: Vec<[f64; 2]> = vec![[0.0, 0.0]; top_level.len()];
         for a_i in 0..top_level.len() {
             for b_i in (a_i + 1)..top_level.len() {
-                if !member_sets[a_i].is_disjoint(&member_sets[b_i]) {
+                if member_sets[a_i].iter().any(|m| member_sets[b_i].binary_search(m).is_ok()) {
                     continue;
                 }
                 let a = bounds[a_i];
@@ -6341,19 +6716,22 @@ pub fn separate_overlapping_frames(
                 continue;
             }
             let g_idx = top_level[slot];
-            let member_ids: HashSet<String> = working.groups[g_idx].nodes.iter().cloned().collect();
+            let members = &member_sets[slot];
             for node in &mut working.nodes {
-                if member_ids.contains(&node.id) {
+                if members.binary_search(&FrameMember::Node(&node.id)).is_ok() {
                     node.x += delta[0];
                     node.y += delta[1];
+                }
+            }
+            for note in &mut working.notes {
+                if members.binary_search(&FrameMember::Note(&note.id)).is_ok() {
+                    note.x += delta[0];
+                    note.y += delta[1];
                 }
             }
             working.groups[g_idx].x += delta[0];
             working.groups[g_idx].y += delta[1];
         }
-    }
-    for node in &working.nodes {
-        positions.insert(node.id.clone(), (node.x, node.y));
     }
 }
 
@@ -6363,9 +6741,8 @@ fn group_screen_rect_from_world(
     pan: Vec2,
     zoom: f32,
 ) -> (Rect, Rect) {
-    let min = canvas.min + pan + Vec2::new(world[0], world[1]) * zoom;
-    let max = canvas.min + pan + Vec2::new(world[2], world[3]) * zoom;
-    let outer = Rect::from_min_max(min, max);
+    let graph = Rect::from_min_max(Pos2::new(world[0], world[1]), Pos2::new(world[2], world[3]));
+    let outer = graph_to_screen(graph, canvas, pan, zoom);
     let header_h = (GROUP_HEADER_HEIGHT * zoom).min(outer.height());
     let header = Rect::from_min_max(outer.min, Pos2::new(outer.max.x, outer.min.y + header_h));
     (outer, header)
@@ -6384,9 +6761,21 @@ pub fn group_rect(
     group_screen_rect_from_world(world, canvas, pan, zoom)
 }
 
+/// Shared size (graph units) of header action buttons (frame edit, note toggle).
+pub(super) const HEADER_ACTION_BUTTON_SIZE: f32 = 36.0;
+/// Shared icon inset inside header action buttons (graph units).
+pub(super) const HEADER_ACTION_ICON_INSET: f32 = 6.0;
+
+/// Compute the painted icon rect inside a header action button so frame edit
+/// and note toggle icons always share one exact visual size.
+pub(super) fn header_action_icon_rect(button: Rect, zoom: f32) -> Rect {
+    let inset = (HEADER_ACTION_ICON_INSET * zoom).clamp(2.0, 12.0);
+    button.shrink(inset)
+}
+
 pub fn group_edit_button_rect(header: Rect, zoom: f32) -> Rect {
     let w = (38.0 * zoom).min(header.width() * 0.4);
-    let h = (36.0 * zoom).min((header.height() - 6.0 * zoom).max(12.0));
+    let h = (HEADER_ACTION_BUTTON_SIZE * zoom).min((header.height() - 6.0 * zoom).max(12.0));
     let margin = 12.0 * zoom;
     let right = header.max.x - margin;
     let cy = header.center().y;
@@ -6505,12 +6894,22 @@ fn parse_group_color(hex: &str) -> Color32 {
     Color32::from_rgb(59, 130, 246)
 }
 
+/// The canvas transform. Node cards, Frames and notes all reach the screen
+/// through this one function.
+fn graph_to_screen(graph: Rect, canvas: Rect, pan: Vec2, zoom: f32) -> Rect {
+    Rect::from_min_size(canvas.min + pan + graph.min.to_vec2() * zoom, graph.size() * zoom)
+}
+
+/// Inverse of [`graph_to_screen`] for a point.
+fn screen_to_graph(screen: Pos2, canvas: Rect, pan: Vec2, zoom: f32) -> Pos2 {
+    ((screen - canvas.min - pan) / zoom).to_pos2()
+}
+
 fn node_rect(node: &nodecraft_session::GraphNode, canvas: Rect, pan: Vec2, zoom: f32) -> Rect {
     // Must match graph_rect exactly: card geometry, hit boxes, icons and labels
     // all use this transform. A legacy 24-point offset for (0, 0) nodes shifted
     // only labels/icons and made them look off-centre.
-    let origin = canvas.min + pan + Vec2::new(node.x as f32, node.y as f32) * zoom;
-    Rect::from_min_size(origin, Vec2::new(node_width(node), NODE_HEIGHT) * zoom)
+    graph_to_screen(graph_rect(node), canvas, pan, zoom)
 }
 
 fn layout_menu_width(ui: &egui::Ui) -> f32 {
@@ -6529,14 +6928,26 @@ fn layout_menu_width(ui: &egui::Ui) -> f32 {
     28.0 + longest + 12.0 + 16.0
 }
 
+const LAYOUT_MENU_ROW_HEIGHT: f32 = 26.0;
+const LAYOUT_MENU_ROW_GAP: f32 = 2.0;
+const LAYOUT_MENU_PADDING: f32 = 8.0;
+
+fn layout_menu_height(row_count: usize) -> f32 {
+    let rows = row_count as f32;
+    let gaps = row_count.saturating_sub(1) as f32;
+    rows * LAYOUT_MENU_ROW_HEIGHT + gaps * LAYOUT_MENU_ROW_GAP + LAYOUT_MENU_PADDING * 2.0
+}
+
 fn layout_menu_row(
     ui: &mut egui::Ui,
     theme: &crate::theme::CanvasTheme,
     selected: bool,
     label: &str,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), LAYOUT_MENU_ROW_HEIGHT),
+        egui::Sense::click(),
+    );
     if response.hovered() || response.clicked() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -7348,6 +7759,7 @@ mod tests {
             let _occlusion = occlusion_map(
                 &visible,
                 &z_order,
+                &HashMap::new(),
                 Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0)),
                 Vec2::ZERO,
                 1.0,
@@ -7479,6 +7891,7 @@ mod tests {
             name: "Hub".into(),
             color: "#3b82f6".into(),
             nodes: vec!["a".into(), "b".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 200.0,
@@ -7533,7 +7946,8 @@ mod tests {
         doc.nodes.push(bottom);
 
         let frame = [0.0, 0.0, 220.0, 200.0];
-        let positions = vec![("top".into(), 20.0, 140.0), ("bottom".into(), 20.0, 260.0)];
+        let positions =
+            (vec![("top".into(), 20.0, 140.0), ("bottom".into(), 20.0, 260.0)], Vec::new());
         let sel_box = selection_world_bounds(&doc, &positions).expect("selection bounds");
         // Union box spans both nodes and touches the frame -> whole selection enters together.
         assert_eq!(rect_distance_outside_rect(sel_box, frame), 0.0);
@@ -7542,6 +7956,7 @@ mod tests {
             ("top".into(), 20.0, f64::from(frame[3] + GROUP_DETACH_DISTANCE + 2.0)),
             ("bottom".into(), 20.0, f64::from(frame[3] + GROUP_DETACH_DISTANCE + 122.0)),
         ];
+        let far_positions = (far_positions, Vec::new());
         let far_box = selection_world_bounds(&doc, &far_positions).expect("far bounds");
         assert!(rect_distance_outside_rect(far_box, frame) > GROUP_DETACH_DISTANCE);
     }
@@ -7563,6 +7978,7 @@ mod tests {
             name: "Group 5".into(),
             color: "#7c3aed".into(),
             nodes: vec!["a".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 200.0,
@@ -7573,6 +7989,7 @@ mod tests {
             name: "Sub Assembly".into(),
             color: "#2563eb".into(),
             nodes: vec!["a".into(), "b".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 200.0,
@@ -7583,6 +8000,7 @@ mod tests {
             name: "Spinner Cone".into(),
             color: "#475569".into(),
             nodes: vec!["a".into(), "b".into(), "c".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 200.0,
@@ -7636,6 +8054,7 @@ mod tests {
             name: "Hub & Bolt Flange".into(),
             color: "#3b82f6".into(),
             nodes: vec!["hub_bolts".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 200.0,
@@ -7646,6 +8065,7 @@ mod tests {
             name: "Main Impeller Blades".into(),
             color: "#0ea5e9".into(),
             nodes: vec!["blade_sweep".into()],
+            notes: Vec::new(),
             x: 0.0,
             y: 0.0,
             width: 200.0,
@@ -7659,7 +8079,8 @@ mod tests {
 
         let mut positions: HashMap<String, (f64, f64)> =
             doc.nodes.iter().map(|n| (n.id.clone(), (n.x, n.y))).collect();
-        separate_overlapping_frames(&doc, &mut positions);
+        let notes = separate_overlapping_frames(&doc, &mut positions);
+        assert!(notes.is_empty());
         for node in &mut doc.nodes {
             let (x, y) = positions[&node.id];
             node.x = x;
@@ -7676,6 +8097,8 @@ mod tests {
 
     #[test]
     fn card_labels_icons_and_hit_tests_share_one_transform() {
+        use notes::{NoteHit, lasso_notes, note_bounds, note_rect};
+
         let canvas = Rect::from_min_size(Pos2::new(17.0, 29.0), Vec2::new(640.0, 480.0));
         let pan = Vec2::new(3.5, -7.25);
         let zoom = 1.75;
@@ -7689,7 +8112,69 @@ mod tests {
             );
             assert_eq!(screen, expected, "transform mismatch at ({x}, {y})");
         }
+
+        let close = |a: Pos2, b: Pos2| (a - b).length() < 1e-2;
+        for zoom in [0.25, 0.6, 1.0, 1.75, 4.0] {
+            let editor = NodeEditor { pan, zoom, ..NodeEditor::default() };
+            for ((x, y), collapsed) in [
+                ((0.0, 0.0), false),
+                ((123.5, 45.25), false),
+                ((-40.0, 200.0), false),
+                ((123.5, 45.25), true),
+            ] {
+                let note = nodecraft_session::CanvasNote {
+                    x,
+                    y,
+                    collapsed,
+                    text: "some text".into(),
+                    ..nodecraft_session::CanvasNote::centred_at("note".into(), 0.0, 0.0)
+                };
+                let what = format!("({x}, {y}), zoom {zoom}, collapsed {collapsed}");
+                let graph = note_bounds(&note);
+                let card = note_rect(&note, canvas, pan, zoom);
+                let node = node_rect(&node_at(x, y), canvas, pan, zoom);
+                assert_eq!(card.min, node.min, "a note and a node share an origin: {what}");
+                let map = |point: Pos2| canvas.min + pan + point.to_vec2() * zoom;
+                assert!(close(card.max, map(graph.max)), "{what}");
+                let text = notes::text_origin(card, zoom);
+                assert!(close(text, map(graph.min + Vec2::splat(16.0))), "text: {what}");
+                for corner in [graph.min, graph.max, graph.center()] {
+                    let back = screen_to_graph(map(corner), canvas, pan, zoom);
+                    assert!(close(back, corner), "inverse: {what}");
+                }
+
+                let list = [note];
+                let hit = |point: Pos2| editor.note_at(&list, canvas, point).map(|(_, hit)| hit);
+                assert_eq!(hit(card.center()), Some(NoteHit::Body), "{what}");
+                // The hit zone ends a fixed distance outside the painted card.
+                let band = notes::resize_band(card);
+                for (side, out) in [
+                    (card.left_center(), Vec2::LEFT),
+                    (card.right_center(), Vec2::RIGHT),
+                    (card.center_top(), Vec2::UP),
+                    (card.center_bottom(), Vec2::DOWN),
+                ] {
+                    assert!(hit(side + out * (band - 0.05)).is_some(), "{what}, {out:?}");
+                    assert!(hit(side + out * (band + 0.05)).is_none(), "{what}, {out:?}");
+                }
+                for side in [card.left_center(), card.right_center()] {
+                    assert!(matches!(hit(side), Some(NoteHit::Edge(_))), "{what}");
+                }
+                for side in [card.center_top(), card.center_bottom()] {
+                    let edge = matches!(hit(side), Some(NoteHit::Edge(_)));
+                    assert_eq!(edge, !collapsed, "{what}");
+                }
+
+                let lasso = |rect: Rect| {
+                    lasso_notes(&list, canvas, pan, zoom, rect, &HashSet::new(), false).len()
+                };
+                let corner = Rect::from_min_size(map(graph.max), Vec2::splat(20.0));
+                assert_eq!(lasso(corner.translate(Vec2::splat(-1.0))), 1, "{what}");
+                assert_eq!(lasso(corner.translate(Vec2::splat(1.0))), 0, "{what}");
+            }
+        }
     }
+
     #[test]
     fn lasso_grows_and_additive_lasso_toggles_existing_selection() {
         let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
@@ -7896,6 +8381,28 @@ mod tests {
         });
         assert!(node_inputs(&generator).is_empty());
         assert_eq!(node_outputs(&generator).as_ref(), &["shape"]);
+    }
+
+    /// The canvas had its own output table, and nodes such as Measure and Clearance offered ports
+    /// there that the engine did not know, and the other way round.
+    #[test]
+    fn cards_offer_exactly_the_output_ports_of_the_contract() {
+        let mut checked = 0;
+        for row in nodecraft_node_contract::metadata_rows() {
+            let Some(ports) = nodecraft_node_contract::output_ports(row.node_type) else {
+                continue;
+            };
+            let mut node = node_at(0.0, 0.0);
+            node.node_type = row.node_type.into();
+            assert_eq!(node_outputs(&node).as_ref(), ports, "{}", row.node_type);
+            for port in ports {
+                let kind = nodecraft_node_contract::output_port_kind(row.node_type, port);
+                let geometry = kind == Some(nodecraft_node_contract::OutputPortKind::Geometry);
+                assert_eq!(outlet_is_data(&node, port), !geometry, "{}.{port}", row.node_type);
+            }
+            checked += 1;
+        }
+        assert!(checked > 80, "only {checked} nodes checked");
     }
 
     #[test]
@@ -8295,6 +8802,7 @@ mod tests {
                 connections: Vec::new(),
                 interface: GraphInterface::default(),
                 groups: Vec::new(),
+                notes: Vec::new(),
             },
             definitions: Vec::new(),
             ingested_sources: Vec::new(),
@@ -8601,6 +9109,7 @@ mod tests {
             ("keyframe", "liststep"),
             ("sceneTransform", "translate"),
             ("animjoint", "joint"),
+            ("note", "group"),
         ];
         let fallback = icon_bytes_by_name("__missing__");
         for (new_node, old_node) in pairs {
@@ -8661,6 +9170,29 @@ mod tests {
         assert!(xs.last().is_some_and(|x| *x < rect.max.x));
     }
 
+    /// An input without a port cannot be wired by hand, and a wire that a document has there is
+    /// drawn into another port.
+    #[test]
+    fn every_input_of_the_contract_has_a_port() {
+        for row in nodecraft_node_contract::metadata_rows() {
+            let Some(descriptor) = nodecraft_node_contract::descriptor(row.node_type) else {
+                continue;
+            };
+            let values = match row.node_type {
+                // Its ports are those of the graph it is in.
+                "groupoutput" => continue,
+                // It shows the inputs of its mode; this one has them all.
+                "axis" => serde_json::json!({"mode": "two-planes"}),
+                _ => serde_json::json!({}),
+            };
+            let node = node_of(row.node_type, values);
+            let ports = node_inputs(&node);
+            for input in descriptor.inputs {
+                assert!(ports.contains(&input.name), "{}: no {} port", row.node_type, input.name);
+            }
+        }
+    }
+
     #[test]
     fn contract_driven_node_inputs_expose_geometry_ports_and_numeric_fields() {
         let offsetfaces = node_of("offsetfaces", serde_json::json!({}));
@@ -8672,7 +9204,7 @@ mod tests {
         assert_eq!(node_inputs(&shell).as_ref(), &["shape", "thickness"]);
 
         let loft = node_of("loft", serde_json::json!({}));
-        assert_eq!(node_inputs(&loft).as_ref(), &["bottom", "top", "ruled"]);
+        assert_eq!(node_inputs(&loft).as_ref(), &["bottom", "top", "sections", "rails", "ruled"]);
 
         let cylinder = node_of("solid", serde_json::json!({"primitiveType": "cylinder"}));
         assert_eq!(node_inputs(&cylinder).as_ref(), &["frame", "radius", "height", "pos"]);
@@ -8696,6 +9228,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn layout_menu_height_matches_mode_count() {
+        let count = LayoutMode::ALL.len();
+        let expected = count as f32 * LAYOUT_MENU_ROW_HEIGHT
+            + count.saturating_sub(1) as f32 * LAYOUT_MENU_ROW_GAP
+            + LAYOUT_MENU_PADDING * 2.0;
+        assert_eq!(layout_menu_height(count), expected);
+        assert_eq!(layout_menu_height(2), 70.0);
+    }
+
+    #[test]
+    fn lasso_selection_does_not_activate_port_tags() {
+        let mut editor = NodeEditor::default();
+        assert!(editor.allow_idle_port_hover(false));
+        editor.lasso = Some((Pos2::new(10.0, 10.0), Pos2::new(120.0, 120.0)));
+        assert!(
+            !editor.allow_idle_port_hover(false),
+            "port tags must not activate while lasso selecting"
+        );
+        editor.lasso = None;
+        assert!(editor.allow_idle_port_hover(false));
+    }
+
+    /// Every node names its ports the same way, only while one is hovered: Loft once wrote
+    /// its own over the wires all the time.
+    #[test]
+    fn no_node_writes_its_port_names_until_one_is_hovered() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        for row in nodecraft_node_contract::metadata_rows() {
+            let node = node_of(row.node_type, serde_json::json!({}));
+            let mut names: Vec<String> = node_inputs(&node).iter().map(|n| (*n).into()).collect();
+            names.extend(node_outputs(&node).iter().map(|n| (*n).into()));
+            let title = node_title(&node.node_type).to_uppercase();
+            let mut doc = GraphDocument::new("ports");
+            doc.nodes.push(nodecraft_session::GraphNode { x: 300.0, y: 300.0, ..node });
+            let mut editor = NodeEditor::default();
+            let ctx = egui::Context::default();
+            let mut texts = Vec::new();
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let (nodes, wires) = (HashSet::new(), HashSet::new());
+                    editor.show(ui.ctx(), screen, &doc, &nodes, &wires, None, None);
+                });
+                out.textures_delta.clear();
+                texts = Vec::new();
+                for clipped in &out.shapes {
+                    if let egui::Shape::Text(text) = &clipped.shape {
+                        texts.push(text.galley.text().to_owned());
+                    }
+                }
+            }
+            assert!(texts.contains(&title), "{}: the card is not drawn", row.node_type);
+            for name in names {
+                assert!(!texts.contains(&name), "{}: {name} is written", row.node_type);
+            }
+        }
+    }
+
     /// Pin the card metadata map before it moves into the contract table. The
     /// expected values are the ones this file produced before the move, so the
     /// same assertions prove the move behaviour-unchanged.
@@ -8706,7 +9297,6 @@ mod tests {
             ("spline", serde_json::json!({}), "spline", "Spline"),
             ("extrude", serde_json::json!({}), "extrude", "Extrude"),
             ("loft", serde_json::json!({}), "loft", "Loft"),
-            ("surfaceloft", serde_json::json!({}), "surfaceloft", "Surface Loft"),
             ("chamfer", serde_json::json!({}), "chamfer", "Chamfer"),
             ("fillet", serde_json::json!({}), "fillet", "Fillet"),
             ("look", serde_json::json!({}), "look", "Look"),
@@ -9144,8 +9734,10 @@ mod tests {
         let start_pointer = Pos2::new(panel.min.x + 240.0, panel.min.y + 200.0);
         let dock_pointer = dock_blocker.center();
         editor.node_drag = Some(NodeDrag {
-            primary: "n1".to_owned(),
+            primary: Some("n1".to_owned()),
             ids: vec!["n1".to_owned()],
+            notes: Vec::new(),
+            gesture: 1,
             last_pointer: start_pointer,
             shake: ShakeDetector::default(),
         });
@@ -9184,7 +9776,7 @@ mod tests {
             "dragging over the left tool dock should still trigger edge autoscroll (canvas={canvas:?})"
         );
         let moved = emitted.iter().find_map(|action| match action {
-            NodeEditorAction::MoveNodes { positions } => Some(positions.clone()),
+            NodeEditorAction::MoveNodes { positions, .. } => Some(positions.clone()),
             _ => None,
         });
         assert!(

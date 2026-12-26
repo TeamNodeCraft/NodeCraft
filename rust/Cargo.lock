@@ -225,6 +225,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "approx"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1555,6 +1564,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "downcast-rs"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
+
+[[package]]
 name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1721,6 +1736,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52c8d4141cf0f60fb2f7aefaf352d3ffa5171ef0ab09731c64391801e95e48f1"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "ena"
+version = "0.14.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eabffdaee24bd1bf95c5ef7cec31260444317e72ea56c4c91750e8b7ee58d5f1"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -2186,6 +2210,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "556f6b2ea90b8d15a74e0e7bb41671c9bdf38cd9f78c284d750b9ce58a2b5be7"
+
+[[package]]
+name = "glam"
+version = "0.32.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f70749695b063ecbf6b62949ccccde2e733ec3ecbbd71d467dca4e5c6c97cca0"
+
+[[package]]
+name = "glam"
+version = "0.33.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37bfe73dc8ec21f54d181e5a60554327ec3f1c600c455a75ccbfc65d2106a6c4"
+dependencies = [
+ "approx",
+ "libm",
+]
+
+[[package]]
+name = "glamx"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d74079318e3a077bd3d15faa90fde24fa37bb9f157f92f853e6019a15fd413"
+dependencies = [
+ "approx",
+ "glam 0.33.12",
+ "nalgebra",
+ "num-traits",
+ "simba",
+]
+
+[[package]]
 name = "glifo"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2353,6 +2412,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2370,6 +2438,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "foldhash",
+]
+
+[[package]]
+name = "heapless"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bfb9eb618601c89945a70e254898da93b13be0388091d42117462b265bb3fad"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -2392,6 +2470,48 @@ checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
 ]
+
+[[package]]
+name = "i_float"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "813145bb0ad5b60f55cbbf3c74cdceda1c0a9d253b35c4cc36ae0df7887cb78f"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "i_key_sort"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d73d122b937fca067feb0ad74f62388920272b27c356d4df2d0cfdd59e044cf0"
+
+[[package]]
+name = "i_overlay"
+version = "4.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dd314b4668e2b3a12508f2e125558c82a6c0a8636fa5107a900f79ce414e450"
+dependencies = [
+ "i_float",
+ "i_key_sort",
+ "i_shape",
+ "i_tree",
+]
+
+[[package]]
+name = "i_shape"
+version = "1.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfa9eac533d7509a8ab87672b60ac610c17240f9ea4851d26227689fdfe349c8"
+dependencies = [
+ "i_float",
+]
+
+[[package]]
+name = "i_tree"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4804bdc1dc124eb7e1aa9e144ecc04096bcf787a10a15fa44af682b51f0f6cce"
 
 [[package]]
 name = "icu_collections"
@@ -2551,6 +2671,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -2957,6 +3079,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "matrixmultiply"
+version = "0.3.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f607c237553f086e7043417a51df26b2eb899d3caff94e6a67592ff992fedc7"
+dependencies = [
+ "autocfg",
+ "rawpointer",
+]
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3104,6 +3236,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nalgebra"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adc43a60c217b0c6ff46e47f26911015ad8d2e5a8be1af668c67e370d99a4346"
+dependencies = [
+ "approx",
+ "glam 0.30.10",
+ "glam 0.31.1",
+ "glam 0.32.1",
+ "glam 0.33.12",
+ "matrixmultiply",
+ "nalgebra-macros",
+ "num-complex",
+ "num-rational",
+ "num-traits",
+ "simba",
+ "typenum",
+]
+
+[[package]]
+name = "nalgebra-macros"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "973e7178a678cfd059ccec50887658d482ce16b0aa9da3888ddeab5cd5eb4889"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3180,13 +3343,14 @@ dependencies = [
  "egui-wgpu",
  "egui_extras",
  "egui_plot",
- "glam",
+ "glam 0.30.10",
  "glyphon",
  "image",
  "lyon",
  "mimalloc",
  "nodecraft-color-picker",
  "nodecraft-crash",
+ "nodecraft-data",
  "nodecraft-display",
  "nodecraft-dock",
  "nodecraft-engine",
@@ -3198,7 +3362,10 @@ dependencies = [
  "nodecraft-mesh",
  "nodecraft-node-canvas",
  "nodecraft-node-contract",
+ "nodecraft-optics",
+ "nodecraft-physics",
  "nodecraft-protocol",
+ "nodecraft-script",
  "nodecraft-script-editor",
  "nodecraft-search",
  "nodecraft-session",
@@ -3227,6 +3394,7 @@ dependencies = [
  "nodecraft-layers",
  "nodecraft-protocol",
  "nodecraft-session",
+ "nodecraft-verify",
  "serde_json",
 ]
 
@@ -3297,6 +3465,7 @@ version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "i_overlay",
  "nodecraft-data",
  "nodecraft-display",
  "nodecraft-drawing",
@@ -3308,6 +3477,7 @@ dependencies = [
  "nodecraft-layers",
  "nodecraft-mesh",
  "nodecraft-node-contract",
+ "nodecraft-optics",
  "nodecraft-protocol",
  "nodecraft-script",
  "nodecraft-sketch",
@@ -3449,6 +3619,7 @@ dependencies = [
  "nodecraft-crash",
  "nodecraft-node-contract",
  "nodecraft-session",
+ "pulldown-cmark",
  "serde_json",
  "wgpu",
 ]
@@ -3463,10 +3634,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodecraft-optics"
+version = "0.0.1"
+dependencies = [
+ "bytemuck",
+ "rayon",
+ "serde",
+ "wgpu",
+]
+
+[[package]]
 name = "nodecraft-partdown"
 version = "0.0.1"
 dependencies = [
  "nodecraft-node-contract",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nodecraft-physics"
+version = "0.0.1"
+dependencies = [
+ "nodecraft-protocol",
+ "rapier3d-f64",
+ "rayon",
  "serde",
  "serde_json",
 ]
@@ -3535,6 +3727,7 @@ dependencies = [
 name = "nodecraft-sketch"
 version = "0.0.1"
 dependencies = [
+ "nodecraft-kernel-profile",
  "scx-num",
  "scx-planar",
  "scx-profile",
@@ -3594,6 +3787,19 @@ dependencies = [
  "scx-p21",
  "scx-step",
  "scx-surface",
+]
+
+[[package]]
+name = "nodecraft-verify"
+version = "0.0.1"
+dependencies = [
+ "nodecraft-layers",
+ "nodecraft-physics",
+ "nodecraft-protocol",
+ "nodecraft-solidcore",
+ "rapier3d-f64",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3708,6 +3914,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "num-derive"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -4225,6 +4442,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "parry3d-f64"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffb9e04261f1783d8f66f36767b2b73132a63c9b30b12a5ed47e1faa240f7591"
+dependencies = [
+ "approx",
+ "arrayvec",
+ "bitflags 2.13.2",
+ "downcast-rs 2.0.2",
+ "either",
+ "ena",
+ "foldhash",
+ "glamx",
+ "hashbrown 0.17.1",
+ "indexmap",
+ "log",
+ "num-derive 0.5.1",
+ "num-traits",
+ "ordered-float",
+ "rstar",
+ "simba",
+ "slab",
+ "smallvec",
+ "spade",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4535,6 +4780,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pulp"
 version = "0.22.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4665,6 +4921,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
+name = "rapier3d-f64"
+version = "0.36.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4588855e9c5451702147b5c6ddff4d93887f1e59c9504b6ac3571818f6ec3d2"
+dependencies = [
+ "approx",
+ "arrayvec",
+ "bitflags 2.13.2",
+ "glamx",
+ "log",
+ "nalgebra",
+ "num-traits",
+ "parry3d-f64",
+ "profiling",
+ "serde",
+ "simba",
+ "static_assertions",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rav1e"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4687,7 +4964,7 @@ dependencies = [
  "maybe-rayon",
  "new_debug_unreachable",
  "noop_proc_macro",
- "num-derive",
+ "num-derive 0.4.2",
  "num-traits",
  "paste",
  "profiling",
@@ -4740,6 +5017,12 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
 ]
+
+[[package]]
+name = "rawpointer"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 
 [[package]]
 name = "rayon"
@@ -4963,6 +5246,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rstar"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90e7279515baf3838062fa9c495a408bc2f3abbf9cd2ac8c2d4108b90fa29b89"
+dependencies = [
+ "heapless",
+ "num-traits",
+ "smallvec",
+]
+
+[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5061,7 +5355,7 @@ dependencies = [
 [[package]]
 name = "scx-algo"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
 ]
@@ -5069,7 +5363,7 @@ dependencies = [
 [[package]]
 name = "scx-blend"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -5093,7 +5387,7 @@ dependencies = [
 [[package]]
 name = "scx-bodyq"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -5111,7 +5405,7 @@ dependencies = [
 [[package]]
 name = "scx-boolean"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -5130,7 +5424,7 @@ dependencies = [
 [[package]]
 name = "scx-brep"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-curve",
  "scx-num",
@@ -5142,7 +5436,7 @@ dependencies = [
 [[package]]
 name = "scx-cadir"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-brep",
  "scx-cadir-model",
@@ -5160,12 +5454,12 @@ dependencies = [
 [[package]]
 name = "scx-cadir-model"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 
 [[package]]
 name = "scx-check"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-bodyq",
  "scx-brep",
@@ -5182,7 +5476,7 @@ dependencies = [
 [[package]]
 name = "scx-curve"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -5192,7 +5486,7 @@ dependencies = [
 [[package]]
 name = "scx-deform"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -5206,7 +5500,7 @@ dependencies = [
 [[package]]
 name = "scx-dxf"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
  "scx-nurbs",
@@ -5216,7 +5510,7 @@ dependencies = [
 [[package]]
 name = "scx-fabrication"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -5233,7 +5527,7 @@ dependencies = [
 [[package]]
 name = "scx-forms"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-curve",
  "scx-forms-model",
@@ -5246,7 +5540,7 @@ dependencies = [
 [[package]]
 name = "scx-forms-model"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
 ]
@@ -5254,7 +5548,7 @@ dependencies = [
 [[package]]
 name = "scx-gears"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-bodyq",
  "scx-num",
@@ -5266,7 +5560,7 @@ dependencies = [
 [[package]]
 name = "scx-gears-scx"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -5283,7 +5577,7 @@ dependencies = [
 [[package]]
 name = "scx-hlr"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -5300,7 +5594,7 @@ dependencies = [
 [[package]]
 name = "scx-iges"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-brep",
  "scx-num",
@@ -5311,7 +5605,7 @@ dependencies = [
 [[package]]
 name = "scx-import-sc"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -5325,7 +5619,7 @@ dependencies = [
 [[package]]
 name = "scx-interchange"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -5334,12 +5628,13 @@ dependencies = [
 [[package]]
 name = "scx-local"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
  "scx-boolean",
  "scx-brep",
+ "scx-check",
  "scx-curve",
  "scx-make",
  "scx-num",
@@ -5354,12 +5649,13 @@ dependencies = [
 [[package]]
 name = "scx-make"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
  "scx-boolean",
  "scx-brep",
+ "scx-check",
  "scx-curve",
  "scx-forms",
  "scx-hlr",
@@ -5374,7 +5670,7 @@ dependencies = [
 [[package]]
 name = "scx-mass"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -5388,7 +5684,7 @@ dependencies = [
 [[package]]
 name = "scx-mesh"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-boolean",
@@ -5405,12 +5701,12 @@ dependencies = [
 [[package]]
 name = "scx-num"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 
 [[package]]
 name = "scx-nurbs"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
 ]
@@ -5418,7 +5714,7 @@ dependencies = [
 [[package]]
 name = "scx-nurbs-surface"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -5428,7 +5724,7 @@ dependencies = [
 [[package]]
 name = "scx-offset"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-blend",
@@ -5452,7 +5748,7 @@ dependencies = [
 [[package]]
 name = "scx-p21"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
 ]
@@ -5460,7 +5756,7 @@ dependencies = [
 [[package]]
 name = "scx-paths"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -5473,6 +5769,7 @@ dependencies = [
  "scx-nurbs",
  "scx-nurbs-surface",
  "scx-planar",
+ "scx-profile",
  "scx-stitch",
  "scx-surface",
 ]
@@ -5480,7 +5777,7 @@ dependencies = [
 [[package]]
 name = "scx-planar"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-curve",
@@ -5493,7 +5790,7 @@ dependencies = [
 [[package]]
 name = "scx-prismatic"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -5510,7 +5807,7 @@ dependencies = [
 [[package]]
 name = "scx-profile"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
 ]
@@ -5518,7 +5815,7 @@ dependencies = [
 [[package]]
 name = "scx-record"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-brep",
  "scx-curve",
@@ -5531,7 +5828,7 @@ dependencies = [
 [[package]]
 name = "scx-repair"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -5549,7 +5846,7 @@ dependencies = [
 [[package]]
 name = "scx-sheetmetal"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -5567,7 +5864,7 @@ dependencies = [
 [[package]]
 name = "scx-sketch"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
  "scx-planar",
@@ -5576,7 +5873,7 @@ dependencies = [
 [[package]]
 name = "scx-ssi"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-curve",
@@ -5589,7 +5886,7 @@ dependencies = [
 [[package]]
 name = "scx-step"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-brep",
  "scx-check",
@@ -5609,11 +5906,12 @@ dependencies = [
 [[package]]
 name = "scx-stitch"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
  "scx-brep",
+ "scx-check",
  "scx-curve",
  "scx-mass",
  "scx-num",
@@ -5624,7 +5922,7 @@ dependencies = [
 [[package]]
 name = "scx-surface"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-curve",
@@ -5636,7 +5934,7 @@ dependencies = [
 [[package]]
 name = "scx-surfacing"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-bodyq",
  "scx-boolean",
@@ -5657,7 +5955,7 @@ dependencies = [
 [[package]]
 name = "scx-taper"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-boolean",
  "scx-brep",
@@ -5674,7 +5972,7 @@ dependencies = [
 [[package]]
 name = "scx-teeth"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-num",
@@ -5685,7 +5983,7 @@ dependencies = [
 [[package]]
 name = "scx-tess"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-brep",
@@ -5701,7 +5999,7 @@ dependencies = [
 [[package]]
 name = "scx-tess-model"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-interchange",
  "scx-num",
@@ -5713,7 +6011,7 @@ dependencies = [
 [[package]]
 name = "scx-threads"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-num",
 ]
@@ -5721,7 +6019,7 @@ dependencies = [
 [[package]]
 name = "scx-weld"
 version = "0.1.0"
-source = "git+https://github.com/tangency-labs/scx?rev=3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f#3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f"
+source = "git+https://github.com/tangency-labs/scx?rev=9ca028b8aabc5ebabf27f25571c3355158eb73fc#9ca028b8aabc5ebabf27f25571c3355158eb73fc"
 dependencies = [
  "scx-algo",
  "scx-bodyq",
@@ -5856,6 +6154,19 @@ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
  "errno",
  "libc",
+]
+
+[[package]]
+name = "simba"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1a7200d82ff1c7b4235efd12f11e2537a402c91cf83a5cb97ce80eef787fde7"
+dependencies = [
+ "approx",
+ "libm",
+ "num-complex",
+ "num-traits",
+ "wide",
 ]
 
 [[package]]
@@ -6813,7 +7124,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
- "downcast-rs",
+ "downcast-rs 1.2.1",
  "rustix 1.1.6",
  "scoped-tls",
  "smallvec",
@@ -7176,6 +7487,15 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "wide"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

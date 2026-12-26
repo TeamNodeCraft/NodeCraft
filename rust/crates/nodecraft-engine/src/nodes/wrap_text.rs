@@ -643,7 +643,13 @@ impl BuiltinNode for WrapSurfaceNode {
                         output,
                     })
                     .collect();
-                Ok(Part { bodies: Vec::new(), sketches, datums: Vec::new() })
+                Ok(Part {
+                    bodies: Vec::new(),
+                    sketches,
+                    datums: Vec::new(),
+                    physics: None,
+                    optics: None,
+                })
             }
             "emboss" | "deboss" => {
                 let is_emboss = mode == "emboss";
@@ -664,11 +670,15 @@ impl BuiltinNode for WrapSurfaceNode {
                         scx_boolean::boolean(result_brep.inner(), feature_brep.inner(), op, cx)
                     })
                     .map_err(|error| format!("Wrap Surface {mode} boolean failed: {error}"))?;
-                    result_brep = Brep::new(done.body);
+                    result_brep =
+                        result_brep.carry_changes(done.body, &done.changes, &[&feature_brep]);
                 }
 
                 let mut out_bodies = Vec::with_capacity(bodies.len());
-                out_bodies.push(SolidBody::new(result_brep));
+                out_bodies.push(super::feature::in_part_colour(
+                    &SolidBody::new(result_brep),
+                    &bodies[..1],
+                )?);
                 for extra in &bodies[1..] {
                     out_bodies.push(extra.clone());
                 }
@@ -1287,6 +1297,32 @@ mod tests {
         assert!(ctx.published.is_some());
         assert_eq!(sketch_part.sketches.len(), 1);
         assert!(!sketch_part.sketches[0].output.sketch.curves.is_empty());
+    }
+
+    #[test]
+    fn wrap_surface_keeps_the_parts_colour() {
+        let red = [1.0, 0.0, 0.0];
+        let plain = cylinder_part(15.0, 30.0);
+        let painted = Part::from_brep(plain.bodies[0].body.brep().with_uniform_color(red));
+        for mode in ["emboss", "deboss"] {
+            for (part, colour) in [(&painted, Some(red)), (&plain, None)] {
+                let mut ctx = TestWrapTextEval {
+                    plane: None,
+                    shape: Some(Arc::new(part.clone())),
+                    profile: Some(Arc::new(rect_sketch(4.0, 6.0))),
+                    published: None,
+                };
+                let values = serde_json::json!({ "mode": mode, "depth": 1.5 });
+                let wrapped = WrapSurfaceNode
+                    .evaluate(NodeView::new("w", "wrap_surface", &values, false), &mut ctx)
+                    .expect("wrap");
+                let brep = wrapped.bodies[0].body.brep();
+                assert!(brep.faces().count() > 3, "{mode} changed nothing");
+                for face in brep.faces() {
+                    assert_eq!(brep.face_colors().get(&face.id()).copied(), colour, "{mode}");
+                }
+            }
+        }
     }
 
     #[test]

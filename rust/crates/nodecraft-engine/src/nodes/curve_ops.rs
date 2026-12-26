@@ -13,18 +13,17 @@ use std::sync::Arc;
 
 use nodecraft_solidcore::SolidBody;
 use nodecraft_solidcore::scx_brep::{EdgeShape, Face};
-use nodecraft_solidcore::scx_curve::Curve;
+use nodecraft_solidcore::scx_num::frame::Frame;
 use nodecraft_solidcore::scx_num::vector2d::Point2;
-use nodecraft_solidcore::scx_surface::Surface;
+use nodecraft_solidcore::scx_num::vector3d::{Point3, Vec3};
+use nodecraft_solidcore::scx_surface::{Plane, Surface};
+use scx_profile::Loop2;
 
 use super::{BuiltinNode, NodeView, OutputKind, PartEval};
+use crate::exact_curves::{CurveChain, CurveSpan, chains, frame_matrix, touching};
 use crate::{Part, RequestIndex, SketchInstance, SketchOutput};
 
-const TESS_TOLERANCE: f64 = 0.25;
-const STITCH_TOL: f64 = 1.0e-3;
 const DEDUP_EPS: f64 = 1.0e-7;
-const PLANE_EPS: f64 = 1.0e-9;
-const CURVE_EDGE_SAMPLES: usize = 32;
 const ISO_SAMPLES: usize = 48;
 const MIN_BLEND_SAMPLES: usize = 4;
 const MAX_BLEND_SAMPLES: usize = 256;
@@ -72,7 +71,28 @@ fn part_from_curves(
 ) -> Part {
     let outputs: Vec<Arc<SketchOutput>> =
         curves.into_iter().map(|pts| Arc::new(SketchOutput::from_spline_3d(pts, None))).collect();
+    part_from_outputs(node, ctx, outputs)
+}
 
+/// A Part holding each of `chains`, which are not none, as one sketch of its exact curves.
+fn part_from_chains(
+    node: NodeView<'_>,
+    ctx: &mut dyn PartEval,
+    chains: Vec<CurveChain>,
+) -> Result<Part, String> {
+    let outputs = chains
+        .iter()
+        .map(|chain| SketchOutput::from_chain(chain).map(Arc::new))
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(part_from_outputs(node, ctx, outputs))
+}
+
+/// A Part of `outputs`, the first published as this node's curve.
+fn part_from_outputs(
+    node: NodeView<'_>,
+    ctx: &mut dyn PartEval,
+    outputs: Vec<Arc<SketchOutput>>,
+) -> Part {
     ctx.publish_sketch(node, outputs[0].clone());
 
     if outputs.len() == 1 {
@@ -89,7 +109,7 @@ fn part_from_curves(
         })
         .collect();
 
-    Part { bodies: Vec::new(), sketches, datums: Vec::new() }
+    Part { bodies: Vec::new(), sketches, datums: Vec::new(), physics: None, optics: None }
 }
 
 // ---------------------------------------------------------------------------
@@ -108,44 +128,32 @@ impl BuiltinNode for IntersectionCurveNode {
         let Some(part_b) = ctx.input_part(&["b"])? else {
             return Err("Intersection Curve requires body/surface input `b`.".into());
         };
+        let plane_a = datum_plane(&part_a);
+        let plane_b = datum_plane(&part_b);
         let bodies_a = part_a.realized_bodies()?;
         let bodies_b = part_b.realized_bodies()?;
-        if bodies_a.is_empty() {
-            return Err("Intersection Curve input `a` contains no solid or surface bodies.".into());
-        }
-        if bodies_b.is_empty() {
-            return Err("Intersection Curve input `b` contains no solid or surface bodies.".into());
-        }
-
-        let tris_a = tessellate_bodies(&bodies_a, "Intersection Curve (`a`)")?;
-        let tris_b = tessellate_bodies(&bodies_b, "Intersection Curve (`b`)")?;
-
-        let mut segments: Vec<([f64; 3], [f64; 3])> = Vec::new();
-        for ta in &tris_a {
-            for tb in &tris_b {
-                if !aabb_overlap(ta.min, ta.max, tb.min, tb.max) {
-                    continue;
-                }
-                if let Some((p0, p1)) = tri_tri_intersect(ta.verts, tb.verts) {
-                    if dist3(p0, p1) > DEDUP_EPS {
-                        segments.push((p0, p1));
-                    }
-                }
+        match (bodies_a.is_empty(), bodies_b.is_empty()) {
+            (false, false) => {
+                let chains = intersect_bodies(&bodies_a, &bodies_b)?;
+                part_from_chains(node, ctx, chains)
+            }
+            (false, true) => {
+                let plane = plane_b.ok_or(
+                    "Intersection Curve input `b` contains no solid or surface bodies and no datum plane.",
+                )?;
+                cut_by_plane(node, ctx, &bodies_a, &plane)
+            }
+            (true, false) => {
+                let plane = plane_a.ok_or(
+                    "Intersection Curve input `a` contains no solid or surface bodies and no datum plane.",
+                )?;
+                cut_by_plane(node, ctx, &bodies_b, &plane)
+            }
+            (true, true) => {
+                Err("Intersection Curve needs bodies in `a` and `b`, or a body and a datum plane."
+                    .into())
             }
         }
-
-        if segments.is_empty() {
-            return Err("Intersection Curve: bodies `a` and `b` do not intersect.".into());
-        }
-
-        let polylines = stitch_segments(segments, STITCH_TOL);
-        if polylines.is_empty() {
-            return Err(
-                "Intersection Curve: intersection segments did not form a valid 3D curve.".into()
-            );
-        }
-
-        Ok(part_from_curves(node, ctx, polylines))
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -169,227 +177,122 @@ impl BuiltinNode for IntersectionCurveNode {
     }
 }
 
-struct TriWithAabb {
-    verts: [[f64; 3]; 3],
-    min: [f64; 3],
-    max: [f64; 3],
+/// The exact curves where two sets of bodies meet. Each pair goes through the kernel's own
+/// intersection, which answers a wire of the meeting curves; every edge's exact curve is read
+/// from it and the edges are chained end to end. Nothing is sampled. A pair the kernel refuses
+/// gives its reason.
+fn intersect_bodies(
+    bodies_a: &[SolidBody],
+    bodies_b: &[SolidBody],
+) -> Result<Vec<CurveChain>, String> {
+    let mut spans = Vec::new();
+    for body_a in bodies_a {
+        for body_b in bodies_b {
+            let done = nodecraft_solidcore::with_cx(|cx| {
+                scx_boolean::intersect(body_a.brep().inner(), body_b.brep().inner(), cx)
+            })
+            .map_err(|error| format!("Intersection Curve: {error}"))?;
+            spans.extend(wire_spans(done.body));
+        }
+    }
+    if spans.is_empty() {
+        return Err("Intersection Curve: bodies `a` and `b` do not intersect.".into());
+    }
+    Ok(longest_first(chains(spans, touching())))
 }
 
-fn tessellate_bodies(bodies: &[SolidBody], label: &str) -> Result<Vec<TriWithAabb>, String> {
-    let mut tris = Vec::new();
+/// The curves of an intersection have no order of their own: the longest comes first, so a node
+/// that takes one curve takes the main one.
+fn longest_first(mut chains: Vec<CurveChain>) -> Vec<CurveChain> {
+    chains
+        .sort_by(|a, b| polyline_length(&b.polyline()).total_cmp(&polyline_length(&a.polyline())));
+    chains
+}
+
+/// The datum plane a Part carries, if any.
+fn datum_plane(part: &Part) -> Option<nodecraft_exact::DatumPlane> {
+    part.datums.iter().find_map(|datum| match datum {
+        nodecraft_exact::Datum::Plane(plane) => Some(*plane),
+        nodecraft_exact::Datum::Axis(_) => None,
+    })
+}
+
+/// The frame of a datum plane: its origin, its normal and its x direction.
+fn plane_frame(plane: &nodecraft_exact::DatumPlane) -> Result<Frame, String> {
+    let point = Point3::new(plane.origin[0], plane.origin[1], plane.origin[2]);
+    let normal = Vec3::new(plane.normal[0], plane.normal[1], plane.normal[2]);
+    let x = Vec3::new(plane.x[0], plane.x[1], plane.x[2]);
+    Frame::new(point, normal, x)
+        .ok_or_else(|| "Intersection Curve: the datum plane has no usable frame.".to_owned())
+}
+
+/// What a plane cuts from `bodies`. Each solid it cuts gives one sketch of the outlines and holes
+/// of its section, drawn in the plane's frame so Extrude takes it. Sheets give the wire where the
+/// plane meets them, as exact curves.
+fn cut_by_plane(
+    node: NodeView<'_>,
+    ctx: &mut dyn PartEval,
+    bodies: &[SolidBody],
+    plane: &nodecraft_exact::DatumPlane,
+) -> Result<Part, String> {
+    let frame = plane_frame(plane)?;
+    let solids = bodies.iter().filter(|body| body.brep().is_solid()).count();
+    if solids == bodies.len() {
+        let mut outputs = Vec::new();
+        for body in bodies {
+            let regions = nodecraft_solidcore::with_cx(|cx| {
+                scx_boolean::plane_section_regions(body.brep().inner(), &Plane::new(frame), cx)
+            })
+            .map_err(|error| format!("Intersection Curve: {error}"))?;
+            let loops: Vec<Loop2> = regions
+                .iter()
+                .flat_map(|region| std::iter::once(region.outer()).chain(region.holes()))
+                .map(|path| Loop2 {
+                    segs: path.segments().iter().flat_map(|seg| seg.to_loose()).collect(),
+                })
+                .collect();
+            if !loops.is_empty() {
+                outputs.push(Arc::new(SketchOutput::from_loops(frame_matrix(&frame), loops)));
+            }
+        }
+        if outputs.is_empty() {
+            return Err(
+                "Intersection Curve: the plane misses the solid, or only touches it. Move the plane into the solid."
+                    .into(),
+            );
+        }
+        return Ok(part_from_outputs(node, ctx, outputs));
+    }
+    if solids > 0 {
+        return Err(
+            "Intersection Curve: a plane cannot cut solids and sheets in one node; cut each with its own node."
+                .into(),
+        );
+    }
+    let mut spans = Vec::new();
     for body in bodies {
-        let display = nodecraft_layers::tessellate_kernel(body.brep(), TESS_TOLERANCE)
-            .map_err(|error| format!("{label} tessellation failed: {error}"))?;
-        let mesh = &display.mesh;
-        tris.reserve(mesh.faces.len());
-        for &[i0, i1, i2] in &mesh.faces {
-            let Some(&p0) = mesh.vertices.get(i0 as usize) else { continue };
-            let Some(&p1) = mesh.vertices.get(i1 as usize) else { continue };
-            let Some(&p2) = mesh.vertices.get(i2 as usize) else { continue };
-            let v0 = [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2])];
-            let v1 = [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2])];
-            let v2 = [f64::from(p2[0]), f64::from(p2[1]), f64::from(p2[2])];
-            let min = [
-                v0[0].min(v1[0]).min(v2[0]) - STITCH_TOL,
-                v0[1].min(v1[1]).min(v2[1]) - STITCH_TOL,
-                v0[2].min(v1[2]).min(v2[2]) - STITCH_TOL,
-            ];
-            let max = [
-                v0[0].max(v1[0]).max(v2[0]) + STITCH_TOL,
-                v0[1].max(v1[1]).max(v2[1]) + STITCH_TOL,
-                v0[2].max(v1[2]).max(v2[2]) + STITCH_TOL,
-            ];
-            tris.push(TriWithAabb { verts: [v0, v1, v2], min, max });
+        let done = nodecraft_solidcore::with_cx(|cx| {
+            scx_boolean::section(body.brep().inner(), &Surface::Plane(Plane::new(frame)), cx)
+        })
+        .map_err(|error| format!("Intersection Curve: {error}"))?;
+        if done.body.faces().next().is_some() {
+            return Err(
+                "Intersection Curve: a sheet lies in the plane, so the plane gives no curve from it."
+                    .into(),
+            );
         }
+        spans.extend(wire_spans(done.body));
     }
-    if tris.is_empty() {
-        return Err(format!("{label} produced no triangles."));
+    if spans.is_empty() {
+        return Err("Intersection Curve: the plane misses the sheet, or only touches it.".into());
     }
-    Ok(tris)
+    part_from_chains(node, ctx, longest_first(chains(spans, touching())))
 }
 
-#[inline]
-fn aabb_overlap(min_a: [f64; 3], max_a: [f64; 3], min_b: [f64; 3], max_b: [f64; 3]) -> bool {
-    min_a[0] <= max_b[0]
-        && max_a[0] >= min_b[0]
-        && min_a[1] <= max_b[1]
-        && max_a[1] >= min_b[1]
-        && min_a[2] <= max_b[2]
-        && max_a[2] >= min_b[2]
-}
-
-/// Exact Möller triangle-triangle intersection segment for non-coplanar
-/// triangles. Returns `Some((p0, p1))` when the two triangles intersect along
-/// a non-degenerate segment.
-fn tri_tri_intersect(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> Option<([f64; 3], [f64; 3])> {
-    let n_a = cross3(sub3(a[1], a[0]), sub3(a[2], a[0]));
-    let n_a_len = len3(n_a);
-    if n_a_len <= 1.0e-12 {
-        return None;
-    }
-    let n_a = scale3(n_a, 1.0 / n_a_len);
-    let d_a = -dot3(n_a, a[0]);
-
-    let db = [dot3(n_a, b[0]) + d_a, dot3(n_a, b[1]) + d_a, dot3(n_a, b[2]) + d_a];
-    if (db[0] > PLANE_EPS && db[1] > PLANE_EPS && db[2] > PLANE_EPS)
-        || (db[0] < -PLANE_EPS && db[1] < -PLANE_EPS && db[2] < -PLANE_EPS)
-    {
-        return None;
-    }
-
-    let n_b = cross3(sub3(b[1], b[0]), sub3(b[2], b[0]));
-    let n_b_len = len3(n_b);
-    if n_b_len <= 1.0e-12 {
-        return None;
-    }
-    let n_b = scale3(n_b, 1.0 / n_b_len);
-    let d_b = -dot3(n_b, b[0]);
-
-    let da = [dot3(n_b, a[0]) + d_b, dot3(n_b, a[1]) + d_b, dot3(n_b, a[2]) + d_b];
-    if (da[0] > PLANE_EPS && da[1] > PLANE_EPS && da[2] > PLANE_EPS)
-        || (da[0] < -PLANE_EPS && da[1] < -PLANE_EPS && da[2] < -PLANE_EPS)
-    {
-        return None;
-    }
-
-    let dir = cross3(n_a, n_b);
-    let dir_len = len3(dir);
-    if dir_len <= 1.0e-10 {
-        // Coplanar or parallel triangles do not define a unique intersection curve.
-        return None;
-    }
-    let dir = scale3(dir, 1.0 / dir_len);
-
-    let seg_a = triangle_plane_segment(a, da)?;
-    let seg_b = triangle_plane_segment(b, db)?;
-
-    // Project both segments onto the intersection line `L(t) = origin + t * dir`.
-    let origin = seg_a.0;
-    let ta0 = dot3(sub3(seg_a.0, origin), dir);
-    let ta1 = dot3(sub3(seg_a.1, origin), dir);
-    let (a_lo, a_hi) = if ta0 <= ta1 { (ta0, ta1) } else { (ta1, ta0) };
-
-    let tb0 = dot3(sub3(seg_b.0, origin), dir);
-    let tb1 = dot3(sub3(seg_b.1, origin), dir);
-    let (b_lo, b_hi) = if tb0 <= tb1 { (tb0, tb1) } else { (tb1, tb0) };
-
-    let lo = a_lo.max(b_lo);
-    let hi = a_hi.min(b_hi);
-    if hi <= lo + DEDUP_EPS {
-        return None;
-    }
-
-    let p0 = add3(origin, scale3(dir, lo));
-    let p1 = add3(origin, scale3(dir, hi));
-    Some((p0, p1))
-}
-
-/// Compute the intersection segment of triangle `tri` with a plane given the
-/// signed distances `d` of its three vertices to that plane.
-fn triangle_plane_segment(tri: [[f64; 3]; 3], d: [f64; 3]) -> Option<([f64; 3], [f64; 3])> {
-    let mut hits: Vec<[f64; 3]> = Vec::with_capacity(4);
-    for i in 0..3 {
-        if d[i].abs() <= PLANE_EPS {
-            hits.push(tri[i]);
-        }
-    }
-    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-        let di = d[i];
-        let dj = d[j];
-        if (di > PLANE_EPS && dj < -PLANE_EPS) || (di < -PLANE_EPS && dj > PLANE_EPS) {
-            let t = di / (di - dj);
-            hits.push(lerp3(tri[i], tri[j], t));
-        }
-    }
-    if hits.len() < 2 {
-        return None;
-    }
-    // Pick the pair of hit points farthest apart to handle vertex-on-plane duplicates.
-    let mut best = (hits[0], hits[1]);
-    let mut best_d = dist3(best.0, best.1);
-    for i in 0..hits.len() {
-        for j in (i + 1)..hits.len() {
-            let d_ij = dist3(hits[i], hits[j]);
-            if d_ij > best_d {
-                best_d = d_ij;
-                best = (hits[i], hits[j]);
-            }
-        }
-    }
-    (best_d > DEDUP_EPS).then_some(best)
-}
-
-/// Stitch unordered 3D line segments into ordered continuous polylines
-/// (open chains or closed loops).
-fn stitch_segments(mut segments: Vec<([f64; 3], [f64; 3])>, tol: f64) -> Vec<Vec<[f64; 3]>> {
-    // Deduplicate identical/reversed segments first.
-    let mut unique: Vec<([f64; 3], [f64; 3])> = Vec::with_capacity(segments.len());
-    for (a, b) in segments.drain(..) {
-        let is_dup = unique.iter().any(|&(u, v)| {
-            (dist3(a, u) <= tol * 0.25 && dist3(b, v) <= tol * 0.25)
-                || (dist3(a, v) <= tol * 0.25 && dist3(b, u) <= tol * 0.25)
-        });
-        if !is_dup {
-            unique.push((a, b));
-        }
-    }
-
-    let mut polylines: Vec<Vec<[f64; 3]>> = Vec::new();
-    while let Some((s0, s1)) = unique.pop() {
-        let mut chain = vec![s0, s1];
-        loop {
-            let tail = *chain.last().expect("non-empty");
-            let head = chain[0];
-            let mut best_idx: Option<(usize, bool, bool, f64)> = None;
-            // (segment_index, append_to_tail, flip_segment, distance)
-            for (idx, &(a, b)) in unique.iter().enumerate() {
-                let candidates = [
-                    (true, false, dist3(tail, a)),
-                    (true, true, dist3(tail, b)),
-                    (false, true, dist3(head, a)),
-                    (false, false, dist3(head, b)),
-                ];
-                for (to_tail, flip, d) in candidates {
-                    if d <= tol && best_idx.map_or(true, |cur| d < cur.3) {
-                        best_idx = Some((idx, to_tail, flip, d));
-                    }
-                }
-            }
-
-            let Some((idx, to_tail, flip, _)) = best_idx else {
-                break;
-            };
-            let (a, b) = unique.swap_remove(idx);
-            let next_pt = if flip { a } else { b };
-            if to_tail {
-                if dist3(*chain.last().expect("non-empty"), next_pt) > DEDUP_EPS {
-                    chain.push(next_pt);
-                }
-            } else if dist3(chain[0], next_pt) > DEDUP_EPS {
-                chain.insert(0, next_pt);
-            }
-
-            // Close loop cleanly if head and tail meet.
-            if chain.len() >= 4 && dist3(chain[0], *chain.last().expect("non-empty")) <= tol {
-                let first = chain[0];
-                if dist3(*chain.last().expect("non-empty"), first) > DEDUP_EPS {
-                    chain.push(first);
-                } else if let Some(last) = chain.last_mut() {
-                    *last = first;
-                }
-                break;
-            }
-        }
-        if chain.len() >= 2 {
-            polylines.push(chain);
-        }
-    }
-
-    // Sort longest polylines first so the primary intersection curve is index 0.
-    polylines.sort_by(|a, b| {
-        polyline_length(b).partial_cmp(&polyline_length(a)).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    polylines
+/// The exact curve of each edge of a wire body (a body of no faces), in the body's edge order.
+fn wire_spans(wire: nodecraft_solidcore::scx_brep::Brep) -> Vec<CurveSpan> {
+    let brep = nodecraft_solidcore::Brep::new(wire);
+    brep.edges().filter_map(|edge| CurveSpan::of_edge(&brep, edge.id())).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -420,22 +323,28 @@ impl BuiltinNode for ExtractCurveNode {
             .max(0.0)
             .round() as usize;
 
-        let curves = match mode.as_str() {
-            "edges" => extract_brep_edges(&bodies, ctx)?,
-            "iso_u" => vec![extract_face_isocurve(&bodies, face_index, true, param)?],
-            "iso_v" => vec![extract_face_isocurve(&bodies, face_index, false, param)?],
-            other => {
-                return Err(format!(
-                    "Extract Curve: unsupported mode `{other}` (expected `edges`, `iso_u`, or `iso_v`)."
-                ));
+        match mode.as_str() {
+            "edges" => {
+                let edges = extract_brep_edges(&bodies, ctx)?;
+                if edges.is_empty() {
+                    return Err(
+                        "Extract Curve: no curves could be extracted from the input shape.".into(),
+                    );
+                }
+                part_from_chains(node, ctx, edges)
             }
-        };
-
-        if curves.is_empty() {
-            return Err("Extract Curve: no curves could be extracted from the input shape.".into());
+            "iso_u" => {
+                let curve = extract_face_isocurve(&bodies, face_index, true, param)?;
+                Ok(part_from_curves(node, ctx, vec![curve]))
+            }
+            "iso_v" => {
+                let curve = extract_face_isocurve(&bodies, face_index, false, param)?;
+                Ok(part_from_curves(node, ctx, vec![curve]))
+            }
+            other => Err(format!(
+                "Extract Curve: unsupported mode `{other}` (expected `edges`, `iso_u`, or `iso_v`)."
+            )),
         }
-
-        Ok(part_from_curves(node, ctx, curves))
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -459,11 +368,10 @@ impl BuiltinNode for ExtractCurveNode {
     }
 }
 
-fn extract_brep_edges(
-    bodies: &[SolidBody],
-    ctx: &dyn PartEval,
-) -> Result<Vec<Vec<[f64; 3]>>, String> {
-    let mut curves = Vec::new();
+/// Each picked B-rep edge as its exact curve, one chain per edge, in the body's edge order.
+/// An edge with no length (or collapsed to a point) gives no curve.
+fn extract_brep_edges(bodies: &[SolidBody], ctx: &dyn PartEval) -> Result<Vec<CurveChain>, String> {
+    let mut edges = Vec::new();
     for body in bodies {
         let brep = body.brep();
         let selected = ctx.upstream_selected_edges(brep);
@@ -473,30 +381,16 @@ fn extract_brep_edges(
                     continue;
                 }
             }
-            let EdgeShape::Curve { curve, interval } = edge.shape() else {
+            let Some(span) = CurveSpan::of_edge(brep, edge.id()) else {
                 continue;
             };
-            let t0 = interval.min();
-            let t1 = interval.max();
-            if !t0.is_finite() || !t1.is_finite() || (t1 - t0).abs() <= 1.0e-12 {
+            if span.over.length() <= DEDUP_EPS {
                 continue;
             }
-            let steps = match curve {
-                Curve::Line(_) => 1usize,
-                _ => CURVE_EDGE_SAMPLES,
-            };
-            let mut pts = Vec::with_capacity(steps + 1);
-            for i in 0..=steps {
-                let t = t0 + (t1 - t0) * (i as f64 / steps as f64);
-                let p = curve.point(t);
-                pts.push([p.x, p.y, p.z]);
-            }
-            if polyline_length(&pts) > DEDUP_EPS {
-                curves.push(pts);
-            }
+            edges.extend(chains(vec![span], touching()));
         }
     }
-    Ok(curves)
+    Ok(edges)
 }
 
 fn collect_face_boundary_points(face: Face<'_>) -> Vec<[f64; 3]> {
@@ -879,24 +773,7 @@ impl BuiltinNode for BlendCurveNode {
 }
 
 fn first_curve_polyline(part: &Part) -> Option<Vec<[f64; 3]>> {
-    for sketch_inst in &part.sketches {
-        let realized = sketch_inst.realized();
-        if let Some(pts) = realized.path_3d_world() {
-            if pts.len() >= 2 {
-                return Some(pts);
-            }
-        }
-        for (idx, curve) in realized.sketch.curves.iter().enumerate() {
-            if curve.construction || curve.centerline {
-                continue;
-            }
-            let pts2 = realized.sketch.polyline(idx);
-            if pts2.len() >= 2 {
-                return Some(pts2.into_iter().map(|p| realized.point(p.x, p.y)).collect());
-            }
-        }
-    }
-    None
+    part.sketches.iter().find_map(|sketch| sketch.realized().world_polylines().into_iter().next())
 }
 
 /// Compute `(position, unit_tangent, curvature_vector)` at either the start
@@ -981,11 +858,6 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 #[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-#[inline]
 fn len3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
@@ -993,11 +865,6 @@ fn len3(a: [f64; 3]) -> f64 {
 #[inline]
 fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
     len3(sub3(a, b))
-}
-
-#[inline]
-fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
-    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
 fn polyline_length(pts: &[[f64; 3]]) -> f64 {
@@ -1010,9 +877,12 @@ mod tests {
 
     use super::*;
     use crate::node_task::{ExactNodeTask, TaskResult};
+    use crate::nodes::testing::{at_height, block, body, circle, close, run, volume};
     use crate::nodes::{
         ExportInput, InputSection, InputState, NodeDiagnostic, ProfileInput, StepImport, UnionRun,
     };
+    use nodecraft_solidcore::scx_curve::Curve;
+    use std::f64::consts::PI;
 
     struct TestCurveEval {
         a: Option<Arc<Part>>,
@@ -1220,6 +1090,201 @@ mod tests {
             // Final tangent should be along +Y (matching curve B's incoming tangent).
             let t_end = sub3(pts[23], pts[22]);
             assert!(t_end[1] > 0.0 && t_end[0].abs() < t_end[1] * 0.25);
+        }
+    }
+
+    /// A cylinder of radius `radius` along Z, from height `z0` up by `height`.
+    fn z_cylinder(radius: f64, z0: f64, height: f64) -> Arc<Part> {
+        let made = run(
+            "extrude",
+            serde_json::json!({"amount": height}),
+            &[("shape", &circle(radius, z0))],
+        );
+        Arc::new(made.part.expect("extrude"))
+    }
+
+    /// A cylinder of radius `radius` along X, from `x0` on for `length`.
+    fn x_cylinder(radius: f64, x0: f64, length: f64) -> Arc<Part> {
+        // Local x, y and z become world y, z and x.
+        let turn = nodecraft_exact::Affine3::from_linear_translation(
+            [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            [x0, 0.0, 0.0],
+        );
+        let disc = circle(radius, 0.0).sketches[0].realized().with_affine(turn);
+        let shape = Arc::new(Part::from_sketch(Arc::new(disc)));
+        let made = run("extrude", serde_json::json!({"amount": length}), &[("shape", &shape)]);
+        Arc::new(made.part.expect("extrude"))
+    }
+
+    /// Where a cylinder passes through a box's top face, the intersection is the exact circle
+    /// on that face: one closed circle of radius 5 at height 20 and length 10 pi.
+    #[test]
+    fn box_and_cylinder_meet_in_an_exact_circle() {
+        let box_part = block([-10.0, -10.0, 0.0], [20.0, 20.0, 20.0]);
+        let made = run(
+            "intersection_curve",
+            serde_json::json!({}),
+            &[("a", &box_part), ("b", &z_cylinder(5.0, 10.0, 20.0))],
+        );
+        let part = made.part.expect("intersection curve");
+        let chains = part.sketches[0].realized().exact_chains().expect("chains");
+        assert_eq!(chains.len(), 1);
+        assert!(chains[0].closed, "the circle is closed");
+        let mut length = 0.0;
+        for span in &chains[0].spans {
+            let Curve::Circle(found) = &span.curve else {
+                panic!("an exact circle: {:?}", span.curve)
+            };
+            close(found.radius().mm(), 5.0, 1.0e-9);
+            close(found.frame().origin().z, 20.0, 1.0e-9);
+            length += span.over.length() * 5.0;
+        }
+        close(length, 10.0 * PI, 1.0e-6);
+    }
+
+    /// A datum plane at `origin` with `normal`, its x direction `x`.
+    fn plane_part(origin: [f64; 3], normal: [f64; 3], x: [f64; 3]) -> Arc<Part> {
+        let plane = nodecraft_exact::DatumPlane::from_normal_and_x(origin, normal, Some(x))
+            .expect("datum plane");
+        Arc::new(Part {
+            bodies: Vec::new(),
+            sketches: Vec::new(),
+            datums: vec![nodecraft_exact::Datum::Plane(plane)],
+            physics: None,
+            optics: None,
+        })
+    }
+
+    /// A plane z = 5 through a box 10 x 20 x 10 cuts a 10 x 20 outline: extruded by 3 that is
+    /// a solid of volume 600.
+    #[test]
+    fn a_plane_through_a_box_cuts_an_outline_that_extrudes() {
+        let box_part = block([0.0, 0.0, 0.0], [10.0, 20.0, 10.0]);
+        let plane = plane_part([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let made =
+            run("intersection_curve", serde_json::json!({}), &[("a", &box_part), ("b", &plane)]);
+        let section = Arc::new(made.part.expect("section"));
+        let extruded = run("extrude", serde_json::json!({"amount": 3.0}), &[("shape", &section)]);
+        close(volume(&body(&extruded.part.expect("extrude"))), 600.0, 1.0e-6);
+    }
+
+    /// A plane tilted 45 degrees through a cylinder r 5 cuts an ellipse of area 25 pi sqrt 2:
+    /// extruded by 1 along the plane's normal it has that volume.
+    #[test]
+    fn a_tilted_plane_through_a_cylinder_cuts_an_exact_ellipse() {
+        let cylinder = z_cylinder(5.0, 0.0, 20.0);
+        let plane = plane_part([0.0, 0.0, 10.0], [0.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
+        let made =
+            run("intersection_curve", serde_json::json!({}), &[("a", &cylinder), ("b", &plane)]);
+        let section = Arc::new(made.part.expect("section"));
+        let extruded = run("extrude", serde_json::json!({"amount": 1.0}), &[("shape", &section)]);
+        close(volume(&body(&extruded.part.expect("extrude"))), 25.0 * PI * 2f64.sqrt(), 1.0e-5);
+    }
+
+    /// A plane through a tube (outer r 10, inner r 6) gives one outline with a hole: extruded
+    /// by 1 it is the annulus, volume 64 pi.
+    #[test]
+    fn a_plane_through_a_tube_cuts_an_outline_with_a_hole() {
+        let mut ring = crate::sketch::Sketch::new();
+        let centre = crate::sketch::Vec2::new(0.0, 0.0);
+        let _ = ring.add_circle(centre, 10.0, None, None);
+        let _ = ring.add_circle(centre, 6.0, None, None);
+        let tube = run(
+            "extrude",
+            serde_json::json!({"amount": 20.0}),
+            &[("shape", &at_height(ring, 0.0))],
+        );
+        let tube = Arc::new(tube.part.expect("tube"));
+        let plane = plane_part([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let made = run("intersection_curve", serde_json::json!({}), &[("a", &tube), ("b", &plane)]);
+        let section = Arc::new(made.part.expect("section"));
+        let extruded = run("extrude", serde_json::json!({"amount": 1.0}), &[("shape", &section)]);
+        close(volume(&body(&extruded.part.expect("extrude"))), 64.0 * PI, 1.0e-6);
+    }
+
+    /// A small box inside a big one is a second solid, not a hole in it: each solid the plane
+    /// cuts is a sketch of its own.
+    #[test]
+    fn a_plane_cuts_each_solid_on_its_own() {
+        let mut both = (*block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0])).clone();
+        both.bodies.extend(block([2.0, 2.0, 2.0], [4.0, 4.0, 4.0]).bodies.iter().cloned());
+        let plane = plane_part([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let made = run(
+            "intersection_curve",
+            serde_json::json!({}),
+            &[("a", &Arc::new(both)), ("b", &plane)],
+        );
+        let part = made.part.expect("section");
+        let areas: Vec<f64> =
+            part.sketches.iter().map(|sketch| sketch.realized().profiles[0].area).collect();
+        assert_eq!(areas.len(), 2);
+        close(areas[0], 100.0, 1.0e-6);
+        close(areas[1], 16.0, 1.0e-6);
+    }
+
+    /// A plane that misses the box gives a clear error, not an empty part.
+    #[test]
+    fn a_plane_that_misses_the_body_is_an_error() {
+        let box_part = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        let plane = plane_part([0.0, 0.0, 50.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let error =
+            run("intersection_curve", serde_json::json!({}), &[("a", &box_part), ("b", &plane)])
+                .part
+                .err()
+                .expect("a plane that misses");
+        assert!(error.contains("misses"), "unexpected error: {error}");
+    }
+
+    /// Extract Curve takes a cylinder's top edge exactly: an exact circle of radius 5 at height
+    /// 10, which extrudes as the disc it bounds (volume 50 pi by 2).
+    #[test]
+    fn extract_curve_takes_a_cylinder_edge_exactly() {
+        let cylinder = z_cylinder(5.0, 0.0, 10.0);
+        let made =
+            run("extract_curve", serde_json::json!({"mode": "edges"}), &[("shape", &cylinder)]);
+        let part = made.part.expect("extract edges");
+        let mut top = None;
+        for sketch in &part.sketches {
+            let spans = sketch.realized().exact_spans().expect("spans");
+            if let [span] = spans.as_slice() {
+                if let Curve::Circle(found) = &span.curve {
+                    if (found.frame().origin().z - 10.0).abs() < 1.0e-9 {
+                        close(found.radius().mm(), 5.0, 1.0e-9);
+                        top = Some(sketch.realized());
+                    }
+                }
+            }
+        }
+        let shape = Arc::new(Part::from_sketch(Arc::new(top.expect("the top circle"))));
+        let extruded = run("extrude", serde_json::json!({"amount": 2.0}), &[("shape", &shape)]);
+        close(volume(&body(&extruded.part.expect("extrude"))), 50.0 * PI, 1.0e-6);
+    }
+
+    /// A tall cylinder r 5 and a cylinder r 3 along X cross in two closed curves; every point
+    /// of them lies on both cylinders.
+    #[test]
+    fn crossing_cylinders_meet_in_two_closed_curves_on_both() {
+        let tall = z_cylinder(5.0, -10.0, 20.0);
+        let across = x_cylinder(3.0, -10.0, 20.0);
+        let made =
+            run("intersection_curve", serde_json::json!({}), &[("a", &tall), ("b", &across)]);
+        let part = made.part.expect("intersection curve");
+        let chains: Vec<CurveChain> = part
+            .sketches
+            .iter()
+            .flat_map(|sketch| sketch.realized().exact_chains().expect("chains"))
+            .collect();
+        assert_eq!(chains.len(), 2, "two curves");
+        for chain in &chains {
+            assert!(chain.closed, "each curve is closed");
+            for [x, y, z] in chain.polyline() {
+                let upright = ((x * x + y * y).sqrt() - 5.0).abs();
+                let across_r = ((y * y + z * z).sqrt() - 3.0).abs();
+                assert!(
+                    upright < 1.0e-4 && across_r < 1.0e-4,
+                    "point {x} {y} {z}: {upright} {across_r}"
+                );
+            }
         }
     }
 }

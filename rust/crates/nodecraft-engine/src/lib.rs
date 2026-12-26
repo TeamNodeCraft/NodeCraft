@@ -9,9 +9,13 @@ use nodecraft_kernel::ProceduralKernel;
 pub mod blend;
 mod cache;
 pub mod data_eval;
+mod dataflow;
 mod display_eval;
+mod exact_curves;
 mod exact_eval;
+mod extrude_run;
 pub mod import_io;
+mod loft_run;
 pub use import_io::ImportContext;
 pub(crate) use nodecraft_script::scx_ops;
 pub use nodecraft_script::{script_partdown, script_rhai, scx_host};
@@ -264,6 +268,10 @@ struct SketchOutput {
     path_3d_fit: Option<Vec<[f64; 3]>>,
     /// Exact analytic helix parameters when this sketch was produced by `helix`.
     helix: Option<HelixSpec>,
+    /// The exact curves, in local sketch space and end to end, when this value holds curves
+    /// that a 2D sketch cannot (a body's edges, an intersection, a joined path). Read every
+    /// kind of curve through `exact_spans`, which falls back to the drawn sketch.
+    curves: Option<Arc<Vec<exact_curves::CurveSpan>>>,
 }
 
 impl SketchOutput {
@@ -277,6 +285,7 @@ impl SketchOutput {
             path_3d: None,
             path_3d_fit: None,
             helix: None,
+            curves: None,
         }
     }
 
@@ -289,6 +298,7 @@ impl SketchOutput {
             path_3d: Some(points),
             path_3d_fit: None,
             helix: Some(spec),
+            curves: None,
         }
     }
 
@@ -301,6 +311,7 @@ impl SketchOutput {
             path_3d: Some(sampled),
             path_3d_fit: fit,
             helix: None,
+            curves: None,
         }
     }
 
@@ -319,6 +330,7 @@ impl SketchOutput {
             path_3d: self.path_3d.clone(),
             path_3d_fit: self.path_3d_fit.clone(),
             helix: self.helix,
+            curves: self.curves.clone(),
         }
     }
 
@@ -495,65 +507,6 @@ fn map_sketch_region(
     }
 }
 
-fn resample_closed(points: &[(f64, f64)], count: usize) -> Vec<(f64, f64)> {
-    if points.len() < 2 {
-        return Vec::new();
-    }
-    let mut lengths = Vec::with_capacity(points.len());
-    let mut perimeter = 0.0;
-    for index in 0..points.len() {
-        let a = points[index];
-        let b = points[(index + 1) % points.len()];
-        let length = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
-        lengths.push(length);
-        perimeter += length;
-    }
-    if perimeter <= 1.0e-12 {
-        return Vec::new();
-    }
-    let step = perimeter / count as f64;
-    let mut result = Vec::with_capacity(count);
-    let (mut segment, mut along) = (0usize, 0.0_f64);
-    for index in 0..count {
-        let target = step * index as f64;
-        while segment + 1 < points.len() && along + lengths[segment] < target {
-            along += lengths[segment];
-            segment += 1;
-        }
-        let a = points[segment];
-        let b = points[(segment + 1) % points.len()];
-        let t = ((target - along) / lengths[segment].max(1.0e-12)).clamp(0.0, 1.0);
-        result.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
-    }
-    result
-}
-
-fn sketch_profile_points(output: &SketchOutput) -> Result<Vec<(f64, f64, f64)>, String> {
-    let mut profiles = output.profiles.clone();
-    profiles.sort_by(|a, b| b.area.total_cmp(&a.area));
-    let profile = profiles.into_iter().next().ok_or("Loft sketch has no closed profile")?;
-    if !profile.hole_curves.is_empty() {
-        return Err("Loft sketch profiles with holes are not supported yet".into());
-    }
-    let points = resample_closed(
-        &crate::sketch::loop_polyline(&profile.region.outer, 0.001)
-            .iter()
-            .map(|point| (point.x, point.y))
-            .collect::<Vec<_>>(),
-        256,
-    );
-    if points.len() < 3 {
-        return Err("Loft sketch profile is degenerate".into());
-    }
-    Ok(points
-        .into_iter()
-        .map(|(x, y)| {
-            let point = output.point(x, y);
-            (point[0], point[1], point[2])
-        })
-        .collect())
-}
-
 fn record_plane_to_frame(
     plane: &scx_profile::SketchPlane,
 ) -> Result<nodecraft_solidcore::scx_num::frame::Frame, String> {
@@ -617,236 +570,28 @@ fn sketch_record_section(
 fn sketch_extrude_brep(
     kernel: &mut crate::kernel_pool::Kernel,
     output: &SketchOutput,
-    distance: f64,
+    [start, end]: [f64; 2],
 ) -> Result<nodecraft_solidcore::SolidBody, String> {
-    if !distance.is_finite() || distance == 0.0 {
-        return Err("Extrude distance must be greater than zero.".into());
-    }
     let geometry = output.record_geometry()?;
     let frame = record_plane_to_frame(&geometry.plane)?;
     let region = record_region_to_scx(&geometry.region)?;
-    crate::scx_ops::extrude_planar_region(
-        kernel,
-        &frame,
-        &region,
-        0.0,
-        distance.abs() * geometry.scale,
-    )
-    .map_err(|error| format!("Extrude: {error}"))
+    let scale = geometry.scale;
+    extrude_region(kernel, &frame, &region, [start * scale, end * scale])
 }
 
-fn patch_side_line(
-    a: (f64, f64, f64),
-    b: (f64, f64, f64),
-) -> Result<nodecraft_solidcore::scx_make::PatchSide, String> {
-    use nodecraft_solidcore::scx_curve::{Curve, Line};
-    use nodecraft_solidcore::scx_make::PatchSide;
-    use nodecraft_solidcore::scx_num::extent1d::Extent1d;
-    use nodecraft_solidcore::scx_num::vector3d::Point3;
-    let p0 = Point3::new(a.0, a.1, a.2);
-    let p1 = Point3::new(b.0, b.1, b.2);
-    let len = (p1 - p0).length();
-    let line = Line::through(p0, p1).map_err(|error| format!("line segment: {error}"))?;
-    let interval = Extent1d::new(0.0, len).ok_or_else(|| "degenerate line interval".to_owned())?;
-    Ok(PatchSide::new(Curve::Line(line), interval))
-}
-
-fn loft_patch_sides(
-    sections: &[Vec<nodecraft_solidcore::scx_make::PatchSide>],
-    degree: usize,
-    cap_ends: bool,
-) -> Result<nodecraft_solidcore::Brep, String> {
-    use nodecraft_solidcore::scx_make::loft::{Leave, loft_capped, loft_sheet};
-    let body = if cap_ends {
-        nodecraft_solidcore::with_cx(|cx| loft_capped(sections, degree, cx))
-            .map_err(|error| format!("Loft: {error}"))?
-            .body
-    } else {
-        nodecraft_solidcore::with_cx(|cx| {
-            loft_sheet(sections, degree, [Leave::default(), Leave::default()], cx)
-        })
-        .map_err(|error| format!("Loft: {error}"))?
-        .body
-    };
-    Ok(nodecraft_solidcore::Brep::new(body))
-}
-
-fn loft_sketch(
+/// Extrude `region` between two heights (mm) above `frame`'s plane.
+fn extrude_region(
     kernel: &mut crate::kernel_pool::Kernel,
-    bottom: &SketchOutput,
-    top: &SketchOutput,
-    ruled: bool,
-    cap_ends: bool,
-) -> Result<nodecraft_solidcore::Brep, String> {
-    if let (Some(bottom_section), Some(top_section)) =
-        (sketch_record_section(bottom), sketch_record_section(top))
-    {
-        return crate::scx_ops::loft_on_planes(kernel, &[bottom_section, top_section])
-            .map_err(|error| format!("Loft: {error}"));
+    frame: &nodecraft_solidcore::scx_num::frame::Frame,
+    region: &nodecraft_solidcore::scx_planar::Region,
+    [start, end]: [f64; 2],
+) -> Result<nodecraft_solidcore::SolidBody, String> {
+    let length = end - start;
+    if !length.is_finite() || length <= 0.0 {
+        return Err("Extrude distance must be greater than zero.".into());
     }
-    let bottom_points = sketch_profile_points(bottom)?;
-    let top_points = sketch_profile_points(top)?;
-    let count = bottom_points.len().min(top_points.len());
-    if count < 3 {
-        return Err("Loft sketch profile has fewer than three points".into());
-    }
-    let mut sections = Vec::with_capacity(2);
-    for points in [&bottom_points, &top_points] {
-        let mut sides = Vec::with_capacity(count);
-        for index in 0..count {
-            sides.push(patch_side_line(points[index], points[(index + 1) % count])?);
-        }
-        sections.push(sides);
-    }
-    loft_patch_sides(&sections, if ruled { 1 } else { 2 }, cap_ends)
-}
-
-fn sketch_section_curves(
-    output: &SketchOutput,
-) -> Result<Vec<nodecraft_solidcore::scx_make::PatchSide>, String> {
-    use nodecraft_solidcore::scx_curve::Curve;
-    use nodecraft_solidcore::scx_make::PatchSide;
-    use nodecraft_solidcore::scx_num::extent1d::Extent1d;
-    use nodecraft_solidcore::scx_nurbs::fit::{End, Param, interpolate, parameters};
-    if !output.profiles.is_empty() {
-        let points = sketch_profile_points(output)?;
-        let count = points.len();
-        let mut sides = Vec::with_capacity(count);
-        for index in 0..count {
-            sides.push(patch_side_line(points[index], points[(index + 1) % count])?);
-        }
-        return Ok(sides);
-    }
-    let open_curves: Vec<usize> = output
-        .sketch
-        .curves
-        .iter()
-        .enumerate()
-        .filter(|(_, curve)| !curve.construction && !curve.centerline)
-        .map(|(index, _)| index)
-        .collect();
-    if open_curves.len() != 1 {
-        return Err("open Surface Loft sections need exactly one spline curve".into());
-    }
-    let points: Vec<[f64; 3]> = output
-        .sketch
-        .polyline(open_curves[0])
-        .into_iter()
-        .map(|point| output.point(point.x, point.y))
-        .collect();
-    if points.len() < 4 {
-        return Err("open Surface Loft spline needs at least four sampled points".into());
-    }
-    let t = parameters(&points, Param::Centripetal)
-        .map_err(|error| format!("Surface Loft spline: {error}"))?;
-    let spline = interpolate(&points, &t, 3, &End::Point, &End::Point)
-        .map_err(|error| format!("Surface Loft spline: {error}"))?;
-    let nurbs = spline.into_curve().map_err(|error| format!("Surface Loft spline: {error}"))?;
-    let dom = nurbs.domain();
-    let interval =
-        Extent1d::new(dom.min(), dom.max()).ok_or_else(|| "degenerate spline domain".to_owned())?;
-    Ok(vec![PatchSide::new(Curve::Nurbs(Arc::new(nurbs)), interval)])
-}
-
-fn multi_section_surface_loft(
-    kernel: &mut crate::kernel_pool::Kernel,
-    sections: &[SketchOutput],
-    ruled: bool,
-    cap_ends: bool,
-) -> Result<nodecraft_solidcore::Brep, String> {
-    if sections.len() < 2 {
-        return Err("Surface Loft needs at least two sections".into());
-    }
-    let record_sections: Option<Vec<_>> = sections.iter().map(sketch_record_section).collect();
-    if let Some(record_sections) = record_sections {
-        if cap_ends {
-            return crate::scx_ops::loft_on_planes(kernel, &record_sections)
-                .map_err(|error| format!("Surface Loft: {error}"));
-        }
-    }
-    let mut all_curves = Vec::with_capacity(sections.len());
-    for section in sections {
-        all_curves.push(sketch_section_curves(section)?);
-    }
-    let count = all_curves.first().map_or(0, Vec::len);
-    if count == 0 {
-        return Err("Surface Loft section is degenerate".into());
-    }
-    if all_curves.iter().any(|curves| curves.len() != count) {
-        return Err("Surface Loft sections have different boundary curve counts".into());
-    }
-    loft_patch_sides(&all_curves, if ruled { 1 } else { 2 }, cap_ends)
-}
-
-fn loft_face(
-    brep: &nodecraft_solidcore::Brep,
-    top: bool,
-) -> Option<nodecraft_solidcore::scx_brep::FaceId> {
-    let mut best: Option<(f64, nodecraft_solidcore::scx_brep::FaceId)> = None;
-    for face in brep.faces() {
-        let face_id = face.id();
-        let Ok(plane) = nodecraft_extrude::face_plane(brep, face_id) else {
-            continue;
-        };
-        let normal_ok = if top { plane.normal.z > 0.5 } else { plane.normal.z < -0.5 };
-        if !normal_ok {
-            continue;
-        }
-        let better = best.as_ref().is_none_or(|(best_z, _)| {
-            if top { plane.point.z > *best_z } else { plane.point.z < *best_z }
-        });
-        if better {
-            best = Some((plane.point.z, face_id));
-        }
-    }
-    best.map(|(_, face)| face)
-}
-
-fn loft_breps(
-    _kernel: &mut crate::kernel_pool::Kernel,
-    bottom: nodecraft_solidcore::Brep,
-    top: nodecraft_solidcore::Brep,
-    ruled: bool,
-    cap_ends: bool,
-) -> Result<nodecraft_solidcore::Brep, String> {
-    use nodecraft_solidcore::scx_make::PatchSide;
-    let bottom_face = loft_face(&bottom, true).ok_or("Loft bottom has no upward planar face")?;
-    let top_face = loft_face(&top, false).ok_or("Loft top has no downward planar face")?;
-    let bottom_boundary = nodecraft_extrude::face_boundary(&bottom, bottom_face)
-        .map_err(|error| format!("Loft bottom boundary: {error}"))?;
-    let top_boundary = nodecraft_extrude::face_boundary(&top, top_face)
-        .map_err(|error| format!("Loft top boundary: {error}"))?;
-    let bottom_loop =
-        bottom_boundary.loops.into_iter().next().ok_or("Loft bottom face has no boundary")?;
-    let top_loop = top_boundary.loops.into_iter().next().ok_or("Loft top face has no boundary")?;
-    let bottom_sides: Vec<PatchSide> = bottom_loop
-        .segments
-        .into_iter()
-        .map(|seg| PatchSide::new(seg.curve, seg.interval))
-        .collect();
-    let top_sides: Vec<PatchSide> =
-        top_loop.segments.into_iter().map(|seg| PatchSide::new(seg.curve, seg.interval)).collect();
-    if bottom_sides.len() != top_sides.len() {
-        return Err("Loft sections have different boundary curve counts".into());
-    }
-    let degree = if ruled { 1 } else { 2 };
-    loft_patch_sides(&[bottom_sides, top_sides], degree, cap_ends)
-}
-
-/// Boolean two B-reps through the scx boolean layer.
-pub(crate) fn boolean_breps_ops_with_kernel(
-    kernel: &mut crate::kernel_pool::Kernel,
-    a: &nodecraft_solidcore::Brep,
-    b: &nodecraft_solidcore::Brep,
-    op: scx_boolean::BooleanOp,
-) -> Result<nodecraft_solidcore::Brep, String> {
-    let done = kernel
-        .with_cx(|cx| scx_boolean::boolean(a.inner(), b.inner(), op, cx))
-        .map_err(|error| format!("Boolean: {error}"))?;
-    if done.body.faces().len() == 0 {
-        return Err("Boolean produced no solids".to_owned());
-    }
-    Ok(a.carry_changes(done.body, &done.changes, &[b]))
+    crate::scx_ops::extrude_planar_region(kernel, frame, region, start, end)
+        .map_err(|error| format!("Extrude: {error}"))
 }
 
 pub(crate) fn boolean_mode(
@@ -982,20 +727,12 @@ fn exact_brep_demands(index: &RequestIndex<'_>) -> HashSet<String> {
     let mut demands = HashSet::new();
     let mut stack: Vec<String> = index
         .nodes()
-        .iter()
         .filter(|node| {
             crate::nodes::output_kind(crate::nodes::NodeView::from(*node))
                 == crate::nodes::OutputKind::Effect
                 || matches!(
                     node.node_type.as_str(),
-                    "boolean"
-                        | "fuse"
-                        | "chamfer"
-                        | "fillet"
-                        | "shell"
-                        | "extrude"
-                        | "loft"
-                        | "surfaceloft"
+                    "boolean" | "fuse" | "chamfer" | "fillet" | "shell" | "extrude" | "loft"
                 )
         })
         .map(|node| node.id.clone())
@@ -1097,6 +834,11 @@ pub struct EngineOutput {
     /// Exact Part/BRep inputs for a separate display service. The engine does
     /// not create plans or meshes for these.
     pub exact_parts: BTreeMap<String, nodecraft_exact::ExactPart>,
+    /// World-space 3D polylines for every evaluated node that carries sketch or
+    /// 3D curve geometry (`spline`, `sketch`, `profile2d`, `helix`, `projectcurve`,
+    /// `offsetcurve`, scripted 3D paths, etc.), used to show selected curve nodes
+    /// in the 3D viewport without switching the viewer breakpoint.
+    pub node_curves: BTreeMap<String, Vec<Vec<[f64; 3]>>>,
     /// Planner defects from the display tessellation (lenient/capped/over-tolerance
     /// faces and edges).
     pub tessellation_diagnostics: Vec<String>,
@@ -1180,85 +922,113 @@ fn spline_output_from_values(values: &serde_json::Value) -> Result<SketchOutput,
     let degree = contract_number("spline", values, "degree")
         .round()
         .clamp(1.0, MAX_BEZIER_DEGREE as f64) as usize;
-    let sampled = sample_spline_3d(&pts3, degree, control, periodic);
+    let spline = Spline3d::new(&pts3, degree, control, periodic)
+        .ok_or("Spline points are all in one place")?;
     let fit = (!control && !periodic).then_some(pts3);
-    Ok(SketchOutput::from_spline_3d(sampled, fit))
+    let mut output = SketchOutput::from_spline_3d(spline.polyline(), fit);
+    output.curves = spline.exact().map(Arc::new);
+    Ok(output)
 }
 
-/// Evaluate a 3D B-spline (control-point or globally interpolated fit-point)
-/// into a smooth polyline for 3D paths (`Sweep`, `Pipe`, `Plane on Path`).
-fn sample_spline_3d(
-    pts: &[[f64; 3]],
+/// A 3D B-spline (control-point or globally interpolated fit-point).
+struct Spline3d {
     degree: usize,
-    control: bool,
-    periodic: bool,
-) -> Vec<[f64; 3]> {
-    let n = pts.len();
-    if n < 2 {
-        return pts.to_vec();
-    }
-    let mut work: Vec<[f64; 3]> = pts.to_vec();
-    if periodic && work.first() != work.last() {
-        work.push(work[0]);
-    }
-    let m = work.len();
-    let p = degree.clamp(1, m - 1);
-    if p == 1 {
-        return work;
-    }
+    knots: Vec<f64>,
+    controls: Vec<[f64; 3]>,
+    /// How many points it is drawn with.
+    samples: usize,
+}
 
-    // Chord-length parameterization u_i ∈ [0, 1].
-    let mut params = vec![0.0_f64; m];
-    for i in 1..m {
-        let d =
-            [work[i][0] - work[i - 1][0], work[i][1] - work[i - 1][1], work[i][2] - work[i - 1][2]];
-        params[i] = params[i - 1] + (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    }
-    let total = params[m - 1];
-    if total <= 1.0e-12 {
-        return work;
-    }
-    for u in &mut params {
-        *u /= total;
-    }
-    params[m - 1] = 1.0;
-
-    // Clamped knot vector of length m + p + 1 (averaging interior knots).
-    let mut knots = vec![0.0_f64; m + p + 1];
-    for k in &mut knots[m..] {
-        *k = 1.0;
-    }
-    for j in 1..(m - p) {
-        let sum: f64 = params[j..(j + p)].iter().sum();
-        knots[j + p] = sum / (p as f64);
-    }
-
-    let ctrl = if control {
-        work
-    } else {
-        // Global B-spline interpolation: solve N(params[i]) * C = work[i].
-        let mut mat = vec![vec![0.0_f64; m]; m];
-        for i in 0..m {
-            let basis = bspline_basis_all(m, p, &knots, params[i]);
-            mat[i] = basis;
+impl Spline3d {
+    /// `None` for points that make no curve.
+    fn new(pts: &[[f64; 3]], degree: usize, control: bool, periodic: bool) -> Option<Self> {
+        if pts.len() < 2 {
+            return None;
         }
-        solve_bspline_system(&mat, &work).unwrap_or(work)
-    };
-
-    let samples = ((m - 1) * 16).clamp(24, 256);
-    let mut out = Vec::with_capacity(samples + 1);
-    for s in 0..=samples {
-        let u = s as f64 / samples as f64;
-        let basis = bspline_basis_all(m, p, &knots, u);
-        let mut pt = [0.0_f64; 3];
-        for (j, &b) in basis.iter().enumerate() {
-            pt[0] += b * ctrl[j][0];
-            pt[1] += b * ctrl[j][1];
-            pt[2] += b * ctrl[j][2];
+        let mut work: Vec<[f64; 3]> = pts.to_vec();
+        if periodic && work.first() != work.last() {
+            work.push(work[0]);
         }
-        out.push(pt);
+        let m = work.len();
+        let p = degree.clamp(1, m - 1);
+
+        // Chord-length parameterization u_i ∈ [0, 1].
+        let mut params = vec![0.0_f64; m];
+        for i in 1..m {
+            let d = [
+                work[i][0] - work[i - 1][0],
+                work[i][1] - work[i - 1][1],
+                work[i][2] - work[i - 1][2],
+            ];
+            params[i] = params[i - 1] + (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        }
+        let total = params[m - 1];
+        if total <= 1.0e-12 {
+            return None;
+        }
+        for u in &mut params {
+            *u /= total;
+        }
+        params[m - 1] = 1.0;
+
+        // Clamped knot vector of length m + p + 1 (averaging interior knots).
+        let mut knots = vec![0.0_f64; m + p + 1];
+        for k in &mut knots[m..] {
+            *k = 1.0;
+        }
+        for j in 1..(m - p) {
+            let sum: f64 = params[j..(j + p)].iter().sum();
+            knots[j + p] = sum / (p as f64);
+        }
+
+        let controls = if control || p == 1 {
+            work
+        } else {
+            // Global B-spline interpolation: solve N(params[i]) * C = work[i].
+            let mut mat = vec![vec![0.0_f64; m]; m];
+            for i in 0..m {
+                let basis = bspline_basis_all(m, p, &knots, params[i]);
+                mat[i] = basis;
+            }
+            solve_bspline_system(&mat, &work).unwrap_or(work)
+        };
+        Some(Self { degree: p, knots, controls, samples: ((m - 1) * 16).clamp(24, 256) })
     }
-    out
+
+    /// A smooth polyline along the spline, for display and nodes that read samples.
+    fn polyline(&self) -> Vec<[f64; 3]> {
+        if self.degree == 1 {
+            return self.controls.clone();
+        }
+        let mut out = Vec::with_capacity(self.samples + 1);
+        for s in 0..=self.samples {
+            let u = s as f64 / self.samples as f64;
+            let basis = bspline_basis_all(self.controls.len(), self.degree, &self.knots, u);
+            let mut pt = [0.0_f64; 3];
+            for (b, c) in basis.iter().zip(&self.controls) {
+                pt[0] += b * c[0];
+                pt[1] += b * c[1];
+                pt[2] += b * c[2];
+            }
+            out.push(pt);
+        }
+        out
+    }
+
+    /// The spline as exact curves: one smooth curve, or a line for each span of degree 1.
+    fn exact(&self) -> Option<Vec<exact_curves::CurveSpan>> {
+        use exact_curves::{CurveSpan, point3};
+        use nodecraft_solidcore::scx_nurbs::{KnotVector, NurbsCurve};
+        if self.degree == 1 {
+            let lines = self.controls.windows(2);
+            let lines: Vec<_> =
+                lines.filter_map(|w| CurveSpan::line(point3(w[0]), point3(w[1]))).collect();
+            return (!lines.is_empty()).then_some(lines);
+        }
+        let knots = KnotVector::new(self.degree, self.knots.clone()).ok()?;
+        let curve = NurbsCurve::new(knots, self.controls.clone(), None).ok()?;
+        Some(vec![CurveSpan::nurbs(curve)])
+    }
 }
 
 fn bspline_basis_all(n: usize, p: usize, knots: &[f64], u: f64) -> Vec<f64> {
@@ -1553,7 +1323,20 @@ fn exact_part_from(part: &Part, source: u64) -> nodecraft_exact::ExactPart {
             })
             .collect(),
         datums: part.datums.clone(),
+        physics: part.physics.clone(),
+        optics: part.optics.clone(),
     }
+}
+
+/// Extract world-space 3D display polylines for every sketch or 3D curve
+/// carried by `part`, preserving full placement transforms.
+fn part_display_curves(part: &Part) -> Vec<Vec<[f64; 3]>> {
+    let mut curves = Vec::new();
+    for inst in &part.sketches {
+        let realized = inst.realized();
+        curves.extend(realized.world_polylines());
+    }
+    curves
 }
 
 #[derive(Clone, Debug)]
@@ -1572,11 +1355,13 @@ impl SketchInstance {
 }
 
 /// Immutable graph value: placed solids, placed sketch profiles/curves, and construction datums.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Part {
     bodies: Vec<BodyInstance>,
     sketches: Vec<SketchInstance>,
     datums: Vec<nodecraft_exact::Datum>,
+    physics: Option<nodecraft_exact::PhysicsAssembly>,
+    optics: Option<nodecraft_exact::OpticsAssembly>,
 }
 
 impl BodyInstance {
@@ -1585,6 +1370,42 @@ impl BodyInstance {
     fn push_transform(&mut self, transform: BodyTransform) {
         self.placement = self.placement.then(transform);
         self.realized = Default::default();
+    }
+
+    /// This body with its placement baked in, made once per instance and shared by every reader
+    /// and later evaluation of the cached Part.
+    ///
+    /// A body with no placement keeps its shared record and its proof. A rigid placement
+    /// (translate/rotate) is the same B-rep under the same map applied to every point, curve
+    /// and surface: the topology is unchanged and the map has a positive determinant, so the
+    /// proof's outward sign still holds and the realised body carries the source's proof
+    /// state. A mirror or a scale is a different B-rep, so those reset the state to Unknown;
+    /// a mirror can flip the outward sign and a non-uniform scale changes the tolerances.
+    fn realized_body(&self) -> Result<nodecraft_solidcore::SolidBody, String> {
+        if self.placement.is_identity() {
+            return Ok(self.body.clone());
+        }
+        let memoised =
+            self.realized.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(done) = memoised {
+            return Ok(done);
+        }
+        let realized = crate::node_task::execute_exact(
+            crate::node_task::ExactNodeTask::Realize {
+                body: self.body.clone(),
+                placement: self.placement.clone(),
+            },
+            "part-realize",
+            fnv_seed("part-realize"),
+        )?
+        .into_shape()
+        .ok_or_else(|| "realize task returned no shape".to_owned())?;
+        if self.placement.is_rigid() {
+            realized.carry_proof_from(&self.body);
+        }
+        *self.realized.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(realized.clone());
+        Ok(realized)
     }
 
     /// Record that this body was created by or passed through `node_id`, and
@@ -1626,6 +1447,8 @@ impl Part {
             }],
             sketches: Vec::new(),
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         }
     }
 
@@ -1654,6 +1477,8 @@ impl Part {
                 .collect(),
             sketches: Vec::new(),
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         }
     }
 
@@ -1687,7 +1512,10 @@ impl Part {
                 }
             })
             .collect();
-        (Part { bodies, sketches: Vec::new(), datums: Vec::new() }, warnings)
+        (
+            Part { bodies, sketches: Vec::new(), datums: Vec::new(), physics: None, optics: None },
+            warnings,
+        )
     }
 
     fn from_sketch(output: Arc<SketchOutput>) -> Self {
@@ -1703,11 +1531,19 @@ impl Part {
                 output,
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         }
     }
 
     fn from_datum(datum: nodecraft_exact::Datum) -> Self {
-        Self { bodies: Vec::new(), sketches: Vec::new(), datums: vec![datum] }
+        Self {
+            bodies: Vec::new(),
+            sketches: Vec::new(),
+            datums: vec![datum],
+            physics: None,
+            optics: None,
+        }
     }
 
     fn datum_axis(&self) -> Option<nodecraft_exact::DatumAxis> {
@@ -1738,7 +1574,13 @@ impl Part {
     }
 
     fn empty() -> Self {
-        Self { bodies: Vec::new(), sketches: Vec::new(), datums: Vec::new() }
+        Self {
+            bodies: Vec::new(),
+            sketches: Vec::new(),
+            datums: Vec::new(),
+            physics: None,
+            optics: None,
+        }
     }
 
     pub(crate) fn stamp_node(&mut self, node_id: &str) {
@@ -1786,7 +1628,13 @@ impl Part {
         let mirrored_datums: Vec<_> =
             self.datums.iter().filter_map(|d| d.transformed(&mirror_matrix)).collect();
         if !mirror_combine(values) {
-            return Part { bodies: mirrored, sketches, datums: mirrored_datums };
+            return Part {
+                bodies: mirrored,
+                sketches,
+                datums: mirrored_datums,
+                physics: None,
+                optics: None,
+            };
         }
         let mut bodies = self.bodies.clone();
         bodies.extend(mirrored);
@@ -1794,7 +1642,7 @@ impl Part {
         all_sketches.extend(sketches);
         let mut all_datums = self.datums.clone();
         all_datums.extend(mirrored_datums);
-        Part { bodies, sketches: all_sketches, datums: all_datums }
+        Part { bodies, sketches: all_sketches, datums: all_datums, physics: None, optics: None }
     }
 
     /// Translate/rotate this Part without copying its bodies. The placement is
@@ -1856,55 +1704,24 @@ impl Part {
         };
         let datums: Vec<_> =
             self.datums.iter().filter_map(|d| d.transformed(&place_matrix)).collect();
-        Part { bodies, sketches, datums }
+        Part {
+            bodies,
+            sketches,
+            datums,
+            physics: self.physics.clone(),
+            optics: self.optics.clone(),
+        }
     }
 
-    /// The Part's bodies with their placements baked in, made once per instance and shared by
-    /// every reader and later evaluation of this cached Part.
-    ///
-    /// A body with no placement keeps its shared record and its proof. A rigid placement
-    /// (translate/rotate) is the same B-rep under the same map applied to every point, curve
-    /// and surface: the topology is unchanged and the map has a positive determinant, so the
-    /// proof's outward sign still holds and the realised body carries the source's proof
-    /// state. A mirror or a scale is a different B-rep, so those reset the state to Unknown;
-    /// a mirror can flip the outward sign and a non-uniform scale changes the tolerances.
+    /// The Part's bodies with their placements baked in, in Part order.
     fn realized_bodies(&self) -> Result<Vec<nodecraft_solidcore::SolidBody>, String> {
-        let mut bodies = Vec::with_capacity(self.bodies.len());
-        for body in &self.bodies {
-            if body.placement.is_identity() {
-                bodies.push(body.body.clone());
-                continue;
-            }
-            let memoised =
-                body.realized.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-            if let Some(done) = memoised {
-                bodies.push(done);
-                continue;
-            }
-            let realized = crate::node_task::execute_exact(
-                crate::node_task::ExactNodeTask::Realize {
-                    body: body.body.clone(),
-                    placement: body.placement.clone(),
-                },
-                "part-realize",
-                fnv_seed("part-realize"),
-            )?
-            .into_shape()
-            .ok_or_else(|| "realize task returned no shape".to_owned())?;
-            if body.placement.is_rigid() {
-                realized.carry_proof_from(&body.body);
-            }
-            *body.realized.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(realized.clone());
-            bodies.push(realized);
-        }
-        Ok(bodies)
+        self.bodies.iter().map(BodyInstance::realized_body).collect()
     }
 
     /// Bake placements into standalone BReps for operations that need actual geometry and must
     /// edit it (exact export, fillet/extrude/compare). The proof is dropped with the copy.
-    /// Every sketch in this Part, with its placement chain applied. Extrude,
-    /// loft and surface loft consume this instead of resolving a sketch by the
+    /// Every sketch in this Part, with its placement chain applied. Extrude
+    /// and Loft consume this instead of resolving a sketch by the
     /// upstream node's type.
     fn realized_sketches(&self) -> Vec<SketchOutput> {
         self.sketches.iter().map(SketchInstance::realized).collect()
@@ -1964,9 +1781,12 @@ struct Eval<'req, 'prog> {
     sketches: HashMap<String, Arc<SketchOutput>>,
     /// Memoized content seeds per node id so diamond DAGs stay O(V + E).
     content_seeds: HashMap<String, u64>,
-    /// Upstream Maths/List/Parameters ancestors per CAD node, captured before
-    /// `resolve_dataflow_wires` strips data-only nodes from the request.
+    /// Upstream nodes that reach a CAD node through values (Maths, lists, a
+    /// measured solid), captured before [`dataflow::Dataflow::take`] strips
+    /// data-only nodes from the request.
     data_ancestors: HashMap<String, Vec<String>>,
+    /// Values read from evaluated nodes. `None` when no wire carries one.
+    measured_inputs: Option<dataflow::MeasuredInputs<'req>>,
     #[cfg(test)]
     parallel_worker_threads: HashSet<std::thread::ThreadId>,
     progress: Option<&'prog mut dyn FnMut(ProgressEvent)>,
@@ -1997,8 +1817,30 @@ impl<'req, 'prog> Eval<'req, 'prog> {
         (node.id.clone(), key)
     }
 
+    /// An evaluation of `request` after its `dataflow` was taken out.
+    fn with_dataflow(
+        request: &'req Request,
+        dataflow: &'req dataflow::Dataflow,
+        data: data_eval::DataEvaluator<'req>,
+        progress: Option<&'prog mut dyn FnMut(ProgressEvent)>,
+    ) -> Self {
+        let mut eval =
+            Self::from_index(request, RequestIndex::with_dataflow(request, dataflow), progress);
+        eval.measured_inputs =
+            dataflow.reads_measurements().then(|| dataflow::MeasuredInputs::new(dataflow, data));
+        eval
+    }
+
+    #[cfg(test)]
     fn new(request: &'req Request, progress: Option<&'prog mut dyn FnMut(ProgressEvent)>) -> Self {
-        let index = RequestIndex::new(request);
+        Self::from_index(request, RequestIndex::new(request), progress)
+    }
+
+    fn from_index(
+        request: &'req Request,
+        index: RequestIndex<'req>,
+        progress: Option<&'prog mut dyn FnMut(ProgressEvent)>,
+    ) -> Self {
         let folded_into_union = exact_eval::union_run_intermediates(&index);
         let needs_brep = exact_brep_demands(&index);
         Self {
@@ -2030,6 +1872,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
             sketches: HashMap::new(),
             content_seeds: HashMap::new(),
             data_ancestors: HashMap::new(),
+            measured_inputs: None,
             #[cfg(test)]
             parallel_worker_threads: HashSet::new(),
             progress,
@@ -2301,141 +2144,13 @@ fn prove_part_for_export(
     Ok(())
 }
 
-struct DataflowResolution {
-    errors: BTreeMap<String, String>,
-    ancestors: HashMap<String, Vec<String>>,
-}
-
-/// Evaluate all `Maths & List` (`f(x)`) dataflow nodes in `request`, apply any
-/// wires that target CAD node parameter ports onto `node.values` (folding their
-/// digest into `node.cache.key`), and strip dataflow nodes/edges before B-rep
-/// evaluation so geometry evaluators never see data-only nodes.
-fn resolve_dataflow_wires(request: &mut Request) -> DataflowResolution {
-    let data_ids: HashSet<String> = request
-        .nodes
-        .iter()
-        .filter(|n| data_eval::is_data_node(&n.node_type))
-        .map(|n| n.id.clone())
-        .collect();
-    let has_script = request.nodes.iter().any(|n| n.node_type == "script");
-    if data_ids.is_empty() && !has_script {
-        return DataflowResolution { errors: BTreeMap::new(), ancestors: HashMap::new() };
-    }
-
-    // Capture upstream dataflow ancestors per non-data node before stripping
-    // data-only nodes from the request so body provenance traces all the way
-    // back through Math, List, and Parameters nodes.
-    let mut incoming_data: HashMap<&str, Vec<&str>> = HashMap::new();
-    for conn in &request.connections {
-        if data_ids.contains(&conn.from) {
-            incoming_data.entry(conn.to.as_str()).or_default().push(conn.from.as_str());
-        }
-    }
-    fn collect_data_ancestors<'a>(
-        node_id: &'a str,
-        incoming_data: &HashMap<&'a str, Vec<&'a str>>,
-        visited: &mut HashSet<&'a str>,
-        out: &mut Vec<String>,
-    ) {
-        if let Some(sources) = incoming_data.get(node_id) {
-            for &from in sources {
-                if !visited.insert(from) {
-                    continue;
-                }
-                collect_data_ancestors(from, incoming_data, visited, out);
-                push_provenance(out, from);
-            }
-        }
-    }
-    let mut ancestors: HashMap<String, Vec<String>> = HashMap::new();
-    for node in &request.nodes {
-        if data_ids.contains(&node.id) {
-            continue;
-        }
-        let mut visited = HashSet::new();
-        let mut chain = Vec::new();
-        collect_data_ancestors(&node.id, &incoming_data, &mut visited, &mut chain);
-        if !chain.is_empty() {
-            ancestors.insert(node.id.clone(), chain);
-        }
-    }
-
-    let data_nodes: Vec<data_eval::DataNodeRef<'_>> = request
-        .nodes
-        .iter()
-        .map(|n| data_eval::DataNodeRef {
-            id: &n.id,
-            node_type: &n.node_type,
-            values: &n.values,
-            suppressed: n.suppressed,
-        })
-        .collect();
-    let data_conns: Vec<data_eval::DataConnectionRef<'_>> = request
-        .connections
-        .iter()
-        .map(|c| data_eval::DataConnectionRef {
-            from: &c.from,
-            out: &c.out,
-            to: &c.to,
-            input: &c.input,
-        })
-        .collect();
-    let eval_out = data_eval::evaluate_data_nodes_with_boundaries(&data_nodes, &data_conns);
-
-    let mut overlays: HashMap<String, BTreeMap<String, serde_json::Value>> = HashMap::new();
-    for conn in &request.connections {
-        if data_ids.contains(&conn.to) {
-            continue;
-        }
-        let Some(val) = eval_out.output_value(&conn.from, &conn.out) else {
-            continue;
-        };
-        let json_val = match val.as_number() {
-            Some(n) if matches!(val, data_eval::DataValue::Number(_)) => serde_json::json!(n),
-            Some(n) if matches!(val, data_eval::DataValue::List(items) if items.len() == 1) => {
-                serde_json::json!(n)
-            }
-            _ => val.to_json(),
-        };
-        overlays.entry(conn.to.clone()).or_default().insert(conn.input.clone(), json_val);
-    }
-
-    for node in &mut request.nodes {
-        let Some(ports) = overlays.remove(&node.id) else {
-            continue;
-        };
-        let mut values = match &node.values {
-            serde_json::Value::Object(map) => map.clone(),
-            _ => serde_json::Map::new(),
-        };
-        let mut resolved_overlay = BTreeMap::new();
-        for (port, val) in ports {
-            let field = match (node.node_type.as_str(), port.as_str()) {
-                ("fillet", "length") => "radius".to_owned(),
-                ("chamfer", "length") => "distance".to_owned(),
-                _ => port,
-            };
-            resolved_overlay.insert(field.clone(), val.clone());
-            values.insert(field, val);
-        }
-        node.values = serde_json::Value::Object(values);
-        if !resolved_overlay.is_empty()
-            && let Some(cache) = node.cache.as_mut()
-            && let Some(key) = cache.key.as_mut()
-        {
-            let digest = serde_json::to_string(&resolved_overlay).unwrap_or_default();
-            *key = format!("{key}#data:{:016x}", fnv_seed(&digest));
-        }
-    }
-
-    request.connections.retain(|c| !data_ids.contains(&c.from) && !data_ids.contains(&c.to));
-    request.nodes.retain(|n| !data_ids.contains(&n.id));
-
-    DataflowResolution { errors: eval_out.errors.into_iter().collect(), ancestors }
-}
-
-fn resolve_script_expressions(request: &mut Request) -> BTreeMap<String, String> {
+fn resolve_script_expressions(
+    request: &mut Request,
+    dataflow: &dataflow::Dataflow,
+) -> BTreeMap<String, String> {
     let mut param_scope = BTreeMap::new();
+    // Outputs of scripts that run with other inputs than the stored ones, by script.
+    let mut unset = BTreeMap::new();
     let mut errors = BTreeMap::new();
 
     for node in &request.nodes {
@@ -2456,12 +2171,20 @@ fn resolve_script_expressions(request: &mut Request) -> BTreeMap<String, String>
         };
         match script_rhai::evaluate_script_params(code, &node.values) {
             Ok(Some(params)) => {
+                let is_unset = dataflow.has_unset_inputs(node);
                 for (key, value) in params {
+                    if is_unset {
+                        unset.insert(format!("{}_{}", node.id, key), node.id.clone());
+                        unset.insert(key, node.id.clone());
+                        continue;
+                    }
                     param_scope.insert(format!("{}_{}", node.id, key), value.clone());
                     param_scope.insert(key, value);
                 }
             }
             Ok(None) => {}
+            // The script itself still runs, with its wired inputs, and reports its own errors.
+            Err(_) if dataflow.has_unset_inputs(node) => {}
             Err(error) => {
                 errors.insert(node.id.clone(), error);
             }
@@ -2484,6 +2207,16 @@ fn resolve_script_expressions(request: &mut Request) -> BTreeMap<String, String>
                     values.insert(field.clone(), value);
                 }
                 Err(error) => {
+                    let error = expr
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .filter(|name| !param_scope.contains_key(*name))
+                        .find_map(|name| Some((name, unset.get(name)?)))
+                        .map_or(error, |(name, script)| {
+                            format!(
+                                "{name} comes from {script}, whose wired inputs have no value \
+                                 before geometry is evaluated"
+                            )
+                        });
                     errors
                         .entry(node.id.clone())
                         .or_insert_with(|| format!("expression for {field:?}: {error}"));
@@ -2538,17 +2271,21 @@ fn evaluate_mode(
         }
         out
     };
-    let dataflow = resolve_dataflow_wires(&mut request);
-    let expr_errors = resolve_script_expressions(&mut request);
+    let mut dataflow = dataflow::Dataflow::take(&mut request);
+    let data_ancestors = std::mem::take(&mut dataflow.ancestors);
+    let mut data = dataflow.evaluator();
+    dataflow.resolve_fields(&mut request, &mut data);
+    let data_errors = data.output().errors.clone();
+    let expr_errors = resolve_script_expressions(&mut request, &dataflow);
     // Proofs are queued during this pass and start only when the guard drops at return, so
     // the critical path below never waits for one.
     let proof_guard = proof_queue::begin(&request);
-    let mut eval = Eval::new(&request, progress);
+    let mut eval = Eval::with_dataflow(&request, &dataflow, data, progress);
     for (node_id, warnings) in contract_warnings {
         eval.warnings.entry(node_id).or_default().extend(warnings);
     }
-    eval.data_ancestors = dataflow.ancestors;
-    for (node_id, error) in dataflow.errors {
+    eval.data_ancestors = data_ancestors;
+    for (node_id, error) in data_errors {
         eval.errors.entry(node_id).or_insert(error);
     }
     for (node_id, error) in expr_errors {
@@ -2585,6 +2322,7 @@ fn evaluate_mode(
     let ran_parallel = exact_only && eval.try_evaluate_exact_parallel(&evaluation_order);
     if !ran_parallel {
         for node_id in &evaluation_order {
+            eval.bind_measured_inputs(node_id);
             if eval.folded_into_union.contains(node_id) {
                 // A Union intermediate whose run is fused into the Union above it; the top node
                 // builds this body in one `union_all` when it is evaluated.
@@ -2620,6 +2358,7 @@ fn evaluate_mode(
             }
         }
     }
+    eval.finish_values(&evaluation_order);
     let loop_ms = bench_support::phase_elapsed_ms(bench_loop);
     let bench_tail = bench_support::phase_clock();
     let mesh_targets = if exact_only {
@@ -2658,6 +2397,7 @@ fn evaluate_mode(
         }
     }
     let mut exact_parts: BTreeMap<String, nodecraft_exact::ExactPart> = BTreeMap::new();
+    let mut node_curves: BTreeMap<String, Vec<Vec<[f64; 3]>>> = BTreeMap::new();
     let part_ids: Vec<String> = eval.parts.keys().cloned().collect();
     for id in part_ids {
         // Plan identity must follow geometry content, not the node id: a
@@ -2666,6 +2406,12 @@ fn evaluate_mode(
         // breakpoint after an upstream transform edit.
         let source = eval.memoized_content_seed(&id);
         let part = &eval.parts[&id];
+        if !part.sketches.is_empty() {
+            let curves = part_display_curves(part.as_ref());
+            if !curves.is_empty() {
+                node_curves.insert(id.clone(), curves);
+            }
+        }
         exact_parts.insert(id, exact_part_from(part.as_ref(), source));
     }
     // Exact export is a blocking boundary: the exporter's realised bodies are proved before
@@ -2675,7 +2421,6 @@ fn evaluate_mode(
         let exporters: Vec<&Node> = eval
             .index
             .nodes()
-            .iter()
             .filter(|node| {
                 !node.suppressed
                     && evaluation_order_set.contains(&node.id)
@@ -2703,7 +2448,6 @@ fn evaluate_mode(
             let effect_nodes: Vec<Node> = eval
                 .index
                 .nodes()
-                .iter()
                 .filter(|node| !node.suppressed && evaluation_order_set.contains(&node.id))
                 .cloned()
                 .collect();
@@ -2855,14 +2599,26 @@ fn evaluate_mode(
     });
     let mut node_reports: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
     for (node_id, part) in &eval.parts {
+        let input = |ports: &[&str]| match eval.index.first_incoming_any(node_id, ports) {
+            Some(link) => match eval.parts.get(&link.from) {
+                Some(part) => Ok(Some(part.clone())),
+                None => Err(format!("input node {:?} has no Part", link.from)),
+            },
+            None => Ok(None),
+        };
         if let Some(node) = eval.index.node(node_id)
             && !node.suppressed
             && let Some(builtin) = crate::nodes::find(&node.node_type)
-            && let Some(report) = builtin.node_report(crate::nodes::NodeView::from(node), part)
+            && let Some(report) =
+                builtin.node_report_from_inputs(crate::nodes::NodeView::from(node), part, &input)
             && !report.is_empty()
         {
             node_reports.insert(node_id.clone(), report);
         }
+    }
+    for (node_id, outputs) in eval.measured_reports() {
+        let report = node_reports.entry(node_id.clone()).or_default();
+        report.insert(data_eval::OUTPUTS_REPORT_KEY.to_owned(), outputs);
     }
     let response = Response {
         request_id,
@@ -2893,6 +2649,7 @@ fn evaluate_mode(
         meshes: mesh_payloads,
         diagnostics: eval.diagnostics,
         exact_parts,
+        node_curves,
         tessellation_diagnostics: eval.tessellation_diagnostics,
         proof_generation: proof_guard.generation(),
     }
@@ -3582,6 +3339,72 @@ mod tests {
             assert!((color[0] - 1.0).abs() < 1.0e-5, "{color:?}");
             assert!(color[1].abs() < 1.0e-5, "{color:?}");
             assert!(color[2].abs() < 1.0e-5, "{color:?}");
+        }
+    }
+
+    /// Boxes painted red, green and blue, joined by Union nodes. Two boxes go through one
+    /// Boolean, three through the fused run, and each keeps its colour either way.
+    #[test]
+    fn union_nodes_keep_the_colour_of_every_painted_body() {
+        const COLOURS: [(&str, [f32; 3]); 3] = [
+            ("#ff0000", [1.0, 0.0, 0.0]),
+            ("#00ff00", [0.0, 1.0, 0.0]),
+            ("#0000ff", [0.0, 0.0, 1.0]),
+        ];
+        // Each box is set back from the last, so no two share a side.
+        let side = |k: usize| 20.0 - 4.0 * k as f64;
+        let offset = |k: usize| 15.0 * k as f64;
+        for count in [2, 3] {
+            let (mut nodes, mut links) = (Vec::new(), Vec::new());
+            let mut link = |from: &str, to: &str, port: &str| {
+                links.push(serde_json::json!({"from": from, "to": to, "in": port, "out": "shape"}));
+            };
+            for k in 0..count {
+                let ids = ["box", "look", "move"].map(|kind| format!("{kind}{k}"));
+                let [solid, look, moved] = &ids;
+                nodes.push(serde_json::json!({"id": solid, "type": "primitive", "values": {
+                    "primitiveType": "box", "length": side(k), "width": side(k), "height": side(k)}}));
+                nodes.push(serde_json::json!({
+                    "id": look, "type": "look", "values": {"color": COLOURS[k].0}}));
+                nodes.push(serde_json::json!({
+                    "id": moved, "type": "translate", "values": {"x": offset(k)}}));
+                link(solid, look, "shape");
+                link(look, moved, "shape");
+            }
+            let mut joined = "move0".to_owned();
+            for k in 1..count {
+                let union = format!("union{k}");
+                nodes.push(serde_json::json!({
+                    "id": union, "type": "boolean", "values": {"mode": "union"}}));
+                link(&joined, &union, "a");
+                link(&format!("move{k}"), &union, "b");
+                joined = union;
+            }
+            let request: Request = serde_json::from_value(serde_json::json!({
+                "requestId": 1, "targets": [joined], "meshTargets": [joined], "binaryMesh": false,
+                "nodes": nodes, "connections": links,
+            }))
+            .expect("request");
+            let output = evaluate_exact(request, EngineCache::new(), None);
+            assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+            let part = output.exact_parts.get(&joined).expect("the union");
+            assert_eq!(part.bodies.len(), 1, "{count} boxes make one body");
+            let brep = &part.bodies[0].brep;
+            for face in brep.faces() {
+                let p = face.inner_point().expect("a point inside the face");
+                let near = |a: f64, b: f64| (a - b).abs() < 1.0e-6;
+                let from = (0..count)
+                    .find(|&k| {
+                        let half = side(k) / 2.0;
+                        [p.x - offset(k), p.y, p.z].iter().any(|d| near(d.abs(), half))
+                    })
+                    .expect("a box's face");
+                assert_eq!(
+                    brep.face_colors().get(&face.id()),
+                    Some(&COLOURS[from].1),
+                    "{count} boxes: the face at {p:?}"
+                );
+            }
         }
     }
 
@@ -6653,7 +6476,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fails after scx port: scx loft rejects sections whose curve ends do not meet exactly ('does not end where the next one starts')"]
     fn loft_uses_the_solidcore_skin_builder() {
         let request: Request = serde_json::from_value(serde_json::json!({
             "requestId": 1,
@@ -6716,7 +6538,7 @@ mod tests {
     }
 
     #[test]
-    fn spline_generator_feeds_surface_loft() {
+    fn spline_generator_feeds_a_surface_loft() {
         let points = serde_json::json!([
             {"x": -40.0, "y": 0.0},
             {"x": -15.0, "y": 25.0},
@@ -6730,12 +6552,12 @@ mod tests {
             "nodes": [
                 {"id": "curve", "type": "spline", "values": {"points": points, "degree": 3, "control": false, "periodic": false}, "cache": {"key": "curve", "state": "cached"}},
                 {"id": "top", "type": "translate", "values": {"z": 10}, "cache": {"key": "top", "state": "cached"}},
-                {"id": "loft", "type": "surfaceloft", "values": {"ruled": 1}, "cache": {"key": "loft", "state": "cached"}}
+                {"id": "loft", "type": "loft", "values": {"ruled": 1, "result": "surface"}, "cache": {"key": "loft", "state": "cached"}}
             ],
             "connections": [
                 {"from": "curve", "to": "top", "in": "shape", "out": "sketch"},
-                {"from": "curve", "to": "loft", "in": "sections", "out": "sketch"},
-                {"from": "top", "to": "loft", "in": "sections", "out": "shape"}
+                {"from": "curve", "to": "loft", "in": "bottom", "out": "sketch"},
+                {"from": "top", "to": "loft", "in": "top", "out": "shape"}
             ]
         })).expect("request");
         let output = evaluate(request, EngineCache::new(), None);
@@ -6750,7 +6572,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "fails after scx port: scx loft rejects sections whose curve ends do not meet exactly ('does not end where the next one starts')"]
     fn surface_loft_has_no_end_caps() {
         let mut sketch = crate::sketch::Sketch::new();
         let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
@@ -6770,14 +6591,14 @@ mod tests {
                 {"id": "sketch", "type": "sketch", "values": values, "cache": {"key": "sketch", "state": "cached"}},
                 {"id": "top-at", "type": "translate", "values": {"z": 10}, "cache": {"key": "top-at", "state": "cached"}},
                 {"id": "top2-at", "type": "translate", "values": {"z": 20}, "cache": {"key": "top2-at", "state": "cached"}},
-                {"id": "loft", "type": "surfaceloft", "values": {"ruled": 1}, "cache": {"key": "loft", "state": "cached"}}
+                {"id": "loft", "type": "loft", "values": {"ruled": 1, "result": "surface"}, "cache": {"key": "loft", "state": "cached"}}
             ],
             "connections": [
                 {"from": "sketch", "to": "top-at", "in": "shape", "out": "sketch"},
                 {"from": "sketch", "to": "top2-at", "in": "shape", "out": "sketch"},
-                {"from": "sketch", "to": "loft", "in": "sections", "out": "sketch"},
+                {"from": "sketch", "to": "loft", "in": "bottom", "out": "sketch"},
                 {"from": "top-at", "to": "loft", "in": "sections", "out": "shape"},
-                {"from": "top2-at", "to": "loft", "in": "sections", "out": "shape"}
+                {"from": "top2-at", "to": "loft", "in": "top", "out": "shape"}
             ]
         })).expect("request");
         let output = evaluate(request, EngineCache::new(), None);
@@ -6832,12 +6653,12 @@ mod tests {
             "nodes": [
                 {"id": "sketch", "type": "sketch", "values": values, "cache": {"key": "sketch", "state": "cached"}},
                 {"id": "top-at", "type": "translate", "values": {"z": 10}, "cache": {"key": "top-at", "state": "cached"}},
-                {"id": "loft", "type": "surfaceloft", "values": {"ruled": 1}, "cache": {"key": "loft", "state": "cached"}}
+                {"id": "loft", "type": "loft", "values": {"ruled": 1, "result": "surface"}, "cache": {"key": "loft", "state": "cached"}}
             ],
             "connections": [
                 {"from": "sketch", "to": "top-at", "in": "shape", "out": "sketch"},
-                {"from": "sketch", "to": "loft", "in": "sections", "out": "sketch"},
-                {"from": "top-at", "to": "loft", "in": "sections", "out": "shape"}
+                {"from": "sketch", "to": "loft", "in": "bottom", "out": "sketch"},
+                {"from": "top-at", "to": "loft", "in": "top", "out": "shape"}
             ]
         })).expect("request");
         let output = evaluate(request, EngineCache::new(), None);
@@ -7103,7 +6924,7 @@ mod tests {
         distance: f64,
     ) -> Result<nodecraft_solidcore::Brep, String> {
         let mut kernel = nodecraft_solidcore::ScxSession::new();
-        super::sketch_extrude_brep(&mut kernel, output, distance)?
+        super::sketch_extrude_brep(&mut kernel, output, [0.0, distance])?
             .into_brep()
             .map_err(|error| format!("Extrude: {error}"))
     }
@@ -7163,7 +6984,7 @@ mod tests {
     fn sketch_extrude_uses_the_lent_worker_kernel() {
         let output = std::sync::Arc::new(SketchOutput::new(rounded_profile_sketch()));
         let task = |output: std::sync::Arc<SketchOutput>| {
-            crate::node_task::ExactNodeTask::ExtrudeSketch { output, amount: 10.0 }
+            crate::node_task::ExactNodeTask::ExtrudeSketch { output, span: [0.0, 10.0] }
         };
 
         // The upstream-default-kernel half (partial arc as NURBS) had no scx equivalent: the
@@ -7844,18 +7665,6 @@ mod tests {
     }
 
     #[test]
-    fn loft_profile_sampling_keeps_arc_curvature() {
-        let mut sketch = crate::sketch::Sketch::new();
-        sketch.add_circle(crate::sketch::Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
-        let points = sketch_profile_points(&SketchOutput::new(sketch)).expect("profile");
-        assert!(points.len() > 64);
-        for (x, y, _) in points {
-            let radius = (x * x + y * y).sqrt();
-            assert!((radius - 10.0).abs() < 0.02, "arc chord point radius {radius}");
-        }
-    }
-
-    #[test]
     fn exports_boolean_of_sketch_loft_exact() {
         let mut sketch = crate::sketch::Sketch::new();
         let a = sketch.add_point(crate::sketch::Vec2::new(-10.0, -10.0), None).unwrap();
@@ -8039,8 +7848,13 @@ mod tests {
             provenance: Vec::new(),
             face_origins: Vec::new(),
         };
-        let part =
-            Part { bodies: vec![body.clone(), body], sketches: Vec::new(), datums: Vec::new() };
+        let part = Part {
+            bodies: vec![body.clone(), body],
+            sketches: Vec::new(),
+            datums: Vec::new(),
+            physics: None,
+            optics: None,
+        };
         let exact = exact_part_from(&part, 999);
         assert_eq!(exact.bodies[0].key, exact.bodies[1].key);
         assert_eq!(exact.bodies[0].key, nodecraft_exact::BodyKey::new(41, 3));

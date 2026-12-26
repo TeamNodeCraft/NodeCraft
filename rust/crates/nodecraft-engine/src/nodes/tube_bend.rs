@@ -16,8 +16,7 @@ use scx_boolean::BooleanOp;
 use super::{BuiltinNode, NodeView, PartEval};
 use crate::data_eval::DataValue;
 use crate::node_task::{ExactNodeTask, NodeOutput, TaskResult};
-use crate::sketch::CurveKind;
-use crate::{Part, RequestIndex, SketchOutput, contract_number};
+use crate::{Part, RequestIndex, contract_number};
 
 /// Minimum turn angle (degrees) at an interior vertex to register as a bend.
 const MIN_BEND_ANGLE_DEG: f64 = 1.0;
@@ -91,7 +90,7 @@ impl BuiltinNode for TubeBendNode {
             return Err("Tube Bend: minBendRadius must be non-negative and finite.".into());
         }
 
-        let pts = extract_path_polyline_3d(&path)?;
+        let pts = path.world_path()?;
         let analysis = analyze_tube_bends(&pts, min_bend_radius);
         if !analysis.warnings.is_empty() {
             ctx.warn(analysis.warnings.clone());
@@ -125,6 +124,18 @@ impl BuiltinNode for TubeBendNode {
         Ok(part)
     }
 
+    fn data_outputs(
+        &self,
+        node: NodeView<'_>,
+        _part: &Part,
+        ctx: &mut dyn PartEval,
+    ) -> Result<super::DataOutputs, String> {
+        let path = ctx.input_sketch("path")?.ok_or("Tube Bend has no path input")?;
+        let min_bend_radius = contract_number("tubebend", node.values, "minBendRadius");
+        let points = path.world_path()?;
+        Ok(analyze_tube_bends(&points, min_bend_radius).data_outputs().into_iter().collect())
+    }
+
     fn export_terminal(&self) -> bool {
         true
     }
@@ -144,47 +155,6 @@ impl BuiltinNode for TubeBendNode {
     ) -> Option<Vec<String>> {
         Some(vec![node.id.to_owned()])
     }
-}
-
-/// Extract an ordered 3D world-space polyline from a `SketchOutput` (3D spline,
-/// helix, or 2D sketch curves).
-pub(crate) fn extract_path_polyline_3d(path: &SketchOutput) -> Result<Vec<[f64; 3]>, String> {
-    if let Some(pts) = path.path_3d_world() {
-        let dedup = dedup_points(&pts, 1.0e-6);
-        if dedup.len() >= 2 {
-            return Ok(dedup);
-        }
-    }
-
-    let mut segments: Vec<Vec<[f64; 3]>> = Vec::new();
-    for (index, curve) in path.sketch.curves.iter().enumerate() {
-        if curve.construction || curve.centerline {
-            continue;
-        }
-        let seg_pts: Vec<[f64; 3]> = match &curve.kind {
-            CurveKind::Line { a, b } => {
-                let (Some(pa), Some(pb)) = (path.sketch.point(*a), path.sketch.point(*b)) else {
-                    continue;
-                };
-                vec![path.point(pa.x, pa.y), path.point(pb.x, pb.y)]
-            }
-            _ => path.sketch.polyline(index).into_iter().map(|p| path.point(p.x, p.y)).collect(),
-        };
-        let cleaned = dedup_points(&seg_pts, 1.0e-6);
-        if cleaned.len() >= 2 {
-            segments.push(cleaned);
-        }
-    }
-
-    if segments.is_empty() {
-        return Err("Tube Bend path contains no curve geometry.".into());
-    }
-
-    let chained = chain_polylines(segments);
-    if chained.len() < 2 {
-        return Err("Tube Bend path has fewer than two distinct points.".into());
-    }
-    Ok(chained)
 }
 
 /// Analyze centerline cut length, interior bends (LRA records), and minimum
@@ -577,66 +547,6 @@ fn max_turn_angle_deg(pts: &[[f64; 3]]) -> f64 {
     max_deg
 }
 
-fn dedup_points(pts: &[[f64; 3]], tol: f64) -> Vec<[f64; 3]> {
-    let mut out: Vec<[f64; 3]> = Vec::with_capacity(pts.len());
-    for &p in pts {
-        if out.last().is_none_or(|&prev| dist3(prev, p) > tol) {
-            out.push(p);
-        }
-    }
-    out
-}
-
-fn chain_polylines(mut segs: Vec<Vec<[f64; 3]>>) -> Vec<[f64; 3]> {
-    if segs.is_empty() {
-        return Vec::new();
-    }
-    let tol = 1.0e-4;
-    let mut chain = segs.remove(0);
-    while !segs.is_empty() {
-        let tail = *chain.last().expect("non-empty chain");
-        let head = chain[0];
-        let mut matched: Option<(usize, bool, bool)> = None;
-        for (idx, seg) in segs.iter().enumerate() {
-            let s_start = seg[0];
-            let s_end = *seg.last().expect("non-empty seg");
-            if dist3(tail, s_start) <= tol {
-                matched = Some((idx, false, false));
-                break;
-            }
-            if dist3(tail, s_end) <= tol {
-                matched = Some((idx, true, false));
-                break;
-            }
-            if dist3(head, s_end) <= tol {
-                matched = Some((idx, false, true));
-                break;
-            }
-            if dist3(head, s_start) <= tol {
-                matched = Some((idx, true, true));
-                break;
-            }
-        }
-        let Some((idx, reverse, prepend)) = matched else {
-            let next = segs.remove(0);
-            chain.extend(next);
-            continue;
-        };
-        let mut seg = segs.remove(idx);
-        if reverse {
-            seg.reverse();
-        }
-        if prepend {
-            seg.pop();
-            seg.extend(chain);
-            chain = seg;
-        } else {
-            chain.extend(seg.into_iter().skip(1));
-        }
-    }
-    dedup_points(&chain, 1.0e-6)
-}
-
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -675,6 +585,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::SketchOutput;
     use crate::nodes::{
         ExportInput, InputSection, InputState, NodeDiagnostic, ProfileInput, StepImport, UnionRun,
     };

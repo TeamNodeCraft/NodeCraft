@@ -326,4 +326,50 @@ rail = path(along: [[0, -10, 0], [40, -10, 0]])
         assert!(out.paths[0].points.len() > 10, "smooth curve should be interpolated");
         assert_eq!(out.paths[1].points.len(), 2, "polyline path should preserve vertices");
     }
+
+    #[test]
+    fn partdown_circle_and_rounded_rect_extrude_as_exact_analytic_breps() {
+        let mut kernel = Kernel::new();
+        let cyl_code = r#"
+partdown 2
+part "Smooth Cylinder" {
+  sketch s on xy { outline = circle(d: 36) }
+  cyl = extrude(s, 24)
+}
+"#;
+        let (bodies, _) = run_partdown_script_with_named_inputs(
+            &mut kernel,
+            cyl_code,
+            &serde_json::Map::new(),
+            Vec::new(),
+        )
+        .expect("circle extrude");
+        assert_eq!(bodies.len(), 1);
+        let cyl_faces = bodies[0].brep().faces().count();
+        assert_eq!(
+            cyl_faces, 3,
+            "analytic circle extrude must have 3 faces (2 caps + 1 smooth cylinder), not {cyl_faces} faceted planes"
+        );
+
+        let rrect_code = r#"
+partdown 2
+part "Smooth Rounded Rect" {
+  sketch s on xy { outline = rect(42, 42, corner: 4) }
+  body = extrude(s, 10)
+}
+"#;
+        let (rbodies, _) = run_partdown_script_with_named_inputs(
+            &mut kernel,
+            rrect_code,
+            &serde_json::Map::new(),
+            Vec::new(),
+        )
+        .expect("rounded rect extrude");
+        assert_eq!(rbodies.len(), 1);
+        let rrect_faces = rbodies[0].brep().faces().count();
+        assert_eq!(
+            rrect_faces, 10,
+            "analytic rounded rect extrude must have 10 faces (2 caps + 4 flats + 4 cylindrical corners), not {rrect_faces}"
+        );
+    }
 }

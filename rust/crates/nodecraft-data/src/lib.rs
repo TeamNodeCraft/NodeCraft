@@ -347,31 +347,309 @@ pub fn evaluate_data_nodes_with_script_eval(
     connections: &[DataConnectionRef<'_>],
     script_eval: Option<ScriptDataEvaluator>,
 ) -> DataEvalOutput {
-    let by_id: HashMap<&str, DataNodeRef<'_>> = nodes.iter().map(|n| (n.id, *n)).collect();
-    let mut incoming: HashMap<&str, Vec<DataConnectionRef<'_>>> = HashMap::new();
-    for &link in connections {
-        incoming.entry(link.to).or_default().push(link);
-    }
+    let mut evaluator = DataEvaluator::new(nodes, connections, script_eval);
+    evaluator.evaluate_all(&|_, _| None);
+    evaluator.into_output()
+}
 
-    let mut out = DataEvalOutput::default();
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
+/// Answers `(node id, output port)` for a node this crate does not evaluate: the value, the
+/// reason there is none, or `None` when the output carries geometry.
+pub type ExternalOutputs<'e> = dyn Fn(&str, &str) -> Option<Result<DataValue, String>> + 'e;
 
-    for node in nodes {
-        if is_data_node(node.node_type) || (script_eval.is_some() && node.node_type == "script") {
-            eval_one(
-                node.id,
-                "",
-                &by_id,
-                &incoming,
-                &mut visiting,
-                &mut visited,
-                &mut out,
-                script_eval,
-            );
+/// Evaluates dataflow nodes on demand, each one once.
+///
+/// The engine keeps one evaluator for a whole evaluation and reads a node as soon as the geometry
+/// it measures is ready. Callers that only have data nodes evaluate all of them.
+pub struct DataEvaluator<'a> {
+    order: Vec<&'a str>,
+    by_id: HashMap<&'a str, DataNodeRef<'a>>,
+    incoming: HashMap<&'a str, Vec<DataConnectionRef<'a>>>,
+    script_eval: Option<ScriptDataEvaluator>,
+    visiting: HashSet<&'a str>,
+    visited: HashSet<&'a str>,
+    /// Why a node has no value to give. A reader repeats this first cause, not the message of
+    /// every node in between.
+    causes: HashMap<&'a str, String>,
+    /// Port names of the nodes with one value per port.
+    ports: HashMap<&'a str, Vec<String>>,
+    output: DataEvalOutput,
+}
+
+impl<'a> DataEvaluator<'a> {
+    #[must_use]
+    pub fn new(
+        nodes: &[DataNodeRef<'a>],
+        connections: &[DataConnectionRef<'a>],
+        script_eval: Option<ScriptDataEvaluator>,
+    ) -> Self {
+        let mut incoming: HashMap<&str, Vec<DataConnectionRef<'_>>> = HashMap::new();
+        for &link in connections {
+            incoming.entry(link.to).or_default().push(link);
+        }
+        Self {
+            order: nodes.iter().map(|node| node.id).collect(),
+            by_id: nodes.iter().map(|node| (node.id, *node)).collect(),
+            incoming,
+            script_eval,
+            visiting: HashSet::new(),
+            visited: HashSet::new(),
+            causes: HashMap::new(),
+            ports: HashMap::new(),
+            output: DataEvalOutput::default(),
         }
     }
-    out
+
+    #[must_use]
+    pub fn output(&self) -> &DataEvalOutput {
+        &self.output
+    }
+
+    #[must_use]
+    pub fn into_output(self) -> DataEvalOutput {
+        self.output
+    }
+
+    /// Fail `node_id` with `error` without evaluating it.
+    pub fn refuse(&mut self, node_id: &str, error: &str) {
+        let Some(node) = self.by_id.get(node_id) else { return };
+        self.visited.insert(node.id);
+        self.causes.insert(node.id, error.to_owned());
+        self.output.errors.insert(node_id.to_owned(), error.to_owned());
+    }
+
+    pub fn evaluate_all(&mut self, external: &ExternalOutputs<'_>) {
+        for id in self.order.clone() {
+            self.evaluate(id, external);
+        }
+    }
+
+    /// The value of output `port` of `node_id`, or the reason it has none. `None` when the output
+    /// carries geometry.
+    pub fn value(
+        &mut self,
+        node_id: &str,
+        port: &str,
+        external: &ExternalOutputs<'_>,
+    ) -> Option<Result<DataValue, String>> {
+        let Some(&node) = self.by_id.get(node_id).filter(|node| self.evaluates(node)) else {
+            return external(node_id, port);
+        };
+        self.evaluate(node.id, external);
+        if self.visiting.contains(node.id) {
+            return Some(Err("cycle in dataflow graph".to_owned()));
+        }
+        if let Some(cause) = self.causes.get(node.id) {
+            return Some(Err(cause.clone()));
+        }
+        if let Some(value) = self.output.port_values.get(&(node_id.to_owned(), port.to_owned())) {
+            return Some(Ok(value.clone()));
+        }
+        let value = self.output.values.get(node.id)?;
+        // A document without a port name, or with the default one, means the main output.
+        let named = !matches!(port, "" | "shape");
+        let known = match self.ports.get(node.id) {
+            Some(ports) if named => Err(ports.iter().map(String::as_str).collect::<Vec<_>>()),
+            None if named && node.node_type != "script" => {
+                match nodecraft_node_contract::output_ports(node.node_type) {
+                    Some(ports) if !ports.contains(&port) => Err(ports.to_vec()),
+                    _ => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        };
+        Some(match known {
+            Ok(()) => Ok(value.clone()),
+            Err(ports) => Err(no_output(node.id, port, &ports)),
+        })
+    }
+
+    fn evaluates(&self, node: &DataNodeRef<'_>) -> bool {
+        is_data_node(node.node_type)
+            || matches!(node.node_type, "time" | "wave" | "keyframe")
+            || (self.script_eval.is_some() && node.node_type == "script")
+    }
+
+    /// The values on the wires into `node`, checked against the fields they set.
+    fn wired_inputs(
+        &mut self,
+        node: DataNodeRef<'a>,
+        external: &ExternalOutputs<'_>,
+    ) -> HashMap<&'a str, Result<DataValue, WireError>> {
+        let mut wired = HashMap::new();
+        if matches!(node.node_type, "time" | "wave" | "keyframe") {
+            return wired;
+        }
+        for link in self.incoming.get(node.id).cloned().unwrap_or_default() {
+            let value = match self.value(link.from, link.out, external) {
+                Some(Ok(value)) => {
+                    wired_field_value(node.node_type, node.values, link.input, value)
+                        .map_err(|message| WireError { message, cause: None })
+                }
+                Some(Err(cause)) => Err(WireError::missing(link.input, link.from, link.out, cause)),
+                // A Script takes geometry on any input.
+                None if node.node_type == "script" => continue,
+                None => {
+                    let cause = geometry_output(link.from);
+                    Err(WireError::missing(link.input, link.from, link.out, cause))
+                }
+            };
+            wired.entry(link.input).or_insert(value);
+        }
+        wired
+    }
+
+    /// Evaluate `id` and the data nodes it reads, unless that is already done.
+    pub fn evaluate(&mut self, id: &str, external: &ExternalOutputs<'_>) {
+        let Some(&node) = self.by_id.get(id).filter(|node| self.evaluates(node)) else { return };
+        if self.visited.contains(id) || !self.visiting.insert(node.id) {
+            return;
+        }
+        let mut wired = self.wired_inputs(node, external);
+        let result = if node.suppressed {
+            match wired.remove("list").or_else(|| wired.remove("a")) {
+                Some(passthrough) => passthrough.map(|value| suppressed_output(&node, value)),
+                None => {
+                    self.causes.insert(node.id, format!("{id} is suppressed"));
+                    Ok(suppressed_output(&node, DataValue::List(Vec::new())))
+                }
+            }
+        } else {
+            let mut values = HashMap::with_capacity(wired.len());
+            let mut failed = Vec::new();
+            for (input, value) in wired {
+                match value {
+                    Ok(value) => {
+                        values.insert(input, value);
+                    }
+                    Err(error) => failed.push((input, error)),
+                }
+            }
+            match failed.into_iter().min_by_key(|(input, _)| *input) {
+                Some((_, error)) => Err(error),
+                None => evaluate_node(&node, &values, self.script_eval)
+                    .map_err(|message| WireError { message, cause: None }),
+            }
+        };
+        self.visiting.remove(node.id);
+        self.visited.insert(node.id);
+
+        let out = &mut self.output;
+        match result {
+            Ok(NodeEvalResult::None) => {}
+            Ok(NodeEvalResult::Single(val)) => {
+                if node.node_type == "populate" {
+                    out.port_values.insert((id.to_owned(), "points".to_owned()), val.clone());
+                }
+                out.values.insert(id.to_owned(), val);
+            }
+            Ok(NodeEvalResult::Multi(ports)) => {
+                let mut preview = Vec::with_capacity(ports.len());
+                let mut names = Vec::with_capacity(ports.len());
+                for (port, val) in ports {
+                    names.push(port.clone());
+                    out.port_values.insert((id.to_owned(), port), val.clone());
+                    preview.push(val);
+                }
+                self.ports.insert(node.id, names);
+                out.values.insert(id.to_owned(), DataValue::List(preview));
+            }
+            Err(WireError { message, cause }) => {
+                self.causes
+                    .insert(node.id, cause.unwrap_or_else(|| format!("{id} failed: {message}")));
+                out.errors.insert(id.to_owned(), message);
+            }
+        }
+    }
+}
+
+/// An input that cannot be used.
+struct WireError {
+    message: String,
+    /// Set when the value is missing upstream, which is what a reader has to know.
+    cause: Option<String>,
+}
+
+impl WireError {
+    fn missing(input: &str, from: &str, out: &str, cause: String) -> Self {
+        Self { message: missing_value(input, from, out, &cause), cause: Some(cause) }
+    }
+}
+
+/// The error of an input whose wire carries no value.
+#[must_use]
+pub fn missing_value(input: &str, from: &str, out: &str, cause: &str) -> String {
+    format!("{input} is wired to {from}.{out}, which has no value: {cause}")
+}
+
+/// The cause of a missing value when `from` does not have the output `port`.
+#[must_use]
+pub fn no_output(from: &str, port: &str, ports: &[&str]) -> String {
+    format!("{from} has no output {port:?} (it has {})", ports.join(", "))
+}
+
+/// The cause of a missing value when the output is a shape, a sketch or a datum.
+#[must_use]
+pub fn geometry_output(from: &str) -> String {
+    format!("{from} gives geometry on that output")
+}
+
+/// `value` as the field `input` of a node takes it.
+///
+/// The contract decides: a number or switch field takes exactly one value (a list of one counts),
+/// and a point, rotation or text field of a geometry node takes what its reader can read. Anything
+/// else is an error that names the field. Fields the contract does not know and the inputs of data
+/// nodes, which take any list, get `value` unchanged.
+pub fn wired_field_value(
+    node_type: &str,
+    values: &Value,
+    input: &str,
+    value: DataValue,
+) -> Result<DataValue, String> {
+    use nodecraft_node_contract::{ScalarField, scalar_field, unreadable_field};
+    let mut single = &value;
+    while let DataValue::List(items) = single
+        && let [item] = items.as_slice()
+    {
+        single = item;
+    }
+    let found = match single {
+        DataValue::List(items) => format!("list has {} values", items.len()),
+        DataValue::Text(_) => "value is text".to_owned(),
+        DataValue::Vec2(_) | DataValue::Vec3(_) => "value is a point".to_owned(),
+        DataValue::Quat(_) => "value is a rotation".to_owned(),
+        DataValue::Number(number) if number.is_finite() => "value is a number".to_owned(),
+        DataValue::Bool(_) => "value is on/off".to_owned(),
+        DataValue::Number(_) => "value is not finite".to_owned(),
+    };
+    let mismatch = |wanted: &str| format!("{input} needs {wanted}, but the wired {found}");
+    let Some(field) = scalar_field(node_type, values, input) else {
+        if is_data_node(node_type)
+            || unreadable_field(node_type, values, input, &value.to_json()).is_none()
+        {
+            return Ok(value);
+        }
+        return match unreadable_field(node_type, values, input, &single.to_json()) {
+            None => Ok(single.clone()),
+            Some(wanted) => Err(mismatch(wanted)),
+        };
+    };
+    match (field, single) {
+        (ScalarField::Number, DataValue::Number(number)) if number.is_finite() => {
+            return Ok(DataValue::Number(*number));
+        }
+        (ScalarField::Number, DataValue::Bool(on)) => {
+            return Ok(DataValue::Number(f64::from(u8::from(*on))));
+        }
+        (ScalarField::Switch, DataValue::Bool(on)) => return Ok(DataValue::Bool(*on)),
+        (ScalarField::Switch, DataValue::Number(number)) if number.is_finite() => {
+            return Ok(DataValue::Bool(*number != 0.0));
+        }
+        _ => {}
+    }
+    Err(mismatch(match field {
+        ScalarField::Number => "one number",
+        ScalarField::Switch => "one on/off value",
+    }))
 }
 
 enum NodeEvalResult {
@@ -380,115 +658,81 @@ enum NodeEvalResult {
     Multi(Vec<(String, DataValue)>),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_one<'a>(
-    id: &'a str,
-    out_port: &str,
-    by_id: &HashMap<&'a str, DataNodeRef<'a>>,
-    incoming: &HashMap<&'a str, Vec<DataConnectionRef<'a>>>,
-    visiting: &mut HashSet<&'a str>,
-    visited: &mut HashSet<&'a str>,
-    out: &mut DataEvalOutput,
-    script_eval: Option<ScriptDataEvaluator>,
-) -> Option<DataValue> {
-    if visited.contains(id) {
-        return out.output_value(id, out_port).cloned();
-    }
-    let node = *by_id.get(id)?;
-    if !is_data_node(node.node_type) && node.node_type != "script" {
-        return None;
-    }
-    if !visiting.insert(id) {
-        out.errors.insert(id.to_owned(), "cycle in dataflow graph".to_owned());
-        return None;
-    }
-
-    // Resolve incoming data wires for this node.
-    let mut wired: HashMap<&'a str, DataValue> = HashMap::new();
-    if let Some(links) = incoming.get(id) {
-        for link in links {
-            if let Some(val) =
-                eval_one(link.from, link.out, by_id, incoming, visiting, visited, out, script_eval)
-            {
-                wired.entry(link.input).or_insert(val);
-            }
-        }
-    }
-
-    let result: Result<NodeEvalResult, String> = if node.suppressed {
-        let passthrough = wired
-            .remove("list")
-            .or_else(|| wired.remove("a"))
-            .unwrap_or_else(|| DataValue::List(Vec::new()));
-        if node.node_type == "listdispatch" {
-            Ok(NodeEvalResult::Multi(vec![
-                ("a".to_owned(), passthrough),
-                ("b".to_owned(), DataValue::List(Vec::new())),
-            ]))
-        } else {
-            Ok(NodeEvalResult::Single(passthrough))
-        }
+fn suppressed_output(node: &DataNodeRef<'_>, passthrough: DataValue) -> NodeEvalResult {
+    if node.node_type == "listdispatch" {
+        NodeEvalResult::Multi(vec![
+            ("a".to_owned(), passthrough),
+            ("b".to_owned(), DataValue::List(Vec::new())),
+        ])
     } else {
-        match node.node_type {
-            "parameters" => eval_parameters(node.values).map(NodeEvalResult::Multi),
-            "valuelist" => eval_value_list(node.values, &wired).map(NodeEvalResult::Single),
-            "range" => eval_range(node.values, &wired).map(NodeEvalResult::Single),
-            "populate" => eval_populate(node.values, &wired).map(NodeEvalResult::Single),
-            "math" => eval_math(node.values, &wired).map(NodeEvalResult::Single),
-            "listop" => eval_list_op(node.values, &wired).map(NodeEvalResult::Single),
-            "liststep" => eval_list_step(node.values, &wired).map(NodeEvalResult::Single),
-            "listslice" => eval_list_slice(node.values, &wired).map(NodeEvalResult::Single),
-            "listcombine" => eval_list_combine(node.values, &wired).map(NodeEvalResult::Single),
-            "listdispatch" => eval_list_dispatch(node.values, &wired).map(|(a, b)| {
-                NodeEvalResult::Multi(vec![("a".to_owned(), a), ("b".to_owned(), b)])
-            }),
-            "vector" => eval_vector(node.values, &wired).map(NodeEvalResult::Multi),
-            "convert" => eval_convert(node.values, &wired).map(NodeEvalResult::Single),
-            "ik" => eval_ik(node.values, &wired).map(NodeEvalResult::Multi),
-            "script" => {
-                if let Some(eval_fn) = script_eval {
-                    let code = node.values.get("code").and_then(Value::as_str).unwrap_or("");
-                    match eval_fn(code, node.values, &wired) {
-                        Ok(None) => Ok(NodeEvalResult::None),
-                        Ok(Some(ScriptDataOutput::Single(val))) => Ok(NodeEvalResult::Single(val)),
-                        Ok(Some(ScriptDataOutput::Map(entries))) => {
-                            Ok(NodeEvalResult::Multi(entries))
-                        }
-                        Err(err) => Err(err),
-                    }
-                } else {
-                    Ok(NodeEvalResult::None)
-                }
-            }
-            _ => Err(format!("unsupported data node {:?}", node.node_type)),
-        }
-    };
+        NodeEvalResult::Single(passthrough)
+    }
+}
 
-    visiting.remove(id);
-    visited.insert(id);
-
-    match result {
-        Ok(NodeEvalResult::None) => None,
-        Ok(NodeEvalResult::Single(val)) => {
-            if node.node_type == "populate" {
-                out.port_values.insert((id.to_owned(), "points".to_owned()), val.clone());
-            }
-            out.values.insert(id.to_owned(), val.clone());
-            Some(val)
+fn evaluate_node(
+    node: &DataNodeRef<'_>,
+    wired: &HashMap<&str, DataValue>,
+    script_eval: Option<ScriptDataEvaluator>,
+) -> Result<NodeEvalResult, String> {
+    match node.node_type {
+        "parameters" => eval_parameters(node.values).map(NodeEvalResult::Multi),
+        "valuelist" => eval_value_list(node.values, wired).map(NodeEvalResult::Single),
+        "range" => eval_range(node.values, wired).map(NodeEvalResult::Single),
+        "populate" => eval_populate(node.values, wired).map(NodeEvalResult::Single),
+        "math" => eval_math(node.values, wired).map(NodeEvalResult::Single),
+        "listop" => eval_list_op(node.values, wired).map(NodeEvalResult::Single),
+        "liststep" => eval_list_step(node.values, wired).map(NodeEvalResult::Single),
+        "listslice" => eval_list_slice(node.values, wired).map(NodeEvalResult::Single),
+        "listcombine" => eval_list_combine(node.values, wired).map(NodeEvalResult::Single),
+        "listdispatch" => eval_list_dispatch(node.values, wired)
+            .map(|(a, b)| NodeEvalResult::Multi(vec![("a".to_owned(), a), ("b".to_owned(), b)])),
+        "vector" => eval_vector(node.values, wired).map(NodeEvalResult::Multi),
+        "convert" => eval_convert(node.values, wired).map(NodeEvalResult::Single),
+        "ik" => eval_ik(node.values, wired).map(NodeEvalResult::Multi),
+        "time" => {
+            let offset = nodecraft_node_contract::resolve_number("time", node.values, "offset")
+                .unwrap_or(0.0);
+            Ok(NodeEvalResult::Multi(vec![
+                ("time".to_owned(), DataValue::Number(offset)),
+                ("phase".to_owned(), DataValue::Number(0.0)),
+                ("frame".to_owned(), DataValue::Number(0.0)),
+            ]))
         }
-        Ok(NodeEvalResult::Multi(ports)) => {
-            let mut preview = Vec::with_capacity(ports.len());
-            for (port, val) in ports {
-                out.port_values.insert((id.to_owned(), port), val.clone());
-                preview.push(val);
-            }
-            out.values.insert(id.to_owned(), DataValue::List(preview));
-            out.output_value(id, out_port).cloned()
+        "wave" => {
+            let offset = nodecraft_node_contract::resolve_number("wave", node.values, "offset")
+                .unwrap_or(0.0);
+            let amplitude =
+                nodecraft_node_contract::resolve_number("wave", node.values, "amplitude")
+                    .unwrap_or(0.0);
+            let phase_deg = nodecraft_node_contract::resolve_number("wave", node.values, "phase")
+                .unwrap_or(0.0);
+            Ok(NodeEvalResult::Single(DataValue::Number(
+                offset + amplitude * phase_deg.to_radians().sin(),
+            )))
         }
-        Err(err) => {
-            out.errors.insert(id.to_owned(), err);
-            None
+        "keyframe" => {
+            let raw = nodecraft_node_contract::resolve_text("keyframe", node.values, "keyframes")
+                .unwrap_or_default();
+            let first_val = raw
+                .split([',', ';', '\n'])
+                .filter_map(|tok| {
+                    let (t, v) = tok.trim().split_once(':')?;
+                    Some((t.trim().parse::<f64>().ok()?, v.trim().parse::<f64>().ok()?))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map_or(0.0, |(_, v)| v);
+            Ok(NodeEvalResult::Single(DataValue::Number(first_val)))
         }
+        "script" => {
+            let Some(eval_fn) = script_eval else { return Ok(NodeEvalResult::None) };
+            let code = node.values.get("code").and_then(Value::as_str).unwrap_or("");
+            Ok(match eval_fn(code, node.values, wired)? {
+                None => NodeEvalResult::None,
+                Some(ScriptDataOutput::Single(val)) => NodeEvalResult::Single(val),
+                Some(ScriptDataOutput::Map(entries)) => NodeEvalResult::Multi(entries),
+            })
+        }
+        _ => Err(format!("unsupported data node {:?}", node.node_type)),
     }
 }
 

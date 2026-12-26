@@ -282,6 +282,15 @@ impl EdgeTreatment {
         })
     }
 
+    /// Whether the result depends on which way is up in the world.
+    ///
+    /// The unequal chamfers measure `length` on the adjacent face that leans up (`+Z`). Every
+    /// other treatment only sees the body, so it can be made in the body's own frame.
+    #[must_use]
+    pub fn reads_world_up(&self) -> bool {
+        self.mode == EdgeMode::Chamfer && self.chamfer_type != ChamferType::Equal
+    }
+
     /// Reject parameter combinations this crate cannot produce.
     ///
     /// The returned [`BlendError::Unsupported`] names the solidcore API calls / port

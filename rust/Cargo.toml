@@ -29,6 +29,9 @@ members = [
   "crates/nodecraft-wedge",
   "crates/nodecraft-extrude",
   "crates/nodecraft-step",
+  "crates/nodecraft-physics",
+  "crates/nodecraft-optics",
+  "crates/nodecraft-verify",
   "crates/nodecraft-cli",
 ]
 resolver = "2"
@@ -59,51 +62,52 @@ rhai = { version = "1", features = ["sync", "serde"] }
 solidcore-record = { git = "https://github.com/tangency-labs/solidcraft", rev = "1fc00b615667a37b138b4397aafb62561f9932d1" }
 
 # scx kernel (layered refactor of solidcore)
-scx-num = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-algo = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-nurbs = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-nurbs-surface = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-curve = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-surface = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-planar = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-profile = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-sketch = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-brep = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-record = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-make = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-boolean = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-blend = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-offset = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-paths = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-local = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-taper = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-stitch = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-repair = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-check = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-bodyq = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-mass = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-tess = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-tess-model = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-step = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-p21 = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-cadir = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-import-sc = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-hlr = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-drawing = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-dxf = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-iges = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-sheetmetal = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-prismatic = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-fabrication = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-gears = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-gears-scx = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-teeth = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-threads = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-deform = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-surfacing = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
-scx-weld = { git = "https://github.com/tangency-labs/scx", rev = "3cb77b0c19b978fb46bb8c1a91f0eb73747ff21f" }
+scx-num = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-algo = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-nurbs = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-nurbs-surface = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-curve = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-surface = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-planar = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-profile = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-sketch = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-brep = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-record = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-make = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-boolean = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-blend = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-offset = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-paths = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-local = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-taper = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-stitch = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-repair = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-check = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-bodyq = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-mass = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-tess = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-tess-model = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-step = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-p21 = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-cadir = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-import-sc = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-hlr = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-drawing = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-dxf = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-iges = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-sheetmetal = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-prismatic = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-fabrication = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-gears = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-gears-scx = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-teeth = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-threads = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-deform = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-surfacing = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
+scx-weld = { git = "https://github.com/tangency-labs/scx", rev = "9ca028b8aabc5ebabf27f25571c3355158eb73fc" }
 # cadmpeg (CADIR) for native CAD project import (STEP, FreeCAD, Rhino, USD,
 # SolidWorks, Fusion, Parasolid, IGES, ACIS, Onshape, SolidCraft, etc.).
 cadmpeg-core = "=0.7.12"
 cadmpeg-ir = "=0.7.12"
 cadmpeg-registry = "=0.7.12"
+i_overlay = "4"

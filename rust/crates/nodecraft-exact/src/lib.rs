@@ -772,12 +772,162 @@ fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     Some([v[0] / len, v[1] / len, v[2] / len])
 }
 
+/// Motion class of a rigid body in an assembly physics graph.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BodyMotionKind {
+    #[default]
+    Dynamic,
+    Fixed,
+    Kinematic,
+}
+
+/// Per-body rigid-body properties attached by a `rigidbody` node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyPhysics {
+    pub id: String,
+    pub motion: BodyMotionKind,
+    pub density_kg_m3: f64,
+    pub friction: f64,
+    pub restitution: f64,
+    /// `"convexDecomposition"`, `"convexHull"`, or `"trimesh"`.
+    pub collider: String,
+    pub feature_node: Option<String>,
+}
+
+/// Kinematic joint kind connecting two assembly bodies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AssemblyJointKind {
+    Fixed,
+    Revolute { axis: [f64; 3], limits_rad: Option<[f64; 2]> },
+    Prismatic { axis: [f64; 3], limits_mm: Option<[f64; 2]> },
+    Spherical,
+}
+
+/// Optional PD motor on a 1-DOF assembly joint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AssemblyJointMotor {
+    pub target_pos: Option<f64>,
+    pub target_vel: Option<f64>,
+    pub stiffness: f64,
+    pub damping: f64,
+    pub max_force: f64,
+}
+
+/// A kinematic/dynamic joint connecting `parent` and `child` bodies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssemblyJoint {
+    pub id: String,
+    pub parent: String,
+    pub child: String,
+    pub anchor_parent_mm: [f64; 3],
+    pub anchor_child_mm: [f64; 3],
+    pub kind: AssemblyJointKind,
+    pub motor: Option<AssemblyJointMotor>,
+    pub feature_node: Option<String>,
+}
+
+/// World simulation parameters attached by a `physics` node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicsWorldConfig {
+    pub gravity_m_s2: [f64; 3],
+    pub ground_plane_z_mm: Option<f64>,
+    pub substeps: u32,
+}
+
+/// Trajectory & target-goal check attached by a `simcheck` node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimCheckConfig {
+    /// Body ID (or substring) to track; empty tracks the first dynamic body.
+    pub body: String,
+    pub target_mm: [f64; 3],
+    pub tolerance_mm: f64,
+    pub show_trail: bool,
+}
+
+/// Pure-POD physics/kinematic assembly metadata carried alongside an [`ExactPart`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PhysicsAssembly {
+    /// Aligned 1:1 with `ExactPart::bodies` (or empty if no `rigidbody` tags were attached).
+    pub bodies: Vec<Option<BodyPhysics>>,
+    pub joints: Vec<AssemblyJoint>,
+    pub world: Option<PhysicsWorldConfig>,
+    pub sim_check: Option<SimCheckConfig>,
+}
+
+/// Optical material metadata attached to one body by an `optical_material` node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpticsBodyMeta {
+    pub id: String,
+    pub preset: String,
+    pub ior_d: f64,
+    pub abbe: f64,
+    pub absorption: f64,
+    pub roughness: f64,
+    pub reflectivity: f64,
+    pub feature_node: Option<String>,
+}
+
+/// Optical light emitter attached by a `light_source` node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpticsLightSpec {
+    pub id: String,
+    pub kind: String,
+    pub origin_mm: [f64; 3],
+    pub dir: [f64; 3],
+    pub up: [f64; 3],
+    pub beam_diameter_mm: f64,
+    pub divergence_deg: f64,
+    pub wavelength_mode: String,
+    pub wavelength_nm: f64,
+    pub ray_count: u32,
+    pub intensity: f64,
+}
+
+/// Optical sensor / lumia projection screen attached by an `optical_screen` node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpticsScreenSpec {
+    pub id: String,
+    pub origin_mm: [f64; 3],
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub normal: [f64; 3],
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub resolution: u32,
+    pub mode: String,
+}
+
+/// Optical solver settings attached by an `optical_sim` node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpticsSimConfig {
+    pub max_bounces: u32,
+    pub preview_rays: u32,
+    pub gpu_rays: u32,
+    pub use_gpu: bool,
+    pub show_rays: bool,
+    pub exposure: f64,
+}
+
+/// Pure-POD optical analysis sidecar carried alongside an [`ExactPart`].
+/// Upstream cached B-Reps pass through untouched downstream while the optical
+/// ray tracer works directly on the resident tessellated mesh sidecar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpticsAssembly {
+    /// Aligned 1:1 with `ExactPart::bodies` (or empty if untagged).
+    pub bodies: Vec<Option<OpticsBodyMeta>>,
+    pub lights: Vec<OpticsLightSpec>,
+    pub screens: Vec<OpticsScreenSpec>,
+    pub sim: Option<OpticsSimConfig>,
+}
+
 /// Exact display input for one Part. The exact engine returns these handles; it
 /// does not tessellate them.
 #[derive(Clone, Debug, Default)]
 pub struct ExactPart {
     pub bodies: Vec<ExactBody>,
     pub datums: Vec<Datum>,
+    pub physics: Option<PhysicsAssembly>,
+    pub optics: Option<OpticsAssembly>,
 }
 
 impl ExactBody {
@@ -803,12 +953,17 @@ impl ExactBody {
 impl ExactPart {
     #[must_use]
     pub fn singleton(key: BodyKey, brep: Arc<nodecraft_solidcore::Brep>) -> Self {
-        Self { bodies: vec![ExactBody::new(key, brep)], datums: Vec::new() }
+        Self {
+            bodies: vec![ExactBody::new(key, brep)],
+            datums: Vec::new(),
+            physics: None,
+            optics: None,
+        }
     }
 
     #[must_use]
     pub fn from_datum(datum: Datum) -> Self {
-        Self { bodies: Vec::new(), datums: vec![datum] }
+        Self { bodies: Vec::new(), datums: vec![datum], physics: None, optics: None }
     }
 
     /// Bake each body's placement into standalone B-reps for export and exact

@@ -85,7 +85,7 @@ impl BuiltinNode for LinearPattern {
                 }
             }
         }
-        Ok(Part { bodies, sketches, datums: Vec::new() })
+        Ok(Part { bodies, sketches, datums: Vec::new(), physics: None, optics: None })
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {

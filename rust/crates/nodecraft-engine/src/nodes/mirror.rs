@@ -46,7 +46,13 @@ impl BuiltinNode for Mirror {
             let mirrored_datums: Vec<_> =
                 source.datums.iter().filter_map(|d| d.transformed(&refl)).collect();
             if !crate::mirror_combine(node.values) {
-                return Ok(Part { bodies: mirrored, sketches, datums: mirrored_datums });
+                return Ok(Part {
+                    bodies: mirrored,
+                    sketches,
+                    datums: mirrored_datums,
+                    physics: None,
+                    optics: None,
+                });
             }
             let mut bodies = source.bodies.clone();
             bodies.extend(mirrored);
@@ -54,7 +60,13 @@ impl BuiltinNode for Mirror {
             all_sketches.extend(sketches);
             let mut all_datums = source.datums.clone();
             all_datums.extend(mirrored_datums);
-            return Ok(Part { bodies, sketches: all_sketches, datums: all_datums });
+            return Ok(Part {
+                bodies,
+                sketches: all_sketches,
+                datums: all_datums,
+                physics: None,
+                optics: None,
+            });
         }
         Ok(source.mirrored(node.values))
     }

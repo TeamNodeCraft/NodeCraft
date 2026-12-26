@@ -75,20 +75,65 @@ impl BuiltinNode for JointNode {
         let (clamped_angle, clamped_travel) =
             resolve_joint_dof(&kind, angle, travel, min_limit, max_limit)?;
         let affine = joint_transform(parent_frame, child_frame, clamped_angle, clamped_travel);
-        let articulated_child = apply_rigid_affine(child.as_ref(), affine);
+        let mut articulated_child = apply_rigid_affine(child.as_ref(), affine);
+        let child_tag = format!("{}{}", node.id, super::animate::ANIM_JOINT_CHILD_SUFFIX);
+        articulated_child.stamp_node(&child_tag);
 
-        let mut bodies = Vec::new();
-        let mut sketches = Vec::new();
-        let mut datums = Vec::new();
-        if let Some(parent_part) = parent {
-            bodies.extend(parent_part.bodies.clone());
-            sketches.extend(parent_part.sketches.clone());
-            datums.extend(parent_part.datums.clone());
-        }
-        bodies.extend(articulated_child.bodies);
-        sketches.extend(articulated_child.sketches);
-        datums.extend(articulated_child.datums);
-        Ok(Part { bodies, sketches, datums })
+        // Compute joint anchors and axis in each body's local frame so chained
+        // serial robot arms (base -> shoulder -> elbow -> wrist) stay exact
+        // under Rapier multibody dynamics and kinematic sweeps.
+        let parent_inv = parent
+            .as_deref()
+            .and_then(|p| p.bodies.last())
+            .map_or(Affine3::IDENTITY, |b| b.placement.matrix().inverse());
+        let child_inv = articulated_child
+            .bodies
+            .first()
+            .map_or(Affine3::IDENTITY, |b| b.placement.matrix().inverse());
+        let anchor_parent_mm = parent_inv.apply_point(parent_frame.origin);
+        let anchor_child_mm = child_inv.apply_point(parent_frame.origin);
+        let local_axis = parent_inv.apply_vector(parent_frame.normal);
+
+        let mut out = if let Some(parent_part) = parent.as_deref() {
+            super::physics::merge_physics_parts(parent_part, &articulated_child)
+        } else {
+            articulated_child
+        };
+
+        // Record the joint in `Part.physics` so existing kinematic graphs (e.g.
+        // 6-DOF robot arms) can run live Rapier dynamics, `no_collisions()`
+        // motion sweeps, and MJCF/URDF export without duplicating Joint nodes.
+        let (lo, hi) =
+            if min_limit <= max_limit { (min_limit, max_limit) } else { (max_limit, min_limit) };
+        let joint_kind = match kind.to_ascii_lowercase().as_str() {
+            "prismatic" => nodecraft_exact::AssemblyJointKind::Prismatic {
+                axis: local_axis,
+                limits_mm: Some([lo, hi]),
+            },
+            "rigid" => nodecraft_exact::AssemblyJointKind::Fixed,
+            "ball" => nodecraft_exact::AssemblyJointKind::Spherical,
+            _ => nodecraft_exact::AssemblyJointKind::Revolute {
+                axis: local_axis,
+                limits_rad: Some([lo.to_radians(), hi.to_radians()]),
+            },
+        };
+        let parent_id = parent
+            .as_deref()
+            .map(|p| super::physics::last_body_id(p, "parent"))
+            .unwrap_or_else(|| "world".to_owned());
+        let child_id = super::physics::first_body_id(child.as_ref(), node.id);
+        let assembly = out.physics.get_or_insert_with(nodecraft_exact::PhysicsAssembly::default);
+        assembly.joints.push(nodecraft_exact::AssemblyJoint {
+            id: node.id.to_owned(),
+            parent: parent_id,
+            child: child_id,
+            anchor_parent_mm,
+            anchor_child_mm,
+            kind: joint_kind,
+            motor: None,
+            feature_node: Some(node.id.to_owned()),
+        });
+        Ok(out)
     }
 
     fn exact_weight(&self, _node: NodeView<'_>) -> usize {
@@ -292,5 +337,55 @@ mod tests {
         let (c_lo, c_hi) = body_bounds(part, 1);
         approx3(c_lo, [-1.0, 0.0, 9.0], 1.0e-4, "clamped child min");
         approx3(c_hi, [1.0, 10.0, 11.0], 1.0e-4, "clamped child max");
+    }
+
+    #[test]
+    fn joint_stamps_child_provenance_without_tagging_parent() {
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["j"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {
+                    "id": "base",
+                    "type": "primitive",
+                    "cache": {"key": "base"},
+                    "values": {"primitiveType": "box", "length": 10.0, "width": 10.0, "height": 4.0}
+                },
+                {
+                    "id": "arm",
+                    "type": "primitive",
+                    "cache": {"key": "arm"},
+                    "values": {"primitiveType": "box", "length": 20.0, "width": 4.0, "height": 4.0}
+                },
+                {
+                    "id": "j",
+                    "type": "joint",
+                    "cache": {"key": "j"},
+                    "values": {"kind": "revolute", "angle": 30.0}
+                }
+            ],
+            "connections": [
+                {"from": "base", "out": "shape", "to": "j", "in": "parent"},
+                {"from": "arm", "out": "shape", "to": "j", "in": "child"}
+            ]
+        }))
+        .expect("joint provenance request");
+
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(out.response.node_errors.is_empty(), "{:?}", out.response.node_errors);
+        let part = out.exact_parts.get("j").expect("joint part");
+        assert_eq!(part.bodies.len(), 2, "parent + child bodies");
+        assert!(
+            !part.bodies[0].provenance.iter().any(|p| p == "j:child"),
+            "parent body must not be tagged with j:child: {:?}",
+            part.bodies[0].provenance
+        );
+        assert!(
+            part.bodies[1].provenance.iter().any(|p| p == "j:child"),
+            "child body must be tagged with j:child: {:?}",
+            part.bodies[1].provenance
+        );
     }
 }

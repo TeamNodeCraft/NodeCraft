@@ -97,7 +97,13 @@ pub(crate) fn filter_bodies(source: &Part, values: &serde_json::Value) -> Result
             other => return Err(format!("Select Body: unsupported mode {other:?}")),
         };
 
-    Ok(Part { bodies: selected, sketches: Vec::new(), datums: Vec::new() })
+    Ok(Part {
+        bodies: selected,
+        sketches: Vec::new(),
+        datums: Vec::new(),
+        physics: None,
+        optics: None,
+    })
 }
 
 /// Measure a body's volume for `largest` / `smallest` ranking, falling back to
@@ -180,6 +186,8 @@ mod tests {
             bodies: vec![p0.bodies.remove(0), p1.bodies.remove(0), p2.bodies.remove(0)],
             sketches: Vec::new(),
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         }
     }
 

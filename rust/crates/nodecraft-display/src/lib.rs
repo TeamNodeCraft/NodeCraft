@@ -496,6 +496,8 @@ pub fn mesh_brep(
             face_origins: Vec::new(),
         }],
         datums: Vec::new(),
+        physics: None,
+        optics: None,
     };
     mesh_part(&part, quality, cache).map(|display| display.mesh)
 }
@@ -1115,6 +1117,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let path = std::env::temp_dir().join("nodecraft-display-export-test.step");
         export_step(&part, &path, &serde_json::json!({"fileName": "test"})).expect("export");
@@ -1138,6 +1142,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(8);
         let display = mesh_part_with_features(&part, DisplayQuality::Full(0.35), &mut cache)
@@ -1159,6 +1165,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(4);
         let display = mesh_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("display");
@@ -1184,6 +1192,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(4);
         let display = mesh_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("mesh");
@@ -1209,6 +1219,8 @@ mod tests {
                 })
                 .collect(),
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(16);
         let planned = plan_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("plan");
@@ -1260,6 +1272,8 @@ mod tests {
                 },
             ],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let by_body = BTreeMap::from([
             (fine, DisplayQuality::Full(0.05)),
@@ -1287,13 +1301,23 @@ mod tests {
                 .sum()
         };
         let fine_only = plan_part(
-            &ExactPart { bodies: vec![part.bodies[0].clone()], datums: Vec::new() },
+            &ExactPart {
+                bodies: vec![part.bodies[0].clone()],
+                datums: Vec::new(),
+                physics: None,
+                optics: None,
+            },
             DisplayQuality::Full(0.05),
             &mut PlanCache::new(2),
         )
         .expect("fine plan");
         let coarse_only = plan_part(
-            &ExactPart { bodies: vec![part.bodies[1].clone()], datums: Vec::new() },
+            &ExactPart {
+                bodies: vec![part.bodies[1].clone()],
+                datums: Vec::new(),
+                physics: None,
+                optics: None,
+            },
             DisplayQuality::Full(1.6),
             &mut PlanCache::new(2),
         )
@@ -1326,6 +1350,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(4);
         let first = mesh_part(&part, DisplayQuality::Full(0.2), &mut cache).expect("cone");
@@ -1363,6 +1389,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(4);
         let first = plan_part(&part, DisplayQuality::Full(0.2), &mut cache).expect("first plan");
@@ -1404,6 +1432,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(4);
         let _display = mesh_part(&part, DisplayQuality::Full(0.2), &mut cache).expect("display");
@@ -1436,6 +1466,8 @@ mod tests {
                 face_origins: Vec::new(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let field = SpatialFieldSpec::quantized([0.0, -40.0, 10.0], 4.0, 0.0014, 24.0, 1.5, 12.0)
             .expect("field");
@@ -1470,6 +1502,8 @@ mod tests {
                 face_origins: expected_origins.clone(),
             }],
             datums: Vec::new(),
+            physics: None,
+            optics: None,
         };
         let mut cache = PlanCache::new(4);
         let planned = plan_part(&part, DisplayQuality::Full(0.35), &mut cache).expect("plan_part");

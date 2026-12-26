@@ -117,6 +117,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                 None
             };
 
+            // A fused run reads geometry only, so its top never waits for a value.
             if let Some(leaves) = fused {
                 for leaf in &leaves {
                     if active_set.contains(leaf) {
@@ -125,9 +126,9 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                 }
                 union_leaves_by_node.insert(id.clone(), leaves);
             } else {
-                for link in self.index.incoming(id) {
-                    if active_set.contains(&link.from) {
-                        deps.insert(link.from.clone());
+                for from in self.index.dependencies(id) {
+                    if active_set.contains(from) {
+                        deps.insert(from.to_owned());
                     }
                 }
             }
@@ -175,6 +176,7 @@ impl<'req, 'prog> Eval<'req, 'prog> {
             }
             while in_flight.len() < max_in_flight {
                 let Some(id) = ready.pop_front() else { break };
+                self.bind_measured_inputs(&id);
                 let Some(node) = self.index.node(&id).cloned() else {
                     unlock_dependents(&id, &mut remaining_deps, &dependents, &mut ready);
                     continue;
@@ -212,7 +214,9 @@ impl<'req, 'prog> Eval<'req, 'prog> {
 
                 // Coordinator-only nodes: stepimporter (needs Eval::imports/import cache),
                 // non-builtin group nodes, and zero-kernel placement/combine nodes.
+                // A node whose wire has no usable value fails there as well.
                 let runs_on_coordinator = crate::nodes::find(&node.node_type).is_none()
+                    || crate::dataflow::unresolved_input(&node).is_some()
                     || matches!(
                         node.node_type.as_str(),
                         "stepimporter"
@@ -285,10 +289,13 @@ impl<'req, 'prog> Eval<'req, 'prog> {
                         upstream_nodes.insert(source.clone(), up.clone());
                     }
                 }
+                let selection_out_of_reach =
+                    crate::nodes::selection_out_of_reach(&self.index, &node);
                 let inputs = crate::nodes::ParallelNodeInputs {
                     node,
                     incoming,
                     upstream_nodes,
+                    selection_out_of_reach,
                     upstream_parts,
                     input_states,
                     union_run,
@@ -484,10 +491,14 @@ impl<'req, 'prog> Eval<'req, 'prog> {
         let node_source = self.memoized_content_seed(node_id);
         let mut upstream: Option<Vec<String>> = None;
         let data_ancestors = self.data_ancestors.get(node_id).cloned();
+        // New bodies that share one B-rep are copies of one geometry (a blended pattern), so
+        // they get one key and stay instances for the display.
+        let mut first_with: HashMap<*const nodecraft_solidcore::Brep, u32> = HashMap::new();
         for (index, body) in part.bodies.iter_mut().enumerate() {
             if body.source.is_none() {
                 body.source = Some(node_source);
-                body.source_body = index as u32;
+                body.source_body =
+                    *first_with.entry(std::ptr::from_ref(body.body.brep())).or_insert(index as u32);
             }
             if body.provenance.is_empty() {
                 let ancestors = upstream.get_or_insert_with(|| self.upstream_provenance(node_id));
@@ -552,6 +563,9 @@ impl<'req, 'prog> Eval<'req, 'prog> {
         }
         self.part_visiting.push(start.to_owned());
         let result = (|| -> Result<Part, String> {
+            if let Some(error) = crate::dataflow::unresolved_input(&node) {
+                return Err(error.to_owned());
+            }
             if crate::nodes::find(&node.node_type).is_some() {
                 let builtin = crate::nodes::find(&node.node_type).expect("registered node");
                 return builtin.evaluate(
@@ -605,6 +619,12 @@ impl<'req, 'prog> Eval<'req, 'prog> {
     }
 }
 
+/// Whether the mode of a Boolean can be read before it is evaluated: a wire may still set it, or
+/// have failed to.
+fn values_are_final(index: &RequestIndex<'_>, node: &Node) -> bool {
+    !index.is_late(&node.id) && crate::dataflow::unresolved_input(node).is_none()
+}
+
 /// Whether `id` is a Union node this evaluation may fold into its parent: an unrequested
 /// `boolean`/`fuse` with `union` mode whose only reader is `parent`.
 fn fusable_union(index: &RequestIndex<'_>, id: &str, parent: &str) -> bool {
@@ -618,6 +638,9 @@ fn fusable_union(index: &RequestIndex<'_>, id: &str, parent: &str) -> bool {
         return false;
     };
     if node.suppressed || !matches!(node.node_type.as_str(), "boolean" | "fuse") {
+        return false;
+    }
+    if !values_are_final(index, node) {
         return false;
     }
     if index.outgoing(id).count() != 1 {
@@ -681,6 +704,9 @@ pub(crate) fn union_run_intermediates(
         {
             continue;
         }
+        if !values_are_final(index, node) || !values_are_final(index, parent) {
+            continue;
+        }
         // The parent must take this node on A or B and have both operands: a Union missing an
         // operand is a pass-through and folding changes what it means.
         let has_a = index.first_incoming(&parent_id, "a").is_some();
@@ -705,6 +731,9 @@ pub(crate) fn fused_union_leaves(
     a: &str,
     b: &str,
 ) -> Option<Vec<String>> {
+    if index.is_late(parent) {
+        return None;
+    }
     let mut leaves = Vec::new();
     leaves.extend(union_leaves(index, a, parent).unwrap_or_else(|| vec![a.to_owned()]));
     leaves.extend(union_leaves(index, b, parent).unwrap_or_else(|| vec![b.to_owned()]));

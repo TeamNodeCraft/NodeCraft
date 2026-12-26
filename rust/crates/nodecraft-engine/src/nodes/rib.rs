@@ -14,6 +14,7 @@ use nodecraft_solidcore::scx_num::vector3d::{Point3, Vec3};
 use nodecraft_solidcore::{Brep, SolidBody};
 use scx_boolean::BooleanOp;
 
+use super::feature::{aabb_touches, join_to_part, union_or_combine};
 use super::{BuiltinNode, NodeView, PartEval};
 use crate::node_task::ExactNodeTask;
 use crate::sketch::{CurveKind, Sketch, Vec2, sample_curve};
@@ -58,7 +59,7 @@ impl BuiltinNode for RibNode {
             let combined = if base_bodies.is_empty() {
                 fused_ribs
             } else {
-                union_or_combine(base_bodies, fused_ribs)
+                join_to_part(base_bodies, fused_ribs)?
             };
             let mut result = Part::from_bodies(combined);
             result.sketches = shape.sketches.clone();
@@ -202,7 +203,7 @@ fn extrude_all_profiles(
         let brep = ctx
             .execute_warned(ExactNodeTask::ExtrudeSketch {
                 output: Arc::new(single),
-                amount: height,
+                span: [0.0, height],
             })?
             .output
             .into_brep()
@@ -279,49 +280,6 @@ fn ribbon_sketch_from_polyline(raw_pts: &[Vec2], half_t: f64) -> Option<Sketch> 
         sketch.add_line_pts(ids[i], ids[next], None).ok()?;
     }
     Some(sketch)
-}
-
-fn aabb_touches(a: &SolidBody, b: &SolidBody, tol: f64) -> bool {
-    let (Some((alo, ahi)), Some((blo, bhi))) = (a.brep().bounds(), b.brep().bounds()) else {
-        return true;
-    };
-    alo[0] - tol <= bhi[0]
-        && blo[0] - tol <= ahi[0]
-        && alo[1] - tol <= bhi[1]
-        && blo[1] - tol <= ahi[1]
-        && alo[2] - tol <= bhi[2]
-        && blo[2] - tol <= ahi[2]
-}
-
-fn union_or_combine(mut targets: Vec<SolidBody>, additions: Vec<SolidBody>) -> Vec<SolidBody> {
-    for add in additions {
-        let mut merged = false;
-        for target in &mut targets {
-            if !aabb_touches(target, &add, 1.0e-3) {
-                continue;
-            }
-            let result = nodecraft_solidcore::with_cx(|cx| {
-                scx_boolean::boolean(
-                    target.brep().inner(),
-                    add.brep().inner(),
-                    BooleanOp::Union,
-                    cx,
-                )
-            });
-            if let Ok(done) = result
-                && done.body.faces().len() > 0
-            {
-                let carried = target.brep().carry_changes(done.body, &done.changes, &[add.brep()]);
-                *target = SolidBody::new(carried);
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            targets.push(add);
-        }
-    }
-    targets
 }
 
 fn translate_brep_z(brep: Brep, dz: f64) -> Result<Brep, String> {
