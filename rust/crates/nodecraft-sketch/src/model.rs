@@ -203,6 +203,8 @@ pub enum CurveKind {
         degree: u8,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         periodic: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nurbs: Option<crate::nurbs::Nurbs>,
     },
 }
 
@@ -317,27 +319,109 @@ impl<'de> Deserialize<'de> for Curve {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConstraintKind {
-    Coincident { a: usize, b: usize },
-    Horizontal { l: usize },
-    Vertical { l: usize },
-    Parallel { a: usize, b: usize },
-    Perpendicular { a: usize, b: usize },
-    Equal { a: usize, b: usize },
-    Tangent { a: usize, b: usize },
-    Concentric { a: usize, b: usize },
-    Collinear { a: usize, b: usize },
-    Length { l: usize, value: f64 },
-    Radius { c: usize, value: f64 },
-    Fix { p: usize },
-    Distance { a: usize, b: usize, value: f64 },
-    Midpoint { p: usize, l: usize },
-    PointOnLine { p: usize, l: usize },
+    Coincident {
+        a: usize,
+        b: usize,
+    },
+    Horizontal {
+        l: usize,
+    },
+    Vertical {
+        l: usize,
+    },
+    HorizontalPoints {
+        a: usize,
+        b: usize,
+    },
+    VerticalPoints {
+        a: usize,
+        b: usize,
+    },
+    Parallel {
+        a: usize,
+        b: usize,
+    },
+    Perpendicular {
+        a: usize,
+        b: usize,
+    },
+    Equal {
+        a: usize,
+        b: usize,
+    },
+    Tangent {
+        a: usize,
+        b: usize,
+    },
+    Concentric {
+        a: usize,
+        b: usize,
+    },
+    Collinear {
+        a: usize,
+        b: usize,
+    },
+    Length {
+        l: usize,
+        value: f64,
+    },
+    Radius {
+        c: usize,
+        value: f64,
+    },
+    Diameter {
+        c: usize,
+        value: f64,
+    },
+    Fix {
+        p: usize,
+    },
+    Distance {
+        a: usize,
+        b: usize,
+        value: f64,
+    },
+    DistanceX {
+        a: usize,
+        b: usize,
+        value: f64,
+    },
+    DistanceY {
+        a: usize,
+        b: usize,
+        value: f64,
+    },
+    /// Angle between lines `a` and `b` in degrees (counter-clockwise from `a` to `b`).
+    Angle {
+        a: usize,
+        b: usize,
+        value: f64,
+    },
+    Midpoint {
+        p: usize,
+        l: usize,
+    },
+    PointOnLine {
+        p: usize,
+        l: usize,
+    },
+    PointOnCircle {
+        p: usize,
+        c: usize,
+    },
+    Symmetric {
+        a: usize,
+        b: usize,
+        line: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Constraint {
     pub id: String,
     pub kind: ConstraintKind,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub driven: bool,
 }
 
 impl<'de> Deserialize<'de> for Constraint {
@@ -349,20 +433,24 @@ impl<'de> Deserialize<'de> for Constraint {
         struct Nested {
             id: String,
             kind: ConstraintKind,
+            #[serde(default)]
+            driven: bool,
         }
         #[derive(Deserialize)]
         struct Flat {
             id: String,
             #[serde(flatten)]
             kind: ConstraintKind,
+            #[serde(default)]
+            driven: bool,
         }
         let value = serde_json::Value::deserialize(deserializer)?;
         if value.get("kind").is_some() {
             let n: Nested = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            Ok(Self { id: n.id, kind: n.kind })
+            Ok(Self { id: n.id, kind: n.kind, driven: n.driven })
         } else {
             let f: Flat = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-            Ok(Self { id: f.id, kind: f.kind })
+            Ok(Self { id: f.id, kind: f.kind, driven: f.driven })
         }
     }
 }
@@ -468,6 +556,14 @@ impl Sketch {
                 return Err(SketchError::Invalid(format!(
                     "spline exceeds {MAX_SPLINE_POINTS} points"
                 )));
+            }
+            CurveKind::Spline { pts, control, degree, periodic, nurbs: Some(nurbs) } => {
+                if !*control || *periodic {
+                    return Err(SketchError::Invalid(
+                        "only an open control spline may carry explicit knots/weights".into(),
+                    ));
+                }
+                nurbs.check(pts.len(), *degree)?;
             }
             _ => {}
         }
@@ -590,6 +686,65 @@ impl Sketch {
         Ok(lines)
     }
 
+    pub fn add_fit_spline(&mut self, pts: &[Vec2], closed: bool) -> Option<usize> {
+        if pts.len() < 2 || pts.len() > MAX_SPLINE_POINTS || !pts.iter().all(|&p| in_range(p)) {
+            return None;
+        }
+        let mut pt_ids = Vec::with_capacity(pts.len());
+        for &p in pts {
+            pt_ids.push(self.add_point(p, None).ok()?);
+        }
+        self.add_curve(
+            CurveKind::Spline {
+                pts: pt_ids,
+                control: false,
+                degree: 3,
+                periodic: closed,
+                nurbs: None,
+            },
+            None,
+        )
+        .ok()
+    }
+
+    pub fn add_control_spline(&mut self, pts: &[Vec2], degree: usize) -> Option<usize> {
+        let n = pts.len();
+        if n < 2
+            || n > MAX_SPLINE_POINTS
+            || degree == 0
+            || degree > scx_profile::MAX_BEZIER_DEGREE
+            || !pts.iter().all(|&p| in_range(p))
+        {
+            return None;
+        }
+        let d = degree.min(n - 1);
+        let spans = n - d;
+        let mut knots = Vec::with_capacity(n + d + 1);
+        knots.extend(std::iter::repeat_n(0.0, d + 1));
+        for i in 1..spans {
+            knots.push((i as f64) / (spans as f64));
+        }
+        knots.extend(std::iter::repeat_n(1.0, d + 1));
+        let nurbs = crate::nurbs::Nurbs { knots, weights: Vec::new() };
+        nurbs.check(n, d as u8).ok()?;
+
+        let mut pt_ids = Vec::with_capacity(n);
+        for &p in pts {
+            pt_ids.push(self.add_point(p, None).ok()?);
+        }
+        self.add_curve(
+            CurveKind::Spline {
+                pts: pt_ids,
+                control: true,
+                degree: d as u8,
+                periodic: false,
+                nurbs: Some(nurbs),
+            },
+            None,
+        )
+        .ok()
+    }
+
     pub fn add_constraint(&mut self, kind: ConstraintKind, id: Option<&str>) -> Result<usize> {
         let id = match id {
             Some(name) => {
@@ -601,8 +756,30 @@ impl Sketch {
             None => self.next_id("k"),
         };
         let index = self.constraints.len();
-        self.constraints.push(Constraint { id, kind });
+        self.constraints.push(Constraint { id, kind, driven: false });
         Ok(index)
+    }
+
+    /// Add an automatic constraint if no equivalent constraint already exists
+    /// and the sketch remains solvable. Rolls back the constraint and restores
+    /// geometry if solving fails.
+    pub fn try_add_auto_constraint(&mut self, kind: ConstraintKind) -> bool {
+        if self.constraints.iter().any(|c| constraints_equivalent(&c.kind, &kind)) {
+            return false;
+        }
+        let saved_points = self.points.clone();
+        let saved_curves = self.curves.clone();
+        if self.add_constraint(kind, None).is_err() {
+            return false;
+        }
+        let report = crate::solver::solve(self);
+        if report.status == crate::solver::SolveStatus::Failed {
+            self.constraints.pop();
+            self.points = saved_points;
+            self.curves = saved_curves;
+            return false;
+        }
+        true
     }
 
     /// Sample curve `curve_index` into a polyline (2D points in sketch space).
@@ -630,9 +807,21 @@ impl Sketch {
         for mut constraint in std::mem::take(&mut self.constraints) {
             let mapped = match constraint.kind {
                 ConstraintKind::Coincident { a, b } => Some(ConstraintKind::Coincident { a, b }),
+                ConstraintKind::HorizontalPoints { a, b } => {
+                    Some(ConstraintKind::HorizontalPoints { a, b })
+                }
+                ConstraintKind::VerticalPoints { a, b } => {
+                    Some(ConstraintKind::VerticalPoints { a, b })
+                }
                 ConstraintKind::Fix { p } => Some(ConstraintKind::Fix { p }),
                 ConstraintKind::Distance { a, b, value } => {
                     Some(ConstraintKind::Distance { a, b, value })
+                }
+                ConstraintKind::DistanceX { a, b, value } => {
+                    Some(ConstraintKind::DistanceX { a, b, value })
+                }
+                ConstraintKind::DistanceY { a, b, value } => {
+                    Some(ConstraintKind::DistanceY { a, b, value })
                 }
                 ConstraintKind::Horizontal { l } => {
                     remap(l).map(|l| ConstraintKind::Horizontal { l })
@@ -643,6 +832,9 @@ impl Sketch {
                 }
                 ConstraintKind::Radius { c, value } => {
                     remap(c).map(|c| ConstraintKind::Radius { c, value })
+                }
+                ConstraintKind::Diameter { c, value } => {
+                    remap(c).map(|c| ConstraintKind::Diameter { c, value })
                 }
                 ConstraintKind::Parallel { a, b } => {
                     remap(a).zip(remap(b)).map(|(a, b)| ConstraintKind::Parallel { a, b })
@@ -662,11 +854,20 @@ impl Sketch {
                 ConstraintKind::Collinear { a, b } => {
                     remap(a).zip(remap(b)).map(|(a, b)| ConstraintKind::Collinear { a, b })
                 }
+                ConstraintKind::Angle { a, b, value } => {
+                    remap(a).zip(remap(b)).map(|(a, b)| ConstraintKind::Angle { a, b, value })
+                }
                 ConstraintKind::Midpoint { p, l } => {
                     remap(l).map(|l| ConstraintKind::Midpoint { p, l })
                 }
                 ConstraintKind::PointOnLine { p, l } => {
                     remap(l).map(|l| ConstraintKind::PointOnLine { p, l })
+                }
+                ConstraintKind::PointOnCircle { p, c } => {
+                    remap(c).map(|c| ConstraintKind::PointOnCircle { p, c })
+                }
+                ConstraintKind::Symmetric { a, b, line } => {
+                    remap(line).map(|line| ConstraintKind::Symmetric { a, b, line })
                 }
             };
             if let Some(kind) = mapped {
@@ -759,12 +960,36 @@ impl Sketch {
                     .flatten()
                     .zip(map.get(b).copied().flatten())
                     .map(|(a, b)| ConstraintKind::Coincident { a, b }),
+                ConstraintKind::HorizontalPoints { a, b } => map
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .zip(map.get(b).copied().flatten())
+                    .map(|(a, b)| ConstraintKind::HorizontalPoints { a, b }),
+                ConstraintKind::VerticalPoints { a, b } => map
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .zip(map.get(b).copied().flatten())
+                    .map(|(a, b)| ConstraintKind::VerticalPoints { a, b }),
                 ConstraintKind::Distance { a, b, value } => map
                     .get(a)
                     .copied()
                     .flatten()
                     .zip(map.get(b).copied().flatten())
                     .map(|(a, b)| ConstraintKind::Distance { a, b, value }),
+                ConstraintKind::DistanceX { a, b, value } => map
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .zip(map.get(b).copied().flatten())
+                    .map(|(a, b)| ConstraintKind::DistanceX { a, b, value }),
+                ConstraintKind::DistanceY { a, b, value } => map
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .zip(map.get(b).copied().flatten())
+                    .map(|(a, b)| ConstraintKind::DistanceY { a, b, value }),
                 ConstraintKind::Fix { p } => {
                     map.get(p).copied().flatten().map(|p| ConstraintKind::Fix { p })
                 }
@@ -774,6 +999,15 @@ impl Sketch {
                 ConstraintKind::PointOnLine { p, l } => {
                     map.get(p).copied().flatten().map(|p| ConstraintKind::PointOnLine { p, l })
                 }
+                ConstraintKind::PointOnCircle { p, c } => {
+                    map.get(p).copied().flatten().map(|p| ConstraintKind::PointOnCircle { p, c })
+                }
+                ConstraintKind::Symmetric { a, b, line } => map
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .zip(map.get(b).copied().flatten())
+                    .map(|(a, b)| ConstraintKind::Symmetric { a, b, line }),
                 other => Some(other),
             };
             if let Some(kind) = mapped {
@@ -782,5 +1016,75 @@ impl Sketch {
             }
         }
         self.constraints = kept;
+    }
+}
+
+fn unordered_pair_eq(a0: usize, b0: usize, a1: usize, b1: usize) -> bool {
+    (a0 == a1 && b0 == b1) || (a0 == b1 && b0 == a1)
+}
+
+fn constraints_equivalent(x: &ConstraintKind, y: &ConstraintKind) -> bool {
+    const VAL_TOL: f64 = 1.0e-9;
+    match (x, y) {
+        (
+            ConstraintKind::Coincident { a: a0, b: b0 },
+            ConstraintKind::Coincident { a: a1, b: b1 },
+        )
+        | (
+            ConstraintKind::HorizontalPoints { a: a0, b: b0 },
+            ConstraintKind::HorizontalPoints { a: a1, b: b1 },
+        )
+        | (
+            ConstraintKind::VerticalPoints { a: a0, b: b0 },
+            ConstraintKind::VerticalPoints { a: a1, b: b1 },
+        )
+        | (ConstraintKind::Parallel { a: a0, b: b0 }, ConstraintKind::Parallel { a: a1, b: b1 })
+        | (
+            ConstraintKind::Perpendicular { a: a0, b: b0 },
+            ConstraintKind::Perpendicular { a: a1, b: b1 },
+        )
+        | (ConstraintKind::Equal { a: a0, b: b0 }, ConstraintKind::Equal { a: a1, b: b1 })
+        | (ConstraintKind::Tangent { a: a0, b: b0 }, ConstraintKind::Tangent { a: a1, b: b1 })
+        | (
+            ConstraintKind::Concentric { a: a0, b: b0 },
+            ConstraintKind::Concentric { a: a1, b: b1 },
+        )
+        | (
+            ConstraintKind::Collinear { a: a0, b: b0 },
+            ConstraintKind::Collinear { a: a1, b: b1 },
+        ) => unordered_pair_eq(*a0, *b0, *a1, *b1),
+        (
+            ConstraintKind::Symmetric { a: a0, b: b0, line: l0 },
+            ConstraintKind::Symmetric { a: a1, b: b1, line: l1 },
+        ) => l0 == l1 && unordered_pair_eq(*a0, *b0, *a1, *b1),
+        (
+            ConstraintKind::Distance { a: a0, b: b0, value: v0 },
+            ConstraintKind::Distance { a: a1, b: b1, value: v1 },
+        ) => unordered_pair_eq(*a0, *b0, *a1, *b1) && (v0 - v1).abs() <= VAL_TOL,
+        (
+            ConstraintKind::DistanceX { a: a0, b: b0, value: v0 },
+            ConstraintKind::DistanceX { a: a1, b: b1, value: v1 },
+        )
+        | (
+            ConstraintKind::DistanceY { a: a0, b: b0, value: v0 },
+            ConstraintKind::DistanceY { a: a1, b: b1, value: v1 },
+        )
+        | (
+            ConstraintKind::Angle { a: a0, b: b0, value: v0 },
+            ConstraintKind::Angle { a: a1, b: b1, value: v1 },
+        ) => a0 == a1 && b0 == b1 && (v0 - v1).abs() <= VAL_TOL,
+        (
+            ConstraintKind::Length { l: l0, value: v0 },
+            ConstraintKind::Length { l: l1, value: v1 },
+        ) => l0 == l1 && (v0 - v1).abs() <= VAL_TOL,
+        (
+            ConstraintKind::Radius { c: c0, value: v0 },
+            ConstraintKind::Radius { c: c1, value: v1 },
+        )
+        | (
+            ConstraintKind::Diameter { c: c0, value: v0 },
+            ConstraintKind::Diameter { c: c1, value: v1 },
+        ) => c0 == c1 && (v0 - v1).abs() <= VAL_TOL,
+        _ => x == y,
     }
 }

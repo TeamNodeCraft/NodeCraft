@@ -1154,6 +1154,67 @@ impl<'a> ScxHost<'a> {
         Ok(self.push_body(SolidBody::new(brep)))
     }
 
+    /// Fit each `M x N` 3D point grid to an exact tensor-product NURBS (or planar) sheet
+    /// and stitch all sheets into a closed solid B-rep.
+    pub fn sew_point_grids(&mut self, grids: &[Vec<Vec<[f64; 3]>>]) -> Result<BodyHandle, String> {
+        self.check_cancelled()?;
+        if grids.is_empty() {
+            return Err("sew requires at least one surface point grid".into());
+        }
+        let mut sheets = Vec::with_capacity(grids.len());
+        for (idx, grid) in grids.iter().enumerate() {
+            let surface = fit_nurbs_surface_from_grid(grid)
+                .map_err(|e| format!("sew surface[{idx}]: {e}"))?;
+            let made = self
+                .kernel
+                .as_mut()
+                .with_cx(|cx| scx_make::nurbs_sheet_on_plane(surface, None, cx))
+                .map_err(|e| format!("sew sheet[{idx}]: {e}"))?;
+            sheets.push(made.body);
+        }
+        let refs: Vec<&scx_brep::Brep> = sheets.iter().collect();
+        let stitched = self
+            .kernel
+            .as_mut()
+            .with_cx(|cx| scx_stitch::stitch(&refs, scx_stitch::Want::Solid, cx))
+            .map_err(|e| format!("sew stitch: {e}"))?;
+        let body = SolidBody::new(nodecraft_solidcore::Brep::new(stitched.done.body));
+        body.prove().map_err(|e| format!("sew solid validation: {e}"))?;
+        Ok(self.push_body(body))
+    }
+
+    /// Fit a single `M x N` 3D point grid into a sheet and thicken it into a solid (for `skin`).
+    pub fn skin_point_grid(
+        &mut self,
+        grid: &[Vec<[f64; 3]>],
+        thick: f64,
+    ) -> Result<BodyHandle, String> {
+        self.check_cancelled()?;
+        let surface = fit_nurbs_surface_from_grid(grid).map_err(|e| format!("skin: {e}"))?;
+        let made = self
+            .kernel
+            .as_mut()
+            .with_cx(|cx| scx_make::nurbs_sheet_on_plane(surface, None, cx))
+            .map_err(|e| format!("skin sheet: {e}"))?;
+        let sheet_brep = nodecraft_solidcore::Brep::new(made.body);
+        if thick.abs() <= 1e-6 {
+            return Ok(self.push_body(SolidBody::new(sheet_brep)));
+        }
+        let how = if thick > 0.0 {
+            scx_offset::Thicken::Out(scx_num::units::Length::from_mm(thick))
+        } else {
+            scx_offset::Thicken::In(scx_num::units::Length::from_mm(-thick))
+        };
+        let thickened = self
+            .kernel
+            .as_mut()
+            .with_cx(|cx| {
+                scx_offset::thicken(sheet_brep.inner(), how, scx_offset::Join::Extend, cx)
+            })
+            .map_err(|e| format!("skin thicken: {e}"))?;
+        Ok(self.push_body(SolidBody::new(nodecraft_solidcore::Brep::new(thickened.body))))
+    }
+
     // -------------------------------------------------------------------------
     // Queries
     // -------------------------------------------------------------------------
@@ -1516,6 +1577,73 @@ fn frame_at(cx: f64, cy: f64, cz: f64) -> Result<Frame, String> {
     validate_finite("frame origin", &[cx, cy, cz])?;
     Frame::new(Point3::new(cx, cy, cz), Vec3::Z, Vec3::X)
         .ok_or_else(|| "invalid coordinate frame".to_owned())
+}
+
+/// Fit an `M x N` 3D point grid into an exact interpolating tensor-product B-spline surface
+/// using uniform parameters so surfaces sharing a boundary row/column match bit-for-bit.
+fn fit_nurbs_surface_from_grid(
+    grid: &[Vec<[f64; 3]>],
+) -> Result<scx_nurbs_surface::NurbsSurface<3>, String> {
+    let rows = grid.len();
+    if rows < 2 {
+        return Err("surface grid requires at least 2 rows".into());
+    }
+    let cols = grid[0].len();
+    if cols < 2 {
+        return Err("surface grid requires at least 2 columns".into());
+    }
+    for (r, row) in grid.iter().enumerate() {
+        if row.len() != cols {
+            return Err(format!("surface grid row {r} has {} points, expected {cols}", row.len()));
+        }
+    }
+    let deg_u = (rows - 1).min(3);
+    let deg_v = (cols - 1).min(3);
+    let u_params: Vec<f64> = (0..rows).map(|i| i as f64 / (rows - 1) as f64).collect();
+    let v_params: Vec<f64> = (0..cols).map(|j| j as f64 / (cols - 1) as f64).collect();
+    let end = scx_nurbs::fit::End::Point;
+
+    // Pass 1: interpolate every row along v.
+    let mut knots_v = None;
+    let mut q_rows: Vec<Vec<[f64; 3]>> = Vec::with_capacity(rows);
+    for row in grid {
+        let sp = scx_nurbs::fit::interpolate(row, &v_params, deg_v, &end, &end)
+            .map_err(|e| format!("v-interpolation failed: {e}"))?;
+        let curve = sp.into_curve().map_err(|e| format!("v-curve failed: {e}"))?;
+        if knots_v.is_none() {
+            knots_v = Some(
+                scx_nurbs::KnotVector::new(deg_v, curve.knots().to_vec())
+                    .map_err(|e| format!("v-knots failed: {e}"))?,
+            );
+        }
+        q_rows.push(curve.points().to_vec());
+    }
+    let knots_v = knots_v.ok_or("empty v knot vector")?;
+
+    // Pass 2: interpolate every column of Q along u.
+    let mut knots_u = None;
+    let mut ctrl = vec![[0.0_f64; 3]; rows * cols];
+    for c in 0..cols {
+        let col_data: Vec<[f64; 3]> = (0..rows).map(|r| q_rows[r][c]).collect();
+        let sp = scx_nurbs::fit::interpolate(&col_data, &u_params, deg_u, &end, &end)
+            .map_err(|e| format!("u-interpolation failed: {e}"))?;
+        let curve = sp.into_curve().map_err(|e| format!("u-curve failed: {e}"))?;
+        if knots_u.is_none() {
+            knots_u = Some(
+                scx_nurbs::KnotVector::new(deg_u, curve.knots().to_vec())
+                    .map_err(|e| format!("u-knots failed: {e}"))?,
+            );
+        }
+        for (r, &pt) in curve.points().iter().enumerate() {
+            ctrl[r * cols + c] = pt;
+        }
+    }
+    let knots_u = knots_u.ok_or("empty u knot vector")?;
+
+    let net = scx_nurbs_surface::Net::new(rows, cols, ctrl)
+        .map_err(|e| format!("control net failed: {e}"))?;
+    scx_nurbs_surface::NurbsSurface::new(knots_u, knots_v, net, None)
+        .map_err(|e| format!("NurbsSurface::new failed: {e}"))
 }
 
 #[cfg(test)]

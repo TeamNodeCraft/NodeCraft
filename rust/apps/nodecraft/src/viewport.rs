@@ -1072,6 +1072,13 @@ pub struct Viewport {
     /// 3D hover/selection stays disabled across inter-frame trackpad gaps until
     /// rotation settles.
     last_camera_nav_at: Option<std::time::Instant>,
+    /// True while a 2D sketch node is actively being edited via `SketchGui`.
+    /// Suppresses 3D viewport picking, hover, and provenance menus while keeping
+    /// all camera navigation working.
+    sketch_editing: bool,
+    /// True while editing a sketch whose own evaluated wireframe/curves must
+    /// be hidden so only `SketchGui`'s live overlay renders.
+    hide_sketch_wires: bool,
     hovered_edge: Option<String>,
     hovered_face: Option<String>,
     /// Primary provenance node currently hovered in normal navigation.
@@ -1421,6 +1428,8 @@ impl Default for Viewport {
             navigator_drag: crate::view_navigator::Drag::default(),
             chrome_pointer: None,
             last_camera_nav_at: None,
+            sketch_editing: false,
+            hide_sketch_wires: false,
             hovered_edge: None,
             hovered_face: None,
             hovered_provenance_node: None,
@@ -1768,6 +1777,37 @@ impl Viewport {
 
     pub fn displayed_snapshot(&self) -> u64 {
         self.displayed_snapshot
+    }
+
+    /// Toggle sketch-edit mode on the viewport. While `editing` is true, 3D
+    /// picking, hover highlighting, and provenance menus are suppressed while
+    /// camera navigation remains active. When `hide_scene_wires` is also true,
+    /// evaluated sketch curves/wireframes are suppressed so only `SketchGui`'s
+    /// live overlay renders.
+    pub fn set_sketch_editing(&mut self, editing: bool, hide_scene_wires: bool) {
+        let next_hide = editing && hide_scene_wires;
+        if self.hide_sketch_wires != next_hide {
+            self.hide_sketch_wires = next_hide;
+            self.dirty = true;
+        }
+        let entered = editing && !self.sketch_editing;
+        self.sketch_editing = editing;
+        if editing {
+            self.hovered_edge = None;
+            self.hovered_face = None;
+            self.hovered_provenance_node = None;
+            self.latest_hover_pick = None;
+            self.hover_pick_in_flight = None;
+            self.pending_provenance_click = None;
+            self.pending_provenance_pick = None;
+            self.pending_provenance_miss = false;
+            self.provenance_menu = None;
+            self.provenance_menu_rect = None;
+            self.provenance_submenu_rect = None;
+            if entered {
+                self.secondary_click.cancel();
+            }
+        }
     }
 
     /// Diagnostic entry point: copy a display the GPU already activated into
@@ -3485,9 +3525,9 @@ impl Viewport {
         let modifiers = ui.ctx().input(|input| input.modifiers);
         let middle = response.dragged_by(egui::PointerButton::Middle);
         let secondary = response.dragged_by(egui::PointerButton::Secondary);
-        let orbit_drag = self.view.cad_mouse && middle && !modifiers.shift;
+        let orbit_drag = self.view.cad_mouse && middle && modifiers.shift;
         let pan_drag = if self.view.cad_mouse {
-            (middle && modifiers.shift) || secondary
+            (middle && !modifiers.shift) || secondary
         } else {
             middle || secondary
         };
@@ -3521,8 +3561,10 @@ impl Viewport {
         // or wheel over those controls is still a viewport camera gesture.
         // Only real overlay panels own gestures as well; the two rules stay
         // separate instead of reusing one over-broad flag.
-        let pointer_button_blocked =
-            pointer_over_overlay || chrome_owned || self.chrome_contains_pointer(ui, rect);
+        let pointer_button_blocked = self.sketch_editing
+            || pointer_over_overlay
+            || chrome_owned
+            || self.chrome_contains_pointer(ui, rect);
         let navigation_blocked = pointer_over_overlay;
         let active_gesture_nav =
             response.hovered() && !navigation_blocked && gesture.has_navigation();
@@ -3531,8 +3573,9 @@ impl Viewport {
                 // egui's zoom_delta grows when pinching out; camera distance shrinks.
                 self.camera.zoom_at(f64::from(1.0 / gesture.zoom), None);
             } else if gesture.wheel != egui::Vec2::ZERO {
-                // Mouse wheel: preserve the existing zoom behaviour.
-                self.camera.zoom_at(f64::from((-gesture.wheel.y * 0.0015).exp()), None);
+                // Mouse wheel: convert lines/pages to points via TrackpadGesture
+                // (matching SolidCraft's navigation.rs).
+                self.camera.zoom_at(1.0 / f64::from(gesture.wheel_zoom_factor()), None);
             } else if gesture.pan != egui::Vec2::ZERO {
                 // Latch the mode for the whole gesture. macOS scroll momentum can
                 // keep delivering pan deltas after the Shift key-up; using the
@@ -3652,7 +3695,7 @@ impl Viewport {
                     ui,
                     rect,
                     response.clicked(),
-                    secondary_click,
+                    if self.sketch_editing { None } else { secondary_click },
                     pointer_button_blocked,
                     camera_navigating,
                 );
@@ -3660,7 +3703,9 @@ impl Viewport {
                 self.draw_face_hover(ui, rect);
                 self.draw_comparison_overlay(ui, rect);
                 self.draw_datum_overlay(ui, rect);
-                self.draw_selected_curves_overlay(ui, rect);
+                if !self.hide_sketch_wires {
+                    self.draw_selected_curves_overlay(ui, rect);
+                }
                 // The feature-input edge field is a quiet guide; selected edges
                 // are part of the GPU ribbon pass.
                 if !self.gpu_active() {
@@ -3697,7 +3742,7 @@ impl Viewport {
                 ui,
                 rect,
                 response.clicked(),
-                secondary_click,
+                if self.sketch_editing { None } else { secondary_click },
                 pointer_button_blocked,
                 camera_navigating,
             );
@@ -3705,7 +3750,9 @@ impl Viewport {
             self.draw_face_hover(ui, rect);
             self.draw_comparison_overlay(ui, rect);
             self.draw_datum_overlay(ui, rect);
-            self.draw_selected_curves_overlay(ui, rect);
+            if !self.hide_sketch_wires {
+                self.draw_selected_curves_overlay(ui, rect);
+            }
             self.draw_edge_highlights(ui, rect);
             self.draw_comparison_edges(ui, rect);
             self.draw_transform_gizmo(ui, rect);
@@ -3785,6 +3832,15 @@ impl Viewport {
         blocked: bool,
         navigating: bool,
     ) {
+        if self.sketch_editing {
+            self.hovered_edge = None;
+            self.hovered_face = None;
+            self.hovered_provenance_node = None;
+            self.latest_hover_pick = None;
+            self.hover_pick_in_flight = None;
+            self.pending_provenance_click = None;
+            return;
+        }
         match self.selection_mode {
             SelectionMode::Face => {
                 self.hovered_edge = None;
@@ -5628,7 +5684,7 @@ impl Viewport {
     /// for nodes selected in the NodeEditor using the same camera projection as
     /// datum overlays.
     fn draw_selected_curves_overlay(&self, ui: &mut egui::Ui, viewport: egui::Rect) {
-        if self.selected_curves.is_empty() {
+        if self.hide_sketch_wires || self.selected_curves.is_empty() {
             return;
         }
         let painter = ui.painter().with_clip_rect(viewport);
@@ -6734,7 +6790,10 @@ impl Viewport {
             return;
         };
 
-        let scene = scene_for(display, &self.camera, self.lod_index, &self.view);
+        let mut scene = scene_for(display, &self.camera, self.lod_index, &self.view);
+        if self.hide_sketch_wires {
+            scene.lines.clear();
+        }
         let canvas = solidcraft_viewport::render(&scene, &self.camera, width, height);
         let image = egui::ColorImage::from_rgba_unmultiplied([canvas.w, canvas.h], &canvas.rgba);
         self.texture =
@@ -7000,23 +7059,37 @@ mod tests {
         }
 
         fn events(self) -> Vec<egui::Event> {
-            let drag = |unit, delta| egui::Event::MouseWheel {
+            let drag = |unit, delta, phase| egui::Event::MouseWheel {
                 unit,
                 delta,
-                phase: egui::TouchPhase::Move,
+                phase,
                 modifiers: Default::default(),
             };
             match self {
-                Self::Pan => vec![drag(egui::MouseWheelUnit::Point, egui::vec2(12.0, -6.0))],
+                Self::Pan => vec![
+                    drag(egui::MouseWheelUnit::Point, egui::Vec2::ZERO, egui::TouchPhase::Start),
+                    drag(
+                        egui::MouseWheelUnit::Point,
+                        egui::vec2(12.0, -6.0),
+                        egui::TouchPhase::Move,
+                    ),
+                    drag(egui::MouseWheelUnit::Point, egui::Vec2::ZERO, egui::TouchPhase::End),
+                ],
                 Self::Orbit => vec![
                     egui::Event::ModifiersChanged(egui::Modifiers {
                         shift: true,
                         ..Default::default()
                     }),
-                    drag(egui::MouseWheelUnit::Point, egui::vec2(9.0, 4.0)),
+                    drag(egui::MouseWheelUnit::Point, egui::Vec2::ZERO, egui::TouchPhase::Start),
+                    drag(egui::MouseWheelUnit::Point, egui::vec2(9.0, 4.0), egui::TouchPhase::Move),
+                    drag(egui::MouseWheelUnit::Point, egui::Vec2::ZERO, egui::TouchPhase::End),
                 ],
                 Self::Pinch => vec![egui::Event::Zoom(1.25)],
-                Self::Wheel => vec![drag(egui::MouseWheelUnit::Line, egui::vec2(0.0, -2.0))],
+                Self::Wheel => vec![drag(
+                    egui::MouseWheelUnit::Line,
+                    egui::vec2(0.0, -2.0),
+                    egui::TouchPhase::Move,
+                )],
             }
         }
     }
@@ -7392,6 +7465,70 @@ mod tests {
             viewport.camera, before,
             "a drag that starts in the viewport keeps navigating even if it ends on chrome",
         );
+    }
+
+    #[test]
+    fn middle_drag_pans_and_shift_middle_drag_orbits() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let rect = test_rect();
+        let mut viewport = framed_viewport();
+        let start = rect.min + egui::vec2(120.0, 120.0);
+        let end = start + egui::vec2(60.0, -40.0);
+
+        // Bare MMB drag pans (moves target, keeps orientation).
+        let before_pan = viewport.camera;
+        drag_from(&ctx, rect, &mut viewport, start, end);
+        assert_ne!(viewport.camera.target, before_pan.target, "MMB drag should pan");
+        assert_eq!(
+            (viewport.camera.yaw, viewport.camera.pitch),
+            (before_pan.yaw, before_pan.pitch),
+            "MMB drag should not orbit"
+        );
+
+        // Shift + MMB drag orbits (changes orientation, keeps target).
+        let before_orbit = viewport.camera;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let middle = egui::PointerButton::Middle;
+        run_viewport_frame(
+            &ctx,
+            rect,
+            &mut viewport,
+            vec![egui::Event::ModifiersChanged(shift), egui::Event::PointerMoved(start)],
+        );
+        run_viewport_frame(
+            &ctx,
+            rect,
+            &mut viewport,
+            vec![egui::Event::ModifiersChanged(shift), pointer_button(start, middle, true)],
+        );
+        run_viewport_frame(
+            &ctx,
+            rect,
+            &mut viewport,
+            vec![
+                egui::Event::ModifiersChanged(shift),
+                egui::Event::PointerMoved(start.lerp(end, 0.5)),
+            ],
+        );
+        run_viewport_frame(
+            &ctx,
+            rect,
+            &mut viewport,
+            vec![egui::Event::ModifiersChanged(shift), egui::Event::PointerMoved(end)],
+        );
+        run_viewport_frame(
+            &ctx,
+            rect,
+            &mut viewport,
+            vec![egui::Event::ModifiersChanged(shift), pointer_button(end, middle, false)],
+        );
+        assert_ne!(
+            (viewport.camera.yaw, viewport.camera.pitch),
+            (before_orbit.yaw, before_orbit.pitch),
+            "Shift+MMB drag should orbit"
+        );
+        assert_eq!(viewport.camera.target, before_orbit.target, "Shift+MMB drag should not pan");
     }
 
     #[test]
@@ -8734,5 +8871,149 @@ mod tests {
         let t2 = t0 + CAMERA_NAV_SETTLE + std::time::Duration::from_millis(5);
         assert!(!step_camera_nav_active(&mut last_nav, false, t2));
         assert!(last_nav.is_none());
+    }
+
+    #[test]
+    fn sketch_editing_suppresses_picking_and_wires_while_preserving_camera_nav() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 600.0));
+        let overlay = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 600.0));
+        let mut viewport = Viewport::default();
+        viewport.update_mesh(Some(&test_quad_mesh()), false);
+        viewport.plans = vec![provenance_plan(&["extrude_1"], &[Some("extrude_1")])];
+        viewport.hovered_edge = Some("edge:1".into());
+        viewport.hovered_face = Some("body:0:face:0".into());
+        viewport.hovered_provenance_node = Some("extrude_1".into());
+        viewport.selected_curves = vec![vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]];
+        viewport.open_provenance_menu(
+            egui::pos2(400.0, 300.0),
+            ProvenancePick {
+                kind: ProvenancePickKind::Face,
+                primary_node: "extrude_1".into(),
+                trail: vec!["extrude_1".into()],
+            },
+        );
+
+        viewport.set_sketch_editing(true, true);
+        assert!(viewport.hovered_edge.is_none());
+        assert!(viewport.hovered_face.is_none());
+        assert!(viewport.hovered_provenance_node().is_none());
+        assert!(!viewport.provenance_menu_open());
+
+        // Primary click inside the 3D viewport must not trigger picking or miss/clear.
+        let click_pos = egui::pos2(450.0, 300.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), events, ..Default::default() },
+                |ui| viewport.show_with_backdrop_blockers(ui, overlay, &[], overlay),
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(viewport.take_provenance_pick(), None);
+        assert!(!viewport.take_provenance_miss());
+        assert!(viewport.hovered_edge.is_none());
+        assert!(viewport.hovered_face.is_none());
+        assert!(viewport.hovered_provenance_node().is_none());
+
+        // Secondary click must not open the provenance menu during sketch editing.
+        for events in [
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), events, ..Default::default() },
+                |ui| viewport.show_with_backdrop_blockers(ui, overlay, &[], overlay),
+            );
+            out.textures_delta.clear();
+        }
+        assert!(!viewport.provenance_menu_open());
+
+        // Middle-button drag (camera pan) must still move the camera.
+        let target_before = viewport.camera.target;
+        let drag_start = egui::pos2(450.0, 300.0);
+        let drag_end = egui::pos2(550.0, 340.0);
+        for events in [
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Middle,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(drag_end)],
+            vec![egui::Event::PointerButton {
+                pos: drag_end,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), events, ..Default::default() },
+                |ui| viewport.show_with_backdrop_blockers(ui, overlay, &[], overlay),
+            );
+            out.textures_delta.clear();
+        }
+        assert_ne!(
+            [
+                viewport.camera.target.x.to_bits(),
+                viewport.camera.target.y.to_bits(),
+                viewport.camera.target.z.to_bits(),
+            ],
+            [target_before.x.to_bits(), target_before.y.to_bits(), target_before.z.to_bits()],
+            "middle-drag camera pan must still work during sketch editing"
+        );
+
+        // Mouse wheel zoom must still move the camera distance.
+        let distance_before = viewport.camera.distance;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, 60.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| viewport.show_with_backdrop_blockers(ui, overlay, &[], overlay),
+        );
+        out.textures_delta.clear();
+        assert!(
+            (viewport.camera.distance - distance_before).abs() > 1.0e-6,
+            "mouse wheel zoom must still work during sketch editing"
+        );
     }
 }

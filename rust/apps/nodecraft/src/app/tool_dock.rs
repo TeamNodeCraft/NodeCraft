@@ -21,6 +21,9 @@ fn mode_icon(mode: DockMode) -> (&'static str, &'static [u8]) {
         DockMode::Motion => {
             ("mode-mot", include_bytes!("../../../../../vendor/iconify-design/animate.svg"))
         }
+        DockMode::Optics => {
+            ("mode-opt", include_bytes!("../../../../../vendor/iconify-design/opacity.svg"))
+        }
     }
 }
 
@@ -65,8 +68,8 @@ fn shortcut_pressed(ctx: &egui::Context, text: &str) -> bool {
 
 pub(super) fn tool_dock_height(mode: DockMode) -> f32 {
     // One place for the dock's vertical metrics: search, the shared rows, the
-    // mode's rows, the mode badge and the grip, with a divider between each
-    // block and a gap between rows.
+    // mode badge, the mode's rows and the grip, with a divider separating the
+    // shared block from the mode badge and a gap between rows.
     let rows = |count: usize| {
         count as f32 * TOOL_METRICS.row_size() + count.saturating_sub(1) as f32 * TOOL_METRICS.gap
     };
@@ -75,9 +78,9 @@ pub(super) fn tool_dock_height(mode: DockMode) -> f32 {
         + TOOL_METRICS.search_separator
         + rows(DockSection::SHARED.len())
         + TOOL_METRICS.search_separator
-        + rows(mode.own_sections().len())
-        + TOOL_METRICS.search_separator
         + MODE_BADGE_HEIGHT
+        + TOOL_METRICS.gap
+        + rows(mode.own_sections().len())
         + TOOL_METRICS.gap
         + TOOL_METRICS.grip_height
         + TOOL_METRICS.padding
@@ -496,7 +499,7 @@ fn section_icon(section: DockSection) -> (&'static str, &'static [u8]) {
         }
         DockSection::Assemble => (
             "iconify-assemble",
-            include_bytes!("../../../../../vendor/iconify-design/nodes/joint.svg"),
+            include_bytes!("../../../../../vendor/iconify-design/assemble.svg"),
         ),
         DockSection::Analyse => (
             "iconify-analyse",
@@ -538,6 +541,14 @@ fn section_icon(section: DockSection) -> (&'static str, &'static [u8]) {
         DockSection::Animate => (
             "iconify-animate",
             include_bytes!("../../../../../vendor/iconify-design/nodes/scenetransform.svg"),
+        ),
+        DockSection::Physics => (
+            "iconify-physics",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/physics.svg"),
+        ),
+        DockSection::Optics => (
+            "iconify-optics",
+            include_bytes!("../../../../../vendor/iconify-design/nodes/pyramid.svg"),
         ),
     }
 }
@@ -972,6 +983,15 @@ impl NodeCraftApp {
         workspace: egui::Rect,
         connect_source: Option<String>,
     ) {
+        let _ = self.render_tool_dock(ctx, workspace, connect_source);
+    }
+
+    fn render_tool_dock(
+        &mut self,
+        ctx: &egui::Context,
+        workspace: egui::Rect,
+        connect_source: Option<String>,
+    ) -> (Vec<(DockSection, egui::Rect)>, Option<egui::Rect>) {
         let theme = crate::theme::get();
         let panel = self.node_editor.panel_rect(workspace);
         let measured_height = if self.tool_dock_measured_height > 0.0 {
@@ -1018,6 +1038,74 @@ impl NodeCraftApp {
                 for (index, section) in self.tool_dock_mode.sections().enumerate() {
                     if index == DockSection::SHARED.len() {
                         dock_divider(ui, &theme);
+                        let (badge_rect, badge_response) = ui.allocate_exact_size(
+                            egui::Vec2::new(TOOL_METRICS.width, MODE_BADGE_HEIGHT),
+                            egui::Sense::click(),
+                        );
+                        let mode = self.tool_dock_mode;
+                        let badge_active = self.tool_mode_menu_open;
+                        let pill_rect = badge_rect.shrink2(egui::vec2(2.0, 1.0));
+                        let pill_fill = if badge_active {
+                            theme.color(theme.accent)
+                        } else if badge_response.hovered() {
+                            theme.with_alpha(theme.control, 210)
+                        } else {
+                            theme.with_alpha(theme.control, 120)
+                        };
+                        let pill_stroke = if badge_active {
+                            egui::Stroke::new(1.0, theme.with_alpha(theme.accent, 220))
+                        } else {
+                            egui::Stroke::new(1.0, theme.with_alpha(theme.border, 140))
+                        };
+                        let pill_fg_rgba =
+                            if badge_active { [255, 255, 255, 255] } else { theme.text };
+                        let pill_fg = theme.color(pill_fg_rgba);
+                        ui.painter().rect(
+                            pill_rect,
+                            egui::CornerRadius::same(7),
+                            pill_fill,
+                            pill_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let (p_icon_name, p_icon_bytes) = mode_icon(mode);
+                        let p_icon_uri = format!(
+                            "bytes://tool-{p_icon_name}-{:02x}{:02x}{:02x}{:02x}.svg",
+                            pill_fg_rgba[0], pill_fg_rgba[1], pill_fg_rgba[2], pill_fg_rgba[3]
+                        );
+                        let p_tinted = nodecraft_node_canvas::canvas::colorized_icon_svg(
+                            p_icon_bytes,
+                            pill_fg_rgba,
+                        )
+                        .into_bytes();
+                        let icon_size = TOOL_METRICS.icon_size;
+                        let p_icon_rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(
+                                pill_rect.center().x,
+                                pill_rect.min.y + 5.0 + icon_size * 0.5,
+                            ),
+                            egui::Vec2::splat(icon_size),
+                        );
+                        egui::Image::from_bytes(p_icon_uri, p_tinted)
+                            .fit_to_exact_size(egui::Vec2::splat(icon_size))
+                            .paint_at(ui, p_icon_rect);
+                        ui.painter().text(
+                            egui::Pos2::new(pill_rect.center().x, pill_rect.max.y - 7.5),
+                            egui::Align2::CENTER_CENTER,
+                            mode.badge(),
+                            egui::FontId::monospace(8.5),
+                            pill_fg,
+                        );
+                        if badge_response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let badge_tip = format!("Dock mode: {}", mode.label());
+                        let badge_response =
+                            crate::rich_tooltip::attach(badge_response, &badge_tip);
+                        if badge_response.clicked_by(egui::PointerButton::Primary) {
+                            mode_badge_clicked = true;
+                        }
+                        mode_badge_rect = Some(badge_rect);
+                        ui.add_space(TOOL_METRICS.gap);
                     } else if index > 0 {
                         ui.add_space(TOOL_METRICS.gap);
                     }
@@ -1044,67 +1132,6 @@ impl NodeCraftApp {
                     }
                     section_rects.push((section, rect));
                 }
-                dock_divider(ui, &theme);
-                let (badge_rect, badge_response) = ui.allocate_exact_size(
-                    egui::Vec2::new(TOOL_METRICS.width, MODE_BADGE_HEIGHT),
-                    egui::Sense::click(),
-                );
-                let mode = self.tool_dock_mode;
-                let badge_active = self.tool_mode_menu_open;
-                let pill_rect = badge_rect.shrink2(egui::vec2(2.0, 1.0));
-                let pill_fill = if badge_active {
-                    theme.color(theme.accent)
-                } else if badge_response.hovered() {
-                    theme.with_alpha(theme.control, 210)
-                } else {
-                    theme.with_alpha(theme.control, 120)
-                };
-                let pill_stroke = if badge_active {
-                    egui::Stroke::new(1.0, theme.with_alpha(theme.accent, 220))
-                } else {
-                    egui::Stroke::new(1.0, theme.with_alpha(theme.border, 140))
-                };
-                let pill_fg_rgba = if badge_active { [255, 255, 255, 255] } else { theme.text };
-                let pill_fg = theme.color(pill_fg_rgba);
-                ui.painter().rect(
-                    pill_rect,
-                    egui::CornerRadius::same(7),
-                    pill_fill,
-                    pill_stroke,
-                    egui::StrokeKind::Inside,
-                );
-                let (p_icon_name, p_icon_bytes) = mode_icon(mode);
-                let p_icon_uri = format!(
-                    "bytes://tool-{p_icon_name}-{:02x}{:02x}{:02x}{:02x}.svg",
-                    pill_fg_rgba[0], pill_fg_rgba[1], pill_fg_rgba[2], pill_fg_rgba[3]
-                );
-                let p_tinted =
-                    nodecraft_node_canvas::canvas::colorized_icon_svg(p_icon_bytes, pill_fg_rgba)
-                        .into_bytes();
-                let icon_size = TOOL_METRICS.icon_size;
-                let p_icon_rect = egui::Rect::from_center_size(
-                    egui::Pos2::new(pill_rect.center().x, pill_rect.min.y + 5.0 + icon_size * 0.5),
-                    egui::Vec2::splat(icon_size),
-                );
-                egui::Image::from_bytes(p_icon_uri, p_tinted)
-                    .fit_to_exact_size(egui::Vec2::splat(icon_size))
-                    .paint_at(ui, p_icon_rect);
-                ui.painter().text(
-                    egui::Pos2::new(pill_rect.center().x, pill_rect.max.y - 7.5),
-                    egui::Align2::CENTER_CENTER,
-                    mode.badge(),
-                    egui::FontId::monospace(8.5),
-                    pill_fg,
-                );
-                if badge_response.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let badge_tip = format!("Dock mode: {}", mode.label());
-                let badge_response = crate::rich_tooltip::attach(badge_response, &badge_tip);
-                if badge_response.clicked_by(egui::PointerButton::Primary) {
-                    mode_badge_clicked = true;
-                }
-                mode_badge_rect = Some(badge_rect);
                 ui.add_space(TOOL_METRICS.gap);
                 let (grip_rect, grip_response) = ui.allocate_exact_size(
                     egui::Vec2::new(TOOL_METRICS.width, TOOL_METRICS.grip_height),
@@ -1438,6 +1465,7 @@ impl NodeCraftApp {
                 self.close_tool_dock();
                 self.tool_menu_rect = None;
             }
+            let layout = (section_rects, mode_badge_rect);
             if let Some(tool) = chosen {
                 self.tool_search_open = false;
                 self.tool_search_query.clear();
@@ -1445,14 +1473,14 @@ impl NodeCraftApp {
                 self.close_tool_dock();
                 self.add_tool_node(tool, workspace, connect_source);
             }
-            return;
+            return layout;
         }
 
         if self.tool_mode_menu_open {
-            let anchor_y = mode_badge_rect.map_or(dock.max.y - 24.0, |rect| rect.center().y);
+            let anchor_y = mode_badge_rect.map_or(dock.min.y + 12.0, |rect| rect.top());
             let menu_w = 216.0;
             let est_h = 46.0 + 28.0 * DockMode::ALL.len() as f32;
-            let y = (anchor_y - est_h + 24.0).clamp(
+            let y = anchor_y.clamp(
                 workspace.top() + 12.0,
                 (workspace.bottom() - 12.0 - est_h).max(workspace.top() + 12.0),
             );
@@ -1535,13 +1563,13 @@ impl NodeCraftApp {
                 self.tool_mode_menu_open = false;
                 self.tool_menu_rect = None;
             }
-            return;
+            return (section_rects, mode_badge_rect);
         }
 
         if self.active_tool_menu().is_none() {
             if !self.tool_dock_keyboard_active {
                 self.tool_menu_rect = None;
-                return;
+                return (section_rects, mode_badge_rect);
             }
             let keyboard_row_count = self.tool_dock_mode.sections().count() + 1;
             let focused = match self.tool_dock_focus {
@@ -1574,7 +1602,7 @@ impl NodeCraftApp {
                     Some(ToolDockFocus::Search) => {
                         self.tool_search_open = true;
                         self.tool_menu_rect = None;
-                        return;
+                        return (section_rects, mode_badge_rect);
                     }
                     Some(ToolDockFocus::Root { index }) => {
                         if let Some(section) = self.tool_dock_mode.sections().nth(index) {
@@ -1586,22 +1614,22 @@ impl NodeCraftApp {
             }
             if self.active_tool_menu().is_none() {
                 self.tool_menu_rect = None;
-                return;
+                return (section_rects, mode_badge_rect);
             }
         }
         let Some(section) = self.active_tool_menu() else {
             self.tool_menu_rect = None;
-            return;
+            return (section_rects, mode_badge_rect);
         };
         if self.tool_dock_keyboard_active
             && ctx.input(|input| input.key_pressed(egui::Key::ArrowLeft))
         {
             if self.tool_submenu.take().is_some() {
-                return;
+                return (section_rects, mode_badge_rect);
             }
             self.focus_tool_root(self.tool_section_index(section));
             self.tool_menu_rect = None;
-            return;
+            return (section_rects, mode_badge_rect);
         }
         let mut menu_groups: Vec<Vec<MenuItem>> =
             section_groups(section).iter().map(|group| menu_items(group.tools)).collect();
@@ -1721,12 +1749,24 @@ impl NodeCraftApp {
                         for item in group {
                             let selected = self.tool_menu_index == Some(item_index);
                             let row = menu_row(ui, &theme, menu_width, item, selected);
+                            let is_open_submenu_row =
+                                item.submenu.as_ref().is_some_and(|submenu| {
+                                    self.tool_submenu
+                                        .is_some_and(|open| open.title == submenu.title)
+                                });
+                            if row.hovered && pointer_moved && !is_open_submenu_row {
+                                // Hovering a different main-menu row closes any open submenu
+                                // immediately so it does not linger under the new row's tooltip.
+                                self.tool_submenu = None;
+                                open_submenu = None;
+                            }
                             if let Some(submenu) = &item.submenu {
                                 let is_open = self
                                     .tool_submenu
                                     .is_some_and(|open| open.title == submenu.title);
                                 if row.chevron_clicked && is_open {
                                     self.tool_submenu = None;
+                                    open_submenu = None;
                                 } else if !is_open
                                     && (row.chevron_clicked
                                         // A row that only holds a submenu opens it
@@ -1811,6 +1851,7 @@ impl NodeCraftApp {
             }
             self.close_tool_dock();
         }
+        (section_rects, mode_badge_rect)
     }
 }
 
@@ -1878,7 +1919,8 @@ mod tests {
             own(DockMode::Fabrication),
             ["Holes & Ribs", "Sheet & Weld", "Hardware & Gears"]
         );
-        assert_eq!(own(DockMode::Motion), ["Drivers", "Animate"]);
+        assert_eq!(own(DockMode::Motion), ["Drivers", "Animate", "Physics"]);
+        assert_eq!(own(DockMode::Optics), ["Optics"]);
 
         assert_eq!(
             shape(DockSection::Create),
@@ -1924,14 +1966,11 @@ mod tests {
         );
         assert_eq!(
             shape(DockSection::Assemble),
-            vec![vec!["Part", "Combine to Part", "Look"], vec!["Joint", "IK Solver"]]
+            vec![vec!["Part", "Combine to Part", "Look"], vec!["Graph", "Frame", "Note"]]
         );
         assert_eq!(
             shape(DockSection::Analyse),
-            vec![
-                vec!["Measure", "Clearance Check", "CNC DFM Check"],
-                vec!["Optical Material", "Light Source", "Optical Screen", "Optical Sim"],
-            ]
+            vec![vec!["Measure", "Clearance Check", "CNC DFM Check"]]
         );
         assert_eq!(
             shape(DockSection::Logic),
@@ -1943,7 +1982,7 @@ mod tests {
                     "Convert / Swizzle",
                     "List > Value List, Range, List Transform, List Step, List Slice, List Combine, List Dispatch, Populate"
                 ],
-                vec!["Graph", "Frame", "Note", "New Script"]
+                vec!["New Script"]
             ]
         );
         assert_eq!(
@@ -1970,6 +2009,7 @@ mod tests {
                 "Boundary Patch",
                 "Network / Coons Surface",
                 "Parametric Surface",
+                "Form (SubD)",
                 "Surface Extrude",
                 "Surface Revolve",
                 "Surface Sweep",
@@ -1997,10 +2037,15 @@ mod tests {
         assert_eq!(shape(DockSection::Drivers), vec![vec!["Time", "Wave", "Keyframe"]]);
         assert_eq!(
             shape(DockSection::Animate),
-            vec![
-                vec!["Animate Transform", "Animate Joint"],
-                vec!["Rigid Body", "Physics", "Track / Sim Check", "Motion Plan"]
-            ]
+            vec![vec!["Joint", "IK Solver"], vec!["Animate Transform", "Animate Joint"]]
+        );
+        assert_eq!(
+            shape(DockSection::Physics),
+            vec![vec!["Rigid Body", "Physics", "Track / Sim Check", "Motion Plan"]]
+        );
+        assert_eq!(
+            shape(DockSection::Optics),
+            vec![vec!["Optical Material", "Light Source", "Optical Screen", "Optical Sim"]]
         );
 
         // Axis and Plane in Create > Datums carry split mode submenus.
@@ -2195,11 +2240,11 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx);
         let mut app = NodeCraftApp::new(&cc, None, None, false, false);
         let workspace = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
-        let note = section_groups(DockSection::Logic)
+        let note = section_groups(DockSection::Assemble)
             .iter()
             .flat_map(|group| group.tools)
             .find(|tool| tool.label == "Note")
-            .expect("Note is in the Logic menu");
+            .expect("Note is in the Assemble menu");
         app.replace_active_session(Session::new(GraphDocument::new("empty")), String::new());
         app.add_tool_node(*note, workspace, None);
         app.add_tool_node(*note, workspace, None);
@@ -2240,6 +2285,74 @@ mod tests {
             tops.push(tool_dock_rect(panel, 0.0, app.tool_dock_measured_height).top());
         }
         assert!(tops.iter().all(|top| *top == tops[0]), "dock top moves with the mode: {tops:?}");
+    }
+
+    /// The workspace selector (mode badge) sits below the shared sections and
+    /// above the mode's own sections, and its vertical position never jumps
+    /// when switching modes.
+    #[test]
+    fn mode_badge_sits_above_own_sections_and_stays_fixed_across_modes() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 900.0));
+        let mut badge_ys = Vec::new();
+        let mut shared_ys: Option<Vec<(DockSection, f32)>> = None;
+        for mode in DockMode::ALL {
+            app.tool_dock_mode = mode;
+            let mut layout = (Vec::new(), None);
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    layout = app.render_tool_dock(ui.ctx(), screen, None);
+                });
+                out.textures_delta.clear();
+            }
+            let (section_rects, badge_rect) = layout;
+            let badge = badge_rect.expect("mode badge must render");
+            let shared: Vec<_> = section_rects
+                .iter()
+                .filter(|(section, _)| DockSection::SHARED.contains(section))
+                .copied()
+                .collect();
+            let own: Vec<_> = section_rects
+                .iter()
+                .filter(|(section, _)| !DockSection::SHARED.contains(section))
+                .copied()
+                .collect();
+            assert_eq!(shared.len(), DockSection::SHARED.len());
+            assert_eq!(own.len(), mode.own_sections().len());
+            for (section, rect) in &shared {
+                assert!(
+                    rect.bottom() <= badge.top(),
+                    "{mode:?}: shared section {section:?} ({rect:?}) must sit above badge ({badge:?})"
+                );
+            }
+            for (section, rect) in &own {
+                assert!(
+                    rect.top() >= badge.bottom(),
+                    "{mode:?}: own section {section:?} ({rect:?}) must sit below badge ({badge:?})"
+                );
+            }
+            let these_shared_ys: Vec<(DockSection, f32)> =
+                shared.into_iter().map(|(section, rect)| (section, rect.top())).collect();
+            match &shared_ys {
+                None => shared_ys = Some(these_shared_ys),
+                Some(expected) => assert_eq!(
+                    &these_shared_ys, expected,
+                    "{mode:?}: shared section Y positions moved"
+                ),
+            }
+            badge_ys.push((mode, badge.top(), badge.bottom()));
+        }
+        let (_, first_top, first_bottom) = badge_ys[0];
+        for (mode, top, bottom) in badge_ys {
+            assert_eq!(
+                (top, bottom),
+                (first_top, first_bottom),
+                "{mode:?}: mode badge moved vertically"
+            );
+        }
     }
 
     fn press(
@@ -2340,5 +2453,39 @@ mod tests {
         key(&mut app, egui::Key::ArrowLeft);
         assert_eq!(app.tool_submenu, None);
         assert_eq!(app.active_tool_menu(), Some(DockSection::Logic));
+    }
+
+    #[test]
+    fn hovering_another_menu_row_closes_open_submenu() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+        app.open_tool_menu(DockSection::Logic, false);
+        app.tool_submenu = Some(OpenSubmenu { title: "List", index: None });
+        // Render twice so the menu rect settles.
+        press(&mut app, &ctx, screen, screen, None);
+        press(&mut app, &ctx, screen, screen, None);
+        let menu_rect = app.tool_menu_rect.expect("Logic menu should be open");
+
+        // Move the pointer onto the first row ("Parameters", not "List").
+        let first_row = egui::pos2(menu_rect.left() + 40.0, menu_rect.top() + MENU_CHROME_HEIGHT);
+        for pos in [first_row - egui::vec2(2.0, 0.0), first_row] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ui| {
+                    app.show_tool_dock(ui.ctx(), screen, None);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            app.tool_submenu, None,
+            "moving hover onto another main-menu row must close the open submenu"
+        );
     }
 }

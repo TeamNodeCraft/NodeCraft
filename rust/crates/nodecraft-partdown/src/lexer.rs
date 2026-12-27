@@ -201,6 +201,21 @@ pub(crate) fn lex_line_tokens(
                         i += 1;
                     }
                 }
+                // Optional scientific exponent, e.g. `23e-6`
+                if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    let save = i;
+                    i += 1;
+                    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    let exp_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == exp_start {
+                        i = save;
+                    }
+                }
                 let text = &line_str[start..i];
                 let num = text.parse::<f64>().map_err(|_| PartdownDiagnostic {
                     line: line_no,

@@ -31,11 +31,13 @@ pub enum DockSection {
     Hardware,
     Drivers,
     Animate,
+    Physics,
+    Optics,
 }
 
 impl DockSection {
     /// Every section, shared ones first.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Create,
         Self::Modify,
         Self::BooleanPattern,
@@ -51,6 +53,8 @@ impl DockSection {
         Self::Hardware,
         Self::Drivers,
         Self::Animate,
+        Self::Physics,
+        Self::Optics,
     ];
 
     /// Sections every mode shows, in the same leading slots, so these buttons
@@ -83,6 +87,8 @@ impl DockSection {
             Self::Hardware => "Hardware & Gears",
             Self::Drivers => "Drivers",
             Self::Animate => "Animate",
+            Self::Physics => "Physics",
+            Self::Optics => "Optics",
         }
     }
 }
@@ -96,10 +102,12 @@ pub enum DockMode {
     Surfacing,
     Fabrication,
     Motion,
+    Optics,
 }
 
 impl DockMode {
-    pub const ALL: [Self; 4] = [Self::Cad, Self::Surfacing, Self::Fabrication, Self::Motion];
+    pub const ALL: [Self; 5] =
+        [Self::Cad, Self::Surfacing, Self::Fabrication, Self::Motion, Self::Optics];
 
     /// Stable key stored in the app settings.
     #[must_use]
@@ -109,6 +117,7 @@ impl DockMode {
             Self::Surfacing => "surfacing",
             Self::Fabrication => "fabrication",
             Self::Motion => "motion",
+            Self::Optics => "optics",
         }
     }
 
@@ -125,6 +134,7 @@ impl DockMode {
             Self::Surfacing => "SURF",
             Self::Fabrication => "FAB",
             Self::Motion => "MOT",
+            Self::Optics => "OPT",
         }
     }
 
@@ -135,6 +145,7 @@ impl DockMode {
             Self::Surfacing => "Surfacing",
             Self::Fabrication => "Fabrication",
             Self::Motion => "Motion",
+            Self::Optics => "Optics",
         }
     }
 
@@ -149,7 +160,8 @@ impl DockMode {
             Self::Fabrication => {
                 &[DockSection::HolesRibs, DockSection::SheetWeld, DockSection::Hardware]
             }
-            Self::Motion => &[DockSection::Drivers, DockSection::Animate],
+            Self::Motion => &[DockSection::Drivers, DockSection::Animate, DockSection::Physics],
+            Self::Optics => &[DockSection::Optics],
         }
     }
 
@@ -267,7 +279,7 @@ impl NodeMetadata {
     }
 }
 
-const fn plain(
+pub(crate) const fn plain(
     node_type: &'static str,
     icon: &'static str,
     category: &'static str,
@@ -291,7 +303,7 @@ const fn plain(
     }
 }
 
-const fn with_ports(
+pub(crate) const fn with_ports(
     mut metadata: NodeMetadata,
     input_ports: &'static [&'static str],
     output_ports: &'static [&'static str],
@@ -302,7 +314,7 @@ const fn with_ports(
 }
 
 /// Output ports only, for a node whose inputs [`crate::descriptor`] (or its values) already names.
-const fn with_outputs(
+pub(crate) const fn with_outputs(
     mut metadata: NodeMetadata,
     output_ports: &'static [&'static str],
 ) -> NodeMetadata {
@@ -310,27 +322,36 @@ const fn with_outputs(
     metadata
 }
 
-const fn with_section(mut metadata: NodeMetadata, section: &'static str) -> NodeMetadata {
+pub(crate) const fn with_section(
+    mut metadata: NodeMetadata,
+    section: &'static str,
+) -> NodeMetadata {
     metadata.section = Some(section);
     metadata
 }
 
-const fn with_card_label(mut metadata: NodeMetadata, card_label: &'static str) -> NodeMetadata {
+pub(crate) const fn with_card_label(
+    mut metadata: NodeMetadata,
+    card_label: &'static str,
+) -> NodeMetadata {
     metadata.card_label = card_label;
     metadata
 }
 
-const fn with_dock_label(mut metadata: NodeMetadata, dock_label: &'static str) -> NodeMetadata {
+pub(crate) const fn with_dock_label(
+    mut metadata: NodeMetadata,
+    dock_label: &'static str,
+) -> NodeMetadata {
     metadata.dock_label = dock_label;
     metadata
 }
 
-const fn with_icon(mut metadata: NodeMetadata, icon_kind: IconKind) -> NodeMetadata {
+pub(crate) const fn with_icon(mut metadata: NodeMetadata, icon_kind: IconKind) -> NodeMetadata {
     metadata.icon_kind = icon_kind;
     metadata
 }
 
-const fn with_description(
+pub(crate) const fn with_description(
     mut metadata: NodeMetadata,
     description_kind: DescriptionKind,
 ) -> NodeMetadata {
@@ -338,7 +359,7 @@ const fn with_description(
     metadata
 }
 
-const fn docked(
+pub(crate) const fn docked(
     mut metadata: NodeMetadata,
     section: DockSection,
     group: &'static str,
@@ -351,7 +372,7 @@ const fn docked(
 }
 
 /// Move a docked entry into the named submenu of its section's menu.
-const fn in_submenu(mut metadata: NodeMetadata, submenu: &'static str) -> NodeMetadata {
+pub(crate) const fn in_submenu(mut metadata: NodeMetadata, submenu: &'static str) -> NodeMetadata {
     if let Some(mut dock) = metadata.dock {
         dock.submenu = Some(submenu);
         metadata.dock = Some(dock);
@@ -359,2018 +380,9 @@ const fn in_submenu(mut metadata: NodeMetadata, submenu: &'static str) -> NodeMe
     metadata
 }
 
-/// The one node-type metadata table.
-pub const NODE_METADATA: &[NodeMetadata] = &[
-    docked(
-        with_icon(
-            with_section(
-                plain(
-                    "solid",
-                    "box",
-                    "Solid",
-                    "Solid",
-                    "Creates a parametric primitive solid. Dimensions are in model units.",
-                ),
-                "PARAMETERS",
-            ),
-            IconKind::Primitive,
-        ),
-        DockSection::Create,
-        "Solids",
-        0,
-        true,
-        Some("box"),
-    ),
-    with_icon(
-        with_section(
-            plain(
-                "primitive",
-                "box",
-                "Solid",
-                "Solid",
-                "Creates a parametric primitive solid. Dimensions are in model units.",
-            ),
-            "PARAMETERS",
-        ),
-        IconKind::Primitive,
-    ),
-    docked(
-        with_card_label(
-            with_section(
-                plain(
-                    "stepimporter",
-                    "import",
-                    "Import",
-                    "Import CAD",
-                    "Imports CAD solids with cadmpeg: STEP (AP203/AP214/AP242), FreeCAD .FCStd and Rhino .3dm are detected from the file contents.",
-                ),
-                "CAD FILE",
-            ),
-            "Import STEP",
-        ),
-        DockSection::Io,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "axis",
-            "axis",
-            "Axis",
-            "Axis",
-            "Creates a parametric construction axis from world axes, two points, two planes, an edge, or a planar/curved face.",
-        ),
-        DockSection::Create,
-        "Datums",
-        30,
-        true,
-        None,
-    ),
-    docked(
-        plain(
-            "plane",
-            "plane",
-            "Axis",
-            "Plane",
-            "Creates a 3D reference plane (world XY/XZ/YZ, on a face, tangent to a curved face, midplane, or along a path). Move or rotate it with Transform.",
-        ),
-        DockSection::Create,
-        "Datums",
-        31,
-        true,
-        None,
-    ),
-    docked(
-        plain(
-            "translate",
-            "translate",
-            "Transform",
-            "Transform",
-            "Moves and rotates the incoming shape. Select it in the graph or use the viewport gizmo.",
-        ),
-        DockSection::Modify,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "scale",
-            "scale",
-            "Transform",
-            "Scale",
-            "Scales the incoming shape uniformly or per axis about a center point.",
-        ),
-        DockSection::Modify,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "mirror",
-            "mirror",
-            "Node",
-            "Mirror",
-            "Reflects the incoming shape across a world plane.",
-        ),
-        DockSection::BooleanPattern,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_section(
-            plain(
-                "combine",
-                "combine",
-                "Part",
-                "Combine to Part",
-                "Collects every connected shape into a single Part.",
-            ),
-            "SHAPES",
-        ),
-        DockSection::Assemble,
-        "Parts",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_description(
-            with_icon(
-                with_section(
-                    plain(
-                        "boolean",
-                        "union",
-                        "Boolean",
-                        "Boolean",
-                        "Combines both input shapes into one result.",
-                    ),
-                    "OPERATION",
-                ),
-                IconKind::BooleanMode,
-            ),
-            DescriptionKind::BooleanMode,
-        ),
-        DockSection::BooleanPattern,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "split",
-            "split",
-            "Boolean",
-            "Split",
-            "Splits a solid by a plane or tool sheet, or imprints tool edges onto it.",
-        ),
-        DockSection::BooleanPattern,
-        "",
-        1,
-        false,
-        None,
-    ),
-    with_description(
-        with_icon(
-            with_card_label(
-                with_section(
-                    plain(
-                        "fuse",
-                        "union",
-                        "Boolean",
-                        "Fuse",
-                        "Combines both input shapes into one result.",
-                    ),
-                    "OPERATION",
-                ),
-                "Boolean",
-            ),
-            IconKind::BooleanMode,
-        ),
-        DescriptionKind::BooleanMode,
-    ),
-    docked(
-        plain(
-            "chamfer",
-            "chamfer",
-            "Feature",
-            "Chamfer",
-            "Cuts selected edges of the incoming shape.",
-        ),
-        DockSection::Modify,
-        "",
-        6,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "fillet",
-            "fillet",
-            "Feature",
-            "Fillet",
-            "Rounds selected edges of the incoming shape.",
-        ),
-        DockSection::Modify,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "shell",
-            "shell",
-            "Feature",
-            "Shell",
-            "Hollows the incoming shape by removing selected faces.",
-        ),
-        DockSection::Modify,
-        "",
-        7,
-        false,
-        None,
-    ),
-    docked(
-        with_section(
-            plain(
-                "offsetfaces",
-                "offsetfaces",
-                "Feature",
-                "Offset Faces",
-                "Moves the selected faces along their normals or in any direction.",
-            ),
-            "OFFSET",
-        ),
-        DockSection::Modify,
-        "",
-        9,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "draft",
-            "draft",
-            "Feature",
-            "Draft",
-            "Applies a taper draft angle to selected faces along a pull axis.",
-        ),
-        DockSection::Modify,
-        "",
-        8,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "hole",
-            "hole",
-            "Feature",
-            "Hole",
-            "Drills a simple, counterbored, or countersunk hole.",
-        ),
-        DockSection::HolesRibs,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "thicken",
-            "thicken",
-            "Feature",
-            "Thicken",
-            "Thickens a sheet into a solid or offsets its surface along face normals.",
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        6,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "sheettosolid",
-            "sheettosolid",
-            "Feature",
-            "Sheet to Solid",
-            "Sews open sheet bodies into a closed solid or thickens them.",
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        7,
-        false,
-        None,
-    ),
-    docked(
-        with_section(
-            plain(
-                "extrude",
-                "extrude",
-                "Operation",
-                "Extrude",
-                "Extrudes a sketch or a picked face, as a new solid or to join or cut a part.",
-            ),
-            "EXTRUSION",
-        ),
-        DockSection::Create,
-        "Build",
-        20,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "revolve",
-            "revolve",
-            "Operation",
-            "Revolve",
-            "Revolves a sketch profile around an axis by the given angle.",
-        ),
-        DockSection::Create,
-        "Build",
-        21,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "sweep",
-            "sweep",
-            "Operation",
-            "Sweep",
-            "Sweeps a sketch profile along a path curve.",
-        ),
-        DockSection::Create,
-        "Build",
-        23,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "pipe",
-            "pipe",
-            "Operation",
-            "Pipe",
-            "Sweeps a solid or hollow circular pipe directly along any path curve (sketch, spline, or helix).",
-        ),
-        DockSection::Create,
-        "Build",
-        24,
-        false,
-        None,
-    ),
-    docked(
-        with_section(
-            plain(
-                "loft",
-                "loft",
-                "Node",
-                "Loft",
-                "Runs a solid or surface through two or more outlines or curves, along optional guide rails. Wire a point into top to end in a tip.",
-            ),
-            "VALUES",
-        ),
-        DockSection::Create,
-        "Build",
-        22,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "scatter",
-            "scatter",
-            "Generator",
-            "Scatter",
-            "Repeats a shape across a seeded area.",
-        ),
-        DockSection::BooleanPattern,
-        "",
-        7,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "circularpattern",
-            "circular-pattern",
-            "Pattern",
-            "Circular Pattern",
-            "Repeats a shape around an axis.",
-        ),
-        DockSection::BooleanPattern,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "linearpattern",
-            "linearpattern",
-            "Pattern",
-            "Linear Pattern",
-            "Repeats a shape in a linear or 3D grid array.",
-        ),
-        DockSection::BooleanPattern,
-        "",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain("sketch", "sketch", "Sketch", "Sketch", ""),
-            &["plane", "scaleX", "scaleY", "offsetX", "offsetY"],
-            &["sketch"],
-        ),
-        DockSection::Create,
-        "Sketch",
-        10,
-        false,
-        None,
-    ),
-    in_submenu(
-        docked(
-            plain("spline", "spline", "Curve", "Spline", ""),
-            DockSection::Create,
-            "Sketch",
-            14,
-            false,
-            None,
-        ),
-        "Profiles & Curves",
-    ),
-    in_submenu(
-        docked(
-            plain(
-                "helix",
-                "helix",
-                "Curve",
-                "Helix",
-                "Creates a 3D helical or conical spiral curve path.",
-            ),
-            DockSection::Create,
-            "Sketch",
-            15,
-            false,
-            None,
-        ),
-        "Profiles & Curves",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "pattern2d",
-                    "pattern2d",
-                    "Sketch",
-                    "Pattern 2D",
-                    "Generates a 2D Voronoi, hex, triangular, square, or radial cellular sketch clipped to an arbitrary boundary profile (with holes).",
-                ),
-                &[
-                    "boundary",
-                    "plane",
-                    "points",
-                    "count",
-                    "radius",
-                    "inset",
-                    "cornerRadius",
-                    "seed",
-                ],
-                &["sketch"],
-            ),
-            DockSection::Create,
-            "Sketch",
-            12,
-            false,
-            None,
-        ),
-        "Profiles & Curves",
-    ),
-    with_ports(
-        plain("voronoi", "pattern2d", "Sketch", "Pattern 2D", "Legacy alias for Pattern 2D."),
-        &["boundary", "plane", "points", "count", "radius", "inset", "cornerRadius", "seed"],
-        &["sketch"],
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "profile2d",
-                    "profile2d",
-                    "Sketch",
-                    "Profile 2D",
-                    "Parametric 2D sketch primitives (rectangle, circle/ring, slot/stadium, tapered link, polygon) with optional inner holes.",
-                ),
-                &["plane", "width", "height", "radius", "radiusB", "innerRadius", "cornerRadius"],
-                &["sketch"],
-            ),
-            DockSection::Create,
-            "Sketch",
-            11,
-            false,
-            None,
-        ),
-        "Profiles & Curves",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "offsetcurve",
-                    "offsetcurve",
-                    "Sketch",
-                    "Offset Curve",
-                    "Offsets closed 2D sketch loops inward or outward and optionally rounds polygon corners.",
-                ),
-                &["profile", "distance", "cornerRadius"],
-                &["sketch"],
-            ),
-            DockSection::Create,
-            "Sketch",
-            13,
-            false,
-            None,
-        ),
-        "Profiles & Curves",
-    ),
-    docked(
-        with_ports(
-            plain(
-                "point",
-                "point",
-                "Datum",
-                "Point",
-                "Defines a 3D reference point from coordinates or a geometry bounding anchor, emitting XYZ and X/Y/Z data.",
-            ),
-            &["shape", "pos"],
-            &["shape", "pos", "x", "y", "z"],
-        ),
-        DockSection::Create,
-        "Datums",
-        32,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "frame",
-                "frame",
-                "Datum",
-                "Coordinate Frame",
-                "Defines a 3D (origin, X, Y, Z) mate frame for alignment, joints, and local machining origins.",
-            ),
-            &["shape", "pos", "rot"],
-            &["plane"],
-        ),
-        DockSection::Create,
-        "Datums",
-        33,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "align",
-                "align",
-                "Transform",
-                "Align",
-                "Transforms a body from one coordinate frame to another with optional local offset and Z flip.",
-            ),
-            &["shape", "from", "to", "offset"],
-            &["shape"],
-        ),
-        DockSection::Modify,
-        "",
-        1,
-        false,
-        None,
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "selectbody",
-                    "selectbody",
-                    "Modify",
-                    "Select Body",
-                    "Extracts one or more bodies from a multi-body part by index, name, size, or elevation.",
-                ),
-                &["shape", "index"],
-                &["shape"],
-            ),
-            DockSection::Modify,
-            "",
-            20,
-            false,
-            None,
-        ),
-        "Select",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "selectfaces",
-                    "selectfaces",
-                    "Modify",
-                    "Select Faces",
-                    "Parametrically queries faces by normal, surface kind, area, or elevation for downstream features.",
-                ),
-                &["shape", "tolerance"],
-                &["shape", "faces", "count"],
-            ),
-            DockSection::Modify,
-            "",
-            21,
-            false,
-            None,
-        ),
-        "Select",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "selectedges",
-                    "selectedges",
-                    "Modify",
-                    "Select Edges",
-                    "Parametrically queries edges by convexity, orientation, radius range, or elevation for fillets and chamfers.",
-                ),
-                &["shape", "minRadius", "maxRadius"],
-                &["shape", "edges", "count"],
-            ),
-            DockSection::Modify,
-            "",
-            22,
-            false,
-            None,
-        ),
-        "Select",
-    ),
-    docked(
-        with_ports(
-            plain(
-                "part",
-                "part",
-                "Assembly",
-                "Part",
-                "Tags geometry with part number, name, engineering material density, manufacturing process, and quantity.",
-            ),
-            &["shape", "quantity"],
-            &["shape"],
-        ),
-        DockSection::Assemble,
-        "Parts",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "joint",
-                "joint",
-                "Assembly",
-                "Joint",
-                "Articulates a child part relative to a parent via a Revolute, Prismatic, Cylindrical, Ball, or Rigid mate.",
-            ),
-            &["parent", "child", "parentFrame", "childFrame", "angle", "travel"],
-            &["shape"],
-        ),
-        DockSection::Assemble,
-        "Joints",
-        10,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "measure",
-                "measure",
-                "Inspect",
-                "Measure",
-                "Computes exact volume, area, mass, bounding box, and center of mass and publishes them as data outputs.",
-            ),
-            &["shape", "density"],
-            &[
-                "shape", "mass", "volume", "area", "sizeX", "sizeY", "sizeZ", "minZ", "maxZ",
-                "comX", "comY", "comZ", "bbox", "com",
-            ],
-        ),
-        DockSection::Analyse,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "clearance",
-                "clearance",
-                "Inspect",
-                "Clearance Check",
-                "Detects solid overlaps and checks minimum clearance between parts, reporting collisions and pass/fail data.",
-            ),
-            &["a", "b", "minClearance"],
-            &["shape", "collisions", "minDistance", "passed", "interfering"],
-        ),
-        DockSection::Analyse,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "dfmcnc",
-                "dfmcnc",
-                "Inspect",
-                "CNC DFM Check",
-                "Checks a solid against 3-axis CNC rules (min tool radius, min wall thickness, pocket depth ratio).",
-            ),
-            &["shape", "minToolRadius", "minWall", "maxDepthRatio"],
-            &["shape", "issues", "passed"],
-        ),
-        DockSection::Analyse,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "curvepattern",
-                "curvepattern",
-                "Pattern",
-                "Curve Pattern",
-                "Arrays a body along a 3D spline or helix path with optional tangent alignment.",
-            ),
-            &["shape", "path", "count", "start", "end"],
-            &["shape"],
-        ),
-        DockSection::BooleanPattern,
-        "",
-        5,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "pointpattern",
-                "pointpattern",
-                "Pattern",
-                "Point Pattern",
-                "Instantiates a body at every [x, y] or [x, y, z] coordinate in a wired Points list.",
-            ),
-            &["shape", "points", "z"],
-            &["shape"],
-        ),
-        DockSection::BooleanPattern,
-        "",
-        6,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "offsetsolid",
-                "offsetsolid",
-                "Modify",
-                "Offset Solid",
-                "Uniformly expands or shrinks a 3D solid for clearance envelopes, tolerances, or keep-out zones.",
-            ),
-            &["shape", "distance"],
-            &["shape"],
-        ),
-        DockSection::Modify,
-        "",
-        10,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "hardware",
-                "hardware",
-                "Hardware",
-                "COTS Hardware",
-                "Generates parametric ISO bolts, nuts, washers, dowel pins, and ball bearings (or mating clearance cutters).",
-            ),
-            &["frame", "length"],
-            &["shape"],
-        ),
-        DockSection::Hardware,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "rib",
-                "rib",
-                "Feature",
-                "Rib / Web",
-                "Builds a structural stiffening rib from a 2D curve profile and fuses it to the target solid.",
-            ),
-            &["shape", "profile", "thickness", "height"],
-            &["shape"],
-        ),
-        DockSection::HolesRibs,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "boss",
-                "boss",
-                "Feature",
-                "Mounting Boss",
-                "Creates a cylindrical screw/pin standoff with central bore and optional radial gusset ribs.",
-            ),
-            &["shape", "frame", "diameter", "innerDiameter", "height", "x", "y", "z", "gussets"],
-            &["shape"],
-        ),
-        DockSection::HolesRibs,
-        "",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "deform",
-                "deform",
-                "Feature",
-                "Deform",
-                "Applies an exact closed-form B-rep bend or twist deformation along a chosen axis.",
-            ),
-            &["shape", "angle", "radius"],
-            &["shape"],
-        ),
-        DockSection::Modify,
-        "",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "fabrication",
-                "fabrication",
-                "Feature",
-                "Fabrication",
-                "Cuts exact CNC dogbone inside-corner reliefs or interlocking laser-cut finger joints between crossing plates.",
-            ),
-            &["shape", "mate", "toolRadius", "depth", "fingerCount", "tabWidth"],
-            &["shape"],
-        ),
-        DockSection::SheetWeld,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "weld",
-                "weld",
-                "Feature",
-                "Fillet Weld",
-                "Builds exact fillet weld beads along selected inside-corner edges with configurable legs and crown.",
-            ),
-            &["shape", "leg1", "leg2", "crown"],
-            &["shape"],
-        ),
-        DockSection::SheetWeld,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "sheetmetal",
-                "sheetmetal",
-                "Feature",
-                "Sheet Metal",
-                "Creates sheet-metal base plates, bent edge flanges with K-factor allowance, and unfolded 2D flat patterns.",
-            ),
-            &[
-                "shape",
-                "profile",
-                "thickness",
-                "bendRadius",
-                "kFactor",
-                "flangeLength",
-                "bendAngle",
-                "edgeIndex",
-            ],
-            &["shape", "flat", "bendAllowance"],
-        ),
-        DockSection::SheetWeld,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "tubebend",
-                "tubebend",
-                "Feature",
-                "Tube Bend",
-                "Sweeps a hollow bent tube along a 3D path, validating minimum CLR and outputting cut length and bend table.",
-            ),
-            &["path", "outerDiameter", "wallThickness", "minBendRadius"],
-            &["shape", "cutLength", "bends"],
-        ),
-        DockSection::SheetWeld,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "cableroute",
-                "cableroute",
-                "Feature",
-                "Cable Route",
-                "Routes a cylindrical wire harness along a 3D path, validating bend radius and computing wire length with slack.",
-            ),
-            &["path", "diameter", "minBendRadius", "slackPercent"],
-            &["shape", "wireLength", "valid"],
-        ),
-        DockSection::SheetWeld,
-        "",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "gear",
-                "gear",
-                "Hardware",
-                "Spur Gear",
-                "Generates an exact involute spur gear solid from tooth count, module, pressure angle, face width, bore, and profile shift.",
-            ),
-            &["frame", "teeth", "module", "thickness", "boreDiameter"],
-            &["shape"],
-        ),
-        DockSection::Hardware,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "projectcurve",
-                "projectcurve",
-                "Curve",
-                "Project Curve",
-                "Projects a 2D curve or sketch onto a 3D solid's surface along a chosen axis.",
-            ),
-            &["curve", "shape", "samples"],
-            &["sketch"],
-        ),
-        DockSection::Curves,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "patch",
-                "patch",
-                "Surface",
-                "Boundary Patch",
-                "Fills a closed curve, or every open rim of a surface, with a flat, domed or smooth patch, optionally thickened to a solid.",
-            ),
-            &["profile", "bulge", "thickness"],
-            &["shape"],
-        ),
-        DockSection::Surfaces,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "parametric_surface",
-                "surface",
-                "Surface",
-                "Parametric Surface",
-                "Generates an exact NURBS surface from a preset, custom UV equations X/Y/Z(u, v), or a 3D control-point grid.",
-            ),
-            &["amplitude", "width", "depth", "thickness"],
-            &["shape"],
-        ),
-        DockSection::Surfaces,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "network_surface",
-                "surface",
-                "Surface",
-                "Network / Coons Surface",
-                "Interpolates an exact NURBS surface across U and V boundary/interior curves (Coons patch or Gordon network).",
-            ),
-            &["u_curves", "v_curves", "thickness"],
-            &["shape"],
-        ),
-        DockSection::Surfaces,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "surface_extrude",
-                "extrude",
-                "Surface",
-                "Surface Extrude",
-                "Extrudes an open or closed curve into an uncapped open B-rep sheet surface.",
-            ),
-            &["profile", "distance"],
-            &["shape"],
-        ),
-        DockSection::Surfaces,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "surface_revolve",
-                "revolve",
-                "Surface",
-                "Surface Revolve",
-                "Revolves an open or closed curve around an axis into an uncapped open B-rep sheet surface.",
-            ),
-            &["profile", "axis", "angle"],
-            &["shape"],
-        ),
-        DockSection::Surfaces,
-        "",
-        5,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "surface_sweep",
-                "sweep",
-                "Surface",
-                "Surface Sweep",
-                "Sweeps an open or closed profile along a 3D path curve with twist and scale into an open B-rep sheet.",
-            ),
-            &["profile", "path", "twist", "scale"],
-            &["shape"],
-        ),
-        DockSection::Surfaces,
-        "",
-        6,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "surface_trim",
-                "split",
-                "Surface",
-                "Trim Surface",
-                "Trims a sheet or solid using a curve, datum plane, or intersecting body.",
-            ),
-            &["shape", "tool"],
-            &["shape"],
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "surface_untrim",
-                "patch",
-                "Surface",
-                "Untrim Surface",
-                "Copies the selected faces as surfaces: the whole surface under each, its outline, or its outline and holes.",
-            ),
-            &["shape"],
-            &["shape"],
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "surface_extend",
-                "offsetfaces",
-                "Surface",
-                "Extend Surface",
-                "Extends free boundary edges of an open sheet tangentially or with curvature continuity.",
-            ),
-            &["shape", "distance"],
-            &["shape"],
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "delete_face",
-                "shell",
-                "Surface",
-                "Delete Face",
-                "Removes selected faces from a solid (opening it into a sheet) or heals/caps the opening.",
-            ),
-            &["shape"],
-            &["shape"],
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "replace_face",
-                "patch",
-                "Surface",
-                "Replace Face",
-                "Replaces selected solid faces with a freeform surface body or datum plane.",
-            ),
-            &["shape", "surface"],
-            &["shape"],
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "variable_fillet",
-                "fillet",
-                "Modify",
-                "Variable / G2 Fillet",
-                "Applies variable-radius, chordal-width, G2 smooth, or face-to-face fillets along selected edges.",
-            ),
-            &["shape", "startRadius", "endRadius", "midRadius"],
-            &["shape"],
-        ),
-        DockSection::Modify,
-        "",
-        5,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "intersection_curve",
-                "projectcurve",
-                "Curve",
-                "Intersection Curve",
-                "Finds the exact curves where two bodies meet, or the outline where a plane cuts a body.",
-            ),
-            &["a", "b"],
-            &["sketch"],
-        ),
-        DockSection::Curves,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "extract_curve",
-                "projectcurve",
-                "Curve",
-                "Extract Edge / Isocurve",
-                "Extracts live 3D curves from B-rep edges or U/V surface isocurves.",
-            ),
-            &["shape", "param"],
-            &["sketch"],
-        ),
-        DockSection::Curves,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "blend_curve",
-                "spline",
-                "Curve",
-                "Blend / Bridge Curve",
-                "Connects two curves smoothly with G1 tangent or G2 curvature continuity.",
-            ),
-            &["a", "b", "tension"],
-            &["sketch"],
-        ),
-        DockSection::Curves,
-        "",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "join_curves",
-                "joincurves",
-                "Curve",
-                "Join Curves",
-                "Joins touching curves into one path, or into an outline when they close.",
-            ),
-            &["curves", "gap"],
-            &["sketch"],
-        ),
-        DockSection::Curves,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "blend_surface",
-                "blendsurface",
-                "Surface",
-                "Blend Surface",
-                "Bridges the edges of two surfaces or solids with a smooth surface.",
-            ),
-            &["a", "b", "tension"],
-            &["shape"],
-        ),
-        DockSection::Surfaces,
-        "",
-        7,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "text_3d",
-                "sketch",
-                "Create",
-                "3D Text",
-                "Generates vector 2D text profiles or extruded 3D solid lettering.",
-            ),
-            &["plane", "height", "depth"],
-            &["shape"],
-        ),
-        DockSection::Create,
-        "Solids",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "wrap_surface",
-                "projectcurve",
-                "Modify",
-                "Wrap / Emboss on Surface",
-                "Wraps a 2D sketch or text onto a cylindrical or curved surface to emboss, deboss, or scribe.",
-            ),
-            &["shape", "profile", "depth"],
-            &["shape"],
-        ),
-        DockSection::SurfaceEdit,
-        "",
-        5,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "thread",
-                "helix",
-                "Create",
-                "Thread (ISO / UNC)",
-                "Creates modeled helical or cosmetic ISO Metric and UNC internal or external threads.",
-            ),
-            &["shape", "diameter", "pitch", "length"],
-            &["shape"],
-        ),
-        DockSection::HolesRibs,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "bom",
-                "bom",
-                "Output",
-                "BOM / Cut List",
-                "Aggregates assembly parts into a grouped Bill of Materials with quantities, stock bounding boxes, and mass, optionally exporting CSV or JSON.",
-            ),
-            &["shape", "density"],
-            &["shape", "rows", "totalMass", "partCount"],
-        ),
-        DockSection::Io,
-        "",
-        3,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "drawing",
-                "drawing",
-                "Output",
-                "2D Drawing",
-                "Generates multi-view orthographic SVG engineering drawings with overall dimensions and a title block.",
-            ),
-            &["shape", "scale"],
-            &["shape", "svg", "edgeCount"],
-        ),
-        DockSection::Io,
-        "",
-        4,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "ik",
-                "ik",
-                "Kinematics",
-                "IK Solver",
-                "Sub-microsecond closed-form inverse kinematics solver (6-DOF arm, 3-DOF arm, 2-link planar) outputting joint angles j1–j6.",
-            ),
-            &[
-                "targetX", "targetY", "targetZ", "targetRx", "targetRy", "targetRz", "baseZ",
-                "link1", "link2", "wristLen",
-            ],
-            &["j1", "j2", "j3", "j4", "j5", "j6", "reachable", "error"],
-        ),
-        DockSection::Assemble,
-        "Joints",
-        11,
-        false,
-        None,
-    ),
-    docked(
-        with_section(
-            with_ports(
-                plain(
-                    "exporter",
-                    "export",
-                    "Output",
-                    "Export STEP",
-                    "Writes the connected shape to a STEP file on disk.",
-                ),
-                &["shape"],
-                &[],
-            ),
-            "OUTPUT FILE",
-        ),
-        DockSection::Io,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_dock_label(
-            with_card_label(
-                with_section(plain("linkedpart", "linked", "Output", "Linkedpart", ""), "VALUES"),
-                "Linked Part",
-            ),
-            "Linked Part",
-        ),
-        DockSection::Io,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        plain("graph", "graph", "Graph", "Graph", ""),
-        DockSection::Logic,
-        "Graph",
-        30,
-        false,
-        None,
-    ),
-    with_description(
-        plain(
-            "group",
-            "group",
-            "Graph",
-            "Graph",
-            "Graph with {count} child node(s), {inputs} input port(s) and {outputs} output port(s). It is flattened into the parent graph during evaluation.",
-        ),
-        DescriptionKind::GroupSummary,
-    ),
-    with_section(plain("groupinput", "box", "Interface", "Graph Input", ""), "GRAPH INTERFACE"),
-    with_section(plain("groupoutput", "box", "Interface", "Graph Output", ""), "GRAPH INTERFACE"),
-    docked(
-        with_ports(
-            plain(
-                "time",
-                "time",
-                "Animate",
-                "Time",
-                "Realtime playback clock driven on the animation thread. Outputs seconds, normalized phase (0..1), and frame number without re-evaluating CAD geometry.",
-            ),
-            &[],
-            &["time", "phase", "frame"],
-        ),
-        DockSection::Drivers,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "wave",
-                "wave",
-                "Animate",
-                "Wave",
-                "Realtime periodic oscillator (sine, cosine, triangle, sawtooth, square, smoothstep) evaluated on the animation thread.",
-            ),
-            &["time"],
-            &["value"],
-        ),
-        DockSection::Drivers,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "keyframe",
-                "keyframe",
-                "Animate",
-                "Keyframe",
-                "Realtime keyframe interpolation track (t:value pairs) with smoothstep, linear, ease-in, ease-out, or step easing.",
-            ),
-            &["time"],
-            &["value"],
-        ),
-        DockSection::Drivers,
-        "",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "sceneTransform",
-                "scenetransform",
-                "Animate",
-                "Animate Transform",
-                "Strictly realtime scene-graph transform driven on the animation thread. Moves or rotates GPU mesh instances with zero B-rep rebuilds or re-tessellation.",
-            ),
-            &["shape", "driver", "tx", "ty", "tz", "rx", "ry", "rz"],
-            &["shape"],
-        ),
-        DockSection::Animate,
-        "",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "animjoint",
-                "animjoint",
-                "Animate",
-                "Animate Joint",
-                "Strictly realtime revolute or prismatic kinematic joint driven on the animation thread. Articulates child GPU mesh instances around parentFrame without touching B-rep.",
-            ),
-            &["parent", "child", "parentFrame", "childFrame", "driver"],
-            &["shape"],
-        ),
-        DockSection::Animate,
-        "",
-        1,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "rigidbody",
-            "box",
-            "Physics",
-            "Rigid Body",
-            "Marks the incoming Part as a rigid body (dynamic, fixed, or kinematic) with density, friction, and collider shape.",
-        ),
-        DockSection::Animate,
-        "Physics",
-        10,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "physics",
-            "physics",
-            "Physics",
-            "Physics",
-            "Configures gravity, ground plane, and solver substeps for live Rapier simulation and kinematic collision sweeps.",
-        ),
-        DockSection::Animate,
-        "Physics",
-        20,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "simcheck",
-            "clearance",
-            "Physics",
-            "Track / Sim Check",
-            "Tracks a dynamic body across a physics run, draws its 3D motion trail, and checks whether it lands within tolerance of a target.",
-        ),
-        DockSection::Animate,
-        "Physics",
-        30,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "motionplan",
-                "keyframe",
-                "Physics",
-                "Motion Plan",
-                "Collision-free RRT-Connect and physics-optimized (CEM) motion planner that outputs dynamic joint trajectory channels.",
-            ),
-            &["time", "scene"],
-            &["j1", "j2", "j3", "j4", "j5", "j6"],
-        ),
-        DockSection::Animate,
-        "Physics",
-        40,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "optical_material",
-            "look",
-            "Optics",
-            "Optical Material",
-            "Assigns glass/mirror/diffuser optical properties (IOR, Abbe dispersion, absorption, roughness) while passing the cached B-Rep through.",
-        ),
-        DockSection::Analyse,
-        "Optics",
-        10,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "light_source",
-                "point",
-                "Optics",
-                "Light Source",
-                "Emits collimated, point, cone, or slit spectral ray bundles (Mono, RGB, or full 400-680 nm spectrum) into an optical simulation.",
-            ),
-            &["frame"],
-            &["shape"],
-        ),
-        DockSection::Analyse,
-        "Optics",
-        20,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "optical_screen",
-                "plane",
-                "Optics",
-                "Optical Screen",
-                "Virtual optical sensor and lumia projection screen that captures GPU caustic irradiance maps and spot diagrams.",
-            ),
-            &["frame"],
-            &["shape"],
-        ),
-        DockSection::Analyse,
-        "Optics",
-        30,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "optical_sim",
-            "clearance",
-            "Optics",
-            "Optical Sim",
-            "Runs Rust + WGSL GPU spectral ray tracing over the mesh sidecar (Snell, Fresnel, TIR, dispersion) while passing exact B-Reps downstream.",
-        ),
-        DockSection::Analyse,
-        "Optics",
-        40,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "look",
-            "look",
-            "Feature",
-            "Look",
-            "Applies a colour to every body in the incoming Part. The geometry is unchanged.",
-        ),
-        DockSection::Assemble,
-        "Parts",
-        2,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "nodegroup",
-            "nodegroup",
-            "Organise",
-            "Frame",
-            "Wraps nodes inside a named, coloured visual frame on the canvas.",
-        ),
-        DockSection::Logic,
-        "Graph",
-        31,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "note",
-                "note",
-                "Organise",
-                "Note",
-                "A markdown note card on the canvas, for writing down how and why a graph was built. It never affects the result.",
-            ),
-            &[],
-            &[],
-        ),
-        DockSection::Logic,
-        "Graph",
-        32,
-        false,
-        None,
-    ),
-    docked(
-        plain(
-            "parameters",
-            "parameters",
-            "Data",
-            "Parameters",
-            "Named key/value parameters (numbers, XY/XYZ/XYZW vectors, bools, text, lists) or loaded JSON config with one orange output port per key.",
-        ),
-        DockSection::Logic,
-        "Values",
-        0,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "vector",
-                "vector",
-                "Data",
-                "Vector / Quat",
-                "Packs, unpacks, and computes XY (Vec2), XYZ (Vec3), and XYZW (Quaternion) values — including Euler°/Axis-Angle to Quat, dot, cross, normalize, and slerp.",
-            ),
-            &["a", "b", "x", "y", "z", "w", "angle", "t"],
-            &["vec", "x", "y", "z", "w"],
-        ),
-        DockSection::Logic,
-        "Values",
-        11,
-        false,
-        None,
-    ),
-    docked(
-        with_ports(
-            plain(
-                "convert",
-                "convert",
-                "Data",
-                "Convert / Swizzle",
-                "Explicitly converts and swizzles values between **Float**, **Int**, **XY**, **XYZ**, and **XYZW** — e.g. `x`, `z`, `len`, `xzy`, `xxx`, `euler`.",
-            ),
-            &["value"],
-            &["value"],
-        ),
-        DockSection::Logic,
-        "Values",
-        12,
-        false,
-        None,
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "valuelist",
-                    "valuelist",
-                    "Data",
-                    "Value List",
-                    "Holds an editable list or JSON array, or relays and previews an upstream list live.",
-                ),
-                &["list"],
-                &["list"],
-            ),
-            DockSection::Logic,
-            "Values",
-            20,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "range",
-                    "range",
-                    "Data",
-                    "Range",
-                    "Generates a numeric list by count (linspace), step increment, or seeded random.",
-                ),
-                &["start", "end", "n", "seed"],
-                &["list"],
-            ),
-            DockSection::Logic,
-            "Values",
-            21,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "listop",
-                    "listtransform",
-                    "Data",
-                    "List Transform",
-                    "Unary list transforms and reductions (reverse, flatten, graft, transpose, sort, unique, stats).",
-                ),
-                &["list"],
-                &["list"],
-            ),
-            DockSection::Logic,
-            "Values",
-            22,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "liststep",
-                    "liststep",
-                    "Data",
-                    "List Step",
-                    "Single-parameter list operations (get item, shift, chunk, repeat, cull Nth, take, drop).",
-                ),
-                &["list", "n"],
-                &["list"],
-            ),
-            DockSection::Logic,
-            "Values",
-            23,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "listslice",
-                    "listslice",
-                    "Data",
-                    "List Slice",
-                    "Extracts a sub-list by start + count or start + end.",
-                ),
-                &["list", "start", "end"],
-                &["list"],
-            ),
-            DockSection::Logic,
-            "Values",
-            24,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "listcombine",
-                    "listcombine",
-                    "Data",
-                    "List Combine",
-                    "Combines two lists via join, zip, weave, or boolean mask filter.",
-                ),
-                &["a", "b"],
-                &["list"],
-            ),
-            DockSection::Logic,
-            "Values",
-            25,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "listdispatch",
-                    "listdispatch",
-                    "Data",
-                    "List Dispatch",
-                    "Splits one list into two outputs (A and B) by boolean mask or split index.",
-                ),
-                &["list", "key"],
-                &["a", "b"],
-            ),
-            DockSection::Logic,
-            "Values",
-            26,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    in_submenu(
-        docked(
-            with_ports(
-                plain(
-                    "populate",
-                    "populate",
-                    "Data",
-                    "Populate",
-                    "Generates a deterministic 2D list of [x, y] points inside any wired boundary sketch (or fallback circle).",
-                ),
-                &["boundary", "count", "radius", "seed"],
-                &["points"],
-            ),
-            DockSection::Logic,
-            "Values",
-            27,
-            false,
-            None,
-        ),
-        "List",
-    ),
-    docked(
-        with_outputs(
-            plain(
-                "math",
-                "maths",
-                "Maths",
-                "Math",
-                "Evaluates a formula over wired numbers or nested lists.",
-            ),
-            &["value"],
-        ),
-        DockSection::Logic,
-        "Values",
-        10,
-        false,
-        None,
-    ),
-    docked(
-        with_dock_label(
-            plain(
-                "script",
-                "graph",
-                "Script",
-                "Script",
-                "Generates or modifies geometry using a Rhai script and custom controls.",
-            ),
-            "New Script",
-        ),
-        DockSection::Logic,
-        "Graph",
-        40,
-        false,
-        None,
-    ),
-    // Legacy document node types: the canvas and inspector still resolve them so
-    // an older file keeps its icon and title.
-    with_section(plain("box", "box", "Node", "Box", ""), "VALUES"),
-    with_section(plain("cylinder", "cylinder", "Node", "Cylinder", ""), "VALUES"),
-    with_section(plain("cone", "cone", "Node", "Cone", ""), "VALUES"),
-    with_section(plain("sphere", "sphere", "Node", "Sphere", ""), "VALUES"),
-    with_section(plain("torus", "torus", "Node", "Torus", ""), "VALUES"),
-    with_section(plain("wedge", "wedge", "Node", "Wedge", ""), "VALUES"),
-];
+/// The one node-type metadata table, assembled at compile time from
+/// `crate::nodes::*` domain modules.
+pub const NODE_METADATA: &[NodeMetadata] = crate::nodes::ALL;
 
 /// Primitive kind icon keys and dock order. Labels remain in [`PRIMITIVE_TYPES`].
 pub const PRIMITIVE_METADATA: &[PrimitiveMetadata] = &[
@@ -2752,6 +764,61 @@ mod tests {
     }
 
     #[test]
+    fn dock_taxonomy_places_motion_physics_optics_and_assemble_nodes() {
+        assert_eq!(DockSection::ALL.len(), 17);
+        assert_eq!(DockSection::SHARED.len(), 7);
+        assert_eq!(DockSection::Assemble.label(), "Assemble");
+        assert_eq!(DockSection::Physics.label(), "Physics");
+        assert_eq!(DockSection::Optics.label(), "Optics");
+
+        assert_eq!(
+            DockMode::ALL,
+            [
+                DockMode::Cad,
+                DockMode::Surfacing,
+                DockMode::Fabrication,
+                DockMode::Motion,
+                DockMode::Optics,
+            ]
+        );
+        assert_eq!(DockMode::Optics.key(), "optics");
+        assert_eq!(DockMode::Optics.badge(), "OPT");
+        assert_eq!(DockMode::Optics.label(), "Optics");
+        assert_eq!(
+            DockMode::Motion.own_sections(),
+            &[DockSection::Drivers, DockSection::Animate, DockSection::Physics]
+        );
+        assert_eq!(DockMode::Optics.own_sections(), &[DockSection::Optics]);
+
+        let placement = |node_type: &str| {
+            let dock = metadata(node_type).and_then(|row| row.dock).expect(node_type);
+            (dock.section, dock.group, dock.order)
+        };
+        assert_eq!(placement("joint"), (DockSection::Animate, "Joints", 0));
+        assert_eq!(placement("ik"), (DockSection::Animate, "Joints", 1));
+        assert_eq!(placement("sceneTransform"), (DockSection::Animate, "Animate", 10));
+        assert_eq!(placement("animjoint"), (DockSection::Animate, "Animate", 11));
+
+        assert_eq!(placement("rigidbody"), (DockSection::Physics, "Physics", 10));
+        assert_eq!(placement("physics"), (DockSection::Physics, "Physics", 20));
+        assert_eq!(placement("simcheck"), (DockSection::Physics, "Physics", 30));
+        assert_eq!(placement("motionplan"), (DockSection::Physics, "Physics", 40));
+
+        assert_eq!(placement("part"), (DockSection::Assemble, "Parts", 0));
+        assert_eq!(placement("combine"), (DockSection::Assemble, "Parts", 1));
+        assert_eq!(placement("look"), (DockSection::Assemble, "Parts", 2));
+        assert_eq!(placement("graph"), (DockSection::Assemble, "Graph", 10));
+        assert_eq!(placement("nodegroup"), (DockSection::Assemble, "Graph", 11));
+        assert_eq!(placement("note"), (DockSection::Assemble, "Graph", 12));
+        assert_eq!(placement("script"), (DockSection::Logic, "Graph", 40));
+
+        assert_eq!(placement("optical_material"), (DockSection::Optics, "Optics", 10));
+        assert_eq!(placement("light_source"), (DockSection::Optics, "Optics", 20));
+        assert_eq!(placement("optical_screen"), (DockSection::Optics, "Optics", 30));
+        assert_eq!(placement("optical_sim"), (DockSection::Optics, "Optics", 40));
+    }
+
+    #[test]
     fn metadata_rows_are_unique_and_complete() {
         let mut seen = std::collections::BTreeSet::new();
         for row in metadata_rows() {
@@ -2821,7 +888,7 @@ mod tests {
                 "Graph with 1 child node(s), 1 input port(s) and 0 output port(s). It is flattened into the parent graph during evaluation."
             ),
         );
-        assert_eq!(description("graph", &serde_json::json!({})), None);
+        assert!(description("graph", &serde_json::json!({})).is_some());
         let script = metadata("script").expect("script metadata");
         assert_eq!(script.icon, "graph");
         assert_eq!(script.label, "Script");
@@ -2834,6 +901,24 @@ mod tests {
             Some((DockSection::Logic, "Graph", 40))
         );
         assert!(description("script", &serde_json::json!({})).is_some());
+    }
+
+    #[test]
+    fn every_docked_node_has_a_non_empty_description() {
+        for meta in metadata_rows() {
+            if meta.dock.is_none() {
+                continue;
+            }
+            let text = description(meta.node_type, &serde_json::json!({}))
+                .unwrap_or_else(|| panic!("docked node {:?} has no description", meta.node_type));
+            assert!(
+                text.trim().len() >= 15,
+                "docked node {:?} description is too short ({} chars): {:?}",
+                meta.node_type,
+                text.trim().len(),
+                text
+            );
+        }
     }
 
     #[test]

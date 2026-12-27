@@ -261,6 +261,40 @@ pub fn offset_faces_body(
     Ok(brep.carry_changes(done.body, &done.changes, &[]))
 }
 
+/// Compute per-loop smooth wall join flags so consecutive tangent-continuous
+/// free-form segments (e.g. multi-span splines, ellipses, offset curves) sweep
+/// as one single smooth NURBS wall instead of faceted per-span faces.
+fn smooth_extrude_joins(region: &Region) -> Vec<Vec<bool>> {
+    let zone = region.resolution().zone().mm();
+    let loop_joins = |segs: &[Segment], turned: bool| -> Vec<bool> {
+        let n = segs.len();
+        if n < 2 {
+            return vec![false; n];
+        }
+        let mut given = vec![false; n];
+        for k in 0..n {
+            let prev = &segs[(k + n - 1) % n];
+            let curr = &segs[k];
+            if nodecraft_solidcore::scx_planar::one_wall_across(prev, curr, zone) {
+                let idx = if turned { (n - k) % n } else { k };
+                given[idx] = true;
+            }
+        }
+        given
+    };
+
+    let mut out = Vec::with_capacity(1 + region.holes().len());
+    if let Some(outer) = region.in_loop(nodecraft_solidcore::scx_planar::LoopId::Outer) {
+        out.push(loop_joins(outer.segments(), region.outer_reversed()));
+    }
+    let holes_rev = region.holes_reversed();
+    for (i, hole) in region.holes().iter().enumerate() {
+        let turned = holes_rev.get(i).copied().unwrap_or(false);
+        out.push(loop_joins(hole.segments(), turned));
+    }
+    out
+}
+
 /// Extrude one exact planar region on `frame` from `start` to `end` (mm).
 pub fn extrude_planar_region(
     session: &mut ScxSession,
@@ -270,8 +304,17 @@ pub fn extrude_planar_region(
     end: f64,
 ) -> Result<SolidBody, SessionError> {
     let span = scx_make::Span::new(Length::from_mm(start), Length::from_mm(end));
+    let joins = smooth_extrude_joins(region);
+    let has_joins = joins.iter().any(|l| l.iter().any(|&j| j));
     let made = session
-        .with_cx(|cx| scx_make::extrude(region, frame, span, cx))
+        .with_cx(|cx| {
+            if has_joins {
+                scx_make::extrude_arcs_joined(region, &joins, frame, span, cx)
+                    .or_else(|_| scx_make::extrude(region, frame, span, cx))
+            } else {
+                scx_make::extrude_arcs_joined(region, &joins, frame, span, cx)
+            }
+        })
         .map_err(|error| map_scx_error(OpKind::Extrude, error.kind(), &error))?;
     Ok(SolidBody::from_result(Brep::new(made.body), validation() == Validation::EachStep))
 }

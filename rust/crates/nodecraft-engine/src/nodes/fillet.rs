@@ -527,7 +527,7 @@ mod tests {
         }
     }
 
-    /// Every copy fails or none does: a 3 mm square post cannot take a 2 mm treatment on all
+    /// Every copy fails or none does: a 1 mm square post cannot take a 2 mm treatment on all
     /// four uprights, so the node reports that body instead of handing on the block alone.
     #[test]
     fn one_body_failing_names_it_and_blends_nothing() {
@@ -535,7 +535,7 @@ mod tests {
             let output = run(
                 &[
                     block("block", [40.0, 30.0, 20.0]),
-                    block("post", [3.0, 3.0, 20.0]),
+                    block("post", [1.0, 1.0, 20.0]),
                     moved("aside", serde_json::json!({"pos": [60, 0, 0]})),
                     node("part", "combine", serde_json::json!({})),
                     node("sel", "selectedges", serde_json::json!({"mode": "vertical"})),
@@ -551,7 +551,7 @@ mod tests {
             );
             let error = output.response.node_errors.get("blend").cloned().unwrap_or_default();
             assert!(error.contains("body:1"), "{kind}: {error:?}");
-            assert_volumes(&volumes(&output, "blend"), &[24_000.0, 180.0], kind);
+            assert_volumes(&volumes(&output, "blend"), &[24_000.0, 20.0], kind);
         }
     }
 
@@ -742,6 +742,98 @@ mod tests {
             );
             assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
             assert_volumes(&volumes(&output, "blend"), &[24_000.0 - area * 20.0], kind);
+        }
+    }
+
+    /// A G2 fillet on an extruded G2-rounded frame must tessellate cleanly with
+    /// zero inverted triangles and well-aligned geometric/surface normals at
+    /// display tolerances (no sawtooth sliver pinches along the blend rim).
+    #[test]
+    fn g2_fillet_on_g2_extruded_frame_has_no_inverted_or_sliver_triangles() {
+        let mut sk = crate::sketch::Sketch::new();
+        let p0 = sk.add_point(crate::sketch::Vec2::new(-57.0, -49.0), None).unwrap();
+        let p1 = sk.add_point(crate::sketch::Vec2::new(57.0, -49.0), None).unwrap();
+        let p2 = sk.add_point(crate::sketch::Vec2::new(57.0, 49.0), None).unwrap();
+        let p3 = sk.add_point(crate::sketch::Vec2::new(-57.0, 49.0), None).unwrap();
+        let l0 = sk.add_line_pts(p0, p1, None).unwrap();
+        let l1 = sk.add_line_pts(p1, p2, None).unwrap();
+        let l2 = sk.add_line_pts(p2, p3, None).unwrap();
+        let l3 = sk.add_line_pts(p3, p0, None).unwrap();
+        for (a, b) in [(l0, l1), (l1, l2), (l2, l3), (l3, l0)] {
+            crate::sketch::g2_fillet_corner(
+                &mut sk,
+                a,
+                b,
+                18.0,
+                crate::sketch::DEFAULT_G2_SMOOTHNESS,
+            )
+            .expect("g2 corner");
+        }
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["fillet"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {"id": "sketch", "type": "sketch", "cache": {"key": "sketch"},
+                 "values": {"sketch": serde_json::to_value(&sk).unwrap()}},
+                {"id": "scale", "type": "scale", "cache": {"key": "scale"},
+                 "values": {"factor": 0.75}},
+                {"id": "boolean", "type": "boolean", "cache": {"key": "boolean"},
+                 "values": {"mode": "subtract"}},
+                {"id": "extrude", "type": "extrude", "cache": {"key": "extrude"},
+                 "values": {"operation": "new", "amount": 10.0}},
+                {"id": "fillet", "type": "fillet", "cache": {"key": "fillet"},
+                 "values": {"continuity": "G2", "length": 2.0, "edges": [{"center": [0.0, 49.0, 10.0], "id": "edge:0"}]}}
+            ],
+            "connections": [
+                {"from": "sketch", "to": "boolean", "in": "a", "out": "sketch"},
+                {"from": "sketch", "to": "scale", "in": "shape", "out": "sketch"},
+                {"from": "scale", "to": "boolean", "in": "b", "out": "shape"},
+                {"from": "boolean", "to": "extrude", "in": "profile", "out": "shape"},
+                {"from": "extrude", "to": "fillet", "in": "shape", "out": "shape"}
+            ]
+        }))
+        .expect("g2 fillet frame request");
+        let out = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(out.response.node_errors.is_empty(), "{:?}", out.response.node_errors);
+        let body = &out.exact_parts["fillet"].bodies[0];
+        for tol in [0.35, 0.10] {
+            let display = nodecraft_layers::tessellate_kernel(&body.brep, tol).expect("tess");
+            let m = &display.mesh;
+            assert!(m.exact_normals);
+            let mut inverted = 0usize;
+            let mut min_dot_tn = 1.0_f32;
+            for tri in &m.faces {
+                let pa = m.vertices[tri[0] as usize];
+                let pb = m.vertices[tri[1] as usize];
+                let pc = m.vertices[tri[2] as usize];
+                let u = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+                let v = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+                let cx = u[1] * v[2] - u[2] * v[1];
+                let cy = u[2] * v[0] - u[0] * v[2];
+                let cz = u[0] * v[1] - u[1] * v[0];
+                let len = (cx * cx + cy * cy + cz * cz).sqrt();
+                if len < 1.0e-10 {
+                    continue;
+                }
+                let tn = [cx / len, cy / len, cz / len];
+                let na = m.normals[tri[0] as usize];
+                let nb = m.normals[tri[1] as usize];
+                let nc = m.normals[tri[2] as usize];
+                let avg = [na[0] + nb[0] + nc[0], na[1] + nb[1] + nc[1], na[2] + nb[2] + nc[2]];
+                let alen = (avg[0] * avg[0] + avg[1] * avg[1] + avg[2] * avg[2]).sqrt().max(1e-12);
+                let dot_tn = (tn[0] * avg[0] + tn[1] * avg[1] + tn[2] * avg[2]) / alen;
+                if dot_tn < 0.0 {
+                    inverted += 1;
+                }
+                min_dot_tn = min_dot_tn.min(dot_tn);
+            }
+            assert_eq!(inverted, 0, "tol={tol}: G2 fillet mesh must have zero inverted triangles");
+            assert!(
+                min_dot_tn > 0.75,
+                "tol={tol}: G2 fillet triangle normals must align with surface normals (min_dot={min_dot_tn:.4})"
+            );
         }
     }
 }

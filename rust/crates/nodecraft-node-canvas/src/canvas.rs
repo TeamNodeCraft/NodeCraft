@@ -382,6 +382,8 @@ pub struct NodeEditor {
     layout_menu_open: bool,
     fit_next: bool,
     minimap_drag: Option<(Pos2, Vec2)>,
+    pan_grab_key: Option<egui::Key>,
+    pan_grabbing: bool,
     lasso: Option<(Pos2, Pos2)>,
     lasso_base: Option<HashSet<String>>,
     lasso_additive: bool,
@@ -472,6 +474,8 @@ impl Default for NodeEditor {
             layout_menu_open: false,
             fit_next: false,
             minimap_drag: None,
+            pan_grab_key: Some(egui::Key::Space),
+            pan_grabbing: false,
             lasso: None,
             lasso_base: None,
             lasso_additive: false,
@@ -602,10 +606,16 @@ impl NodeEditor {
         self.left_dock = width.max(0.0);
     }
 
+    /// Key held with primary drag to grab and pan the canvas (default `Space`).
+    pub fn set_pan_grab_key(&mut self, key: Option<egui::Key>) {
+        self.pan_grab_key = key;
+    }
+
     /// Screen rects whose clicks belong to a host overlay, not the canvas.
     fn allow_idle_port_hover(&self, chrome_clicked: bool) -> bool {
         !self.layout_menu_open
             && !chrome_clicked
+            && !self.pan_grabbing
             && self.lasso.is_none()
             && self.node_drag.is_none()
             && self.group_drag.is_none()
@@ -824,6 +834,7 @@ impl NodeEditor {
         self.resize_dragging = false;
         self.layout_menu_open = false;
         self.minimap_drag = None;
+        self.pan_grabbing = false;
     }
 
     pub fn reset_view(&mut self) {
@@ -1490,7 +1501,8 @@ impl NodeEditor {
         let drag_owned_at_start = self.node_drag.is_some()
             || self.note_resize.is_some()
             || self.wire_drag.is_some()
-            || self.lasso.is_some();
+            || self.lasso.is_some()
+            || self.pan_grabbing;
         let mut over_note = false;
         let mut chrome_clicked = false;
         let mut divider_active = false;
@@ -1714,7 +1726,36 @@ impl NodeEditor {
                             && !mini.contains(pointer)
                             && self.note_at(&document.notes, canvas, pointer).is_some()
                     });
+                let pan_grab_ready = self.pan_grab_key.is_some_and(|key| {
+                    !ui.ctx().egui_wants_keyboard_input()
+                        && !pointer_over_foreground
+                        && pointer.is_some_and(|pointer| {
+                            canvas.contains(pointer) && !mini.contains(pointer)
+                        })
+                        && ui.ctx().input(|input| input.key_down(key))
+                });
+                if !ui.ctx().input(|input| input.pointer.primary_down()) {
+                    self.pan_grabbing = false;
+                } else if pan_grab_ready && ui.ctx().input(|input| input.pointer.primary_pressed())
+                {
+                    self.pan_grabbing = true;
+                    self.view_animation = None;
+                    self.pan_animation = None;
+                }
+                if self.pan_grabbing {
+                    let delta = ui.ctx().input(|input| input.pointer.delta());
+                    if delta != Vec2::ZERO {
+                        self.view_animation = None;
+                        self.pan_animation = None;
+                        self.pan += delta;
+                    }
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if pan_grab_ready {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
                 if self.wire_drag.is_none()
+                    && !self.pan_grabbing
+                    && !pan_grab_ready
                     && !pointer_over_foreground
                     && !over_note
                     && pointer.is_some_and(|pointer| panel.contains(pointer))
@@ -1737,6 +1778,8 @@ impl NodeEditor {
                 // pointer by several pixels. The node/minimap hit checks keep a
                 // normal node press or chrome click from starting a lasso.
                 if self.wire_drag.is_none()
+                    && !self.pan_grabbing
+                    && !pan_grab_ready
                     && !pointer_over_foreground
                     && ui.ctx().input(|input| input.pointer.primary_pressed())
                     && let Some(pointer) = pointer
@@ -1924,7 +1967,7 @@ impl NodeEditor {
                         self.zoom_about(canvas, anchor, gesture.zoom);
                     } else if gesture.wheel != egui::Vec2::ZERO {
                         let anchor = gesture.pointer.unwrap_or(canvas.center());
-                        self.zoom_about(canvas, anchor, (gesture.wheel.y * 0.0015).exp());
+                        self.zoom_about(canvas, anchor, gesture.wheel_zoom_factor());
                     } else if gesture.pan != egui::Vec2::ZERO {
                         // Two-finger trackpad movement pans the graph.
                         self.view_animation = None;
@@ -2195,6 +2238,8 @@ impl NodeEditor {
                         Sense::click_and_drag(),
                     );
                     if self.wire_drag.is_none()
+                        && !self.pan_grabbing
+                        && !pan_grab_ready
                         && response.drag_started_by(egui::PointerButton::Primary)
                     {
                         self.bring_to_front(&node.id);
@@ -3113,6 +3158,7 @@ impl NodeEditor {
                     );
                     paint_hovered_port_fan(
                         &painter,
+                        document,
                         origin_node,
                         &fade_state.port,
                         canvas,
@@ -3161,6 +3207,7 @@ impl NodeEditor {
                 {
                     paint_hovered_port_fan(
                         &painter,
+                        document,
                         node,
                         &fade_state.port,
                         canvas,
@@ -3488,15 +3535,17 @@ impl NodeEditor {
         self.zoom = zoom;
     }
 
-    /// Pan the view with a middle- or secondary-button drag.
+    /// Pan the view with a middle- or secondary-button drag, showing a grab hand cursor.
     fn pan_by_drag(&mut self, response: &egui::Response) {
-        if (response.dragged_by(egui::PointerButton::Middle)
-            || response.dragged_by(egui::PointerButton::Secondary))
-            && response.drag_delta() != Vec2::ZERO
-        {
-            self.view_animation = None;
-            self.pan_animation = None;
-            self.pan += response.drag_delta();
+        let panning = response.dragged_by(egui::PointerButton::Middle)
+            || response.dragged_by(egui::PointerButton::Secondary);
+        if panning {
+            response.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            if response.drag_delta() != Vec2::ZERO {
+                self.view_animation = None;
+                self.pan_animation = None;
+                self.pan += response.drag_delta();
+            }
         }
     }
 
@@ -3513,6 +3562,19 @@ impl NodeEditor {
         self.pan = local - (local - self.pan) * scale;
         self.zoom = next;
     }
+}
+
+/// Parse a user-configured pan-grab key name (e.g. `"Space"`, `"Spacebar"`, `"H"`).
+/// An empty string disables key-held canvas grab panning.
+pub fn parse_pan_grab_key(text: &str) -> Option<egui::Key> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("space") || trimmed.eq_ignore_ascii_case("spacebar") {
+        return Some(egui::Key::Space);
+    }
+    egui::Key::from_name(trimmed)
 }
 
 fn occlusion_map(
@@ -4466,10 +4528,11 @@ fn port_compatible(document: &GraphDocument, origin: &WirePort, target: &WirePor
     let Some(in_node) = document.nodes.iter().find(|n| n.id == in_port.node_id) else {
         return false;
     };
-    nodes_ports_compatible(out_node, &out_port.port, in_node, &in_port.port)
+    nodes_ports_compatible(document, out_node, &out_port.port, in_node, &in_port.port)
 }
 
 fn nodes_ports_compatible(
+    document: &GraphDocument,
     out_node: &nodecraft_session::GraphNode,
     out_port: &str,
     in_node: &nodecraft_session::GraphNode,
@@ -4483,11 +4546,8 @@ fn nodes_ports_compatible(
     if is_polymorphic(out_node) || is_polymorphic(in_node) {
         return true;
     }
-    let out_type = port_type_badge(out_node, out_port, false);
-    let in_type = port_type_badge(in_node, in_port, true);
-    if in_node.node_type == "combine" && matches!(out_type, "3D" | "2D" | "ANY") {
-        return true;
-    }
+    let out_type = resolved_port_type(document, out_node, out_port, false);
+    let in_type = resolved_port_type(document, in_node, in_port, true);
     port_types_compatible(out_type, in_type)
 }
 
@@ -4518,8 +4578,8 @@ fn auto_insert_spec(
     }
     let out_node = document.nodes.iter().find(|n| n.id == out_port.node_id)?;
     let in_node = document.nodes.iter().find(|n| n.id == in_port.node_id)?;
-    let out_type = port_type_badge(out_node, &out_port.port, false);
-    let in_type = port_type_badge(in_node, &in_port.port, true);
+    let out_type = resolved_port_type(document, out_node, &out_port.port, false);
+    let in_type = resolved_port_type(document, in_node, &in_port.port, true);
     if out_type == "3D" && in_type == "PLANE" {
         return Some(AutoInsertSpec::Frame);
     }
@@ -4793,9 +4853,6 @@ fn port_type_badge(
         };
     }
     match port_name {
-        "sketch" => "2D",
-        "plane" => "PLANE",
-        "axis" => "AXIS",
         "points" => "PTS",
         "faces" => "FACES",
         "edges" => "EDGES",
@@ -4804,10 +4861,174 @@ fn port_type_badge(
         "svg" => "SVG",
         "bbox" | "com" | "pos" => "XYZ",
         "count" | "partCount" | "edgeCount" | "collisions" | "frame" => "INT",
-        "shape" | "flat" => "3D",
+        "flat" => "3D",
+        "shape" | "sketch" | "plane" | "axis" => {
+            if let Some(desc) = nodecraft_node_contract::descriptor(&node.node_type) {
+                match desc.output {
+                    nodecraft_node_contract::ValueKind::Sketch => "2D",
+                    nodecraft_node_contract::ValueKind::Plane => "PLANE",
+                    nodecraft_node_contract::ValueKind::Axis => "AXIS",
+                    nodecraft_node_contract::ValueKind::Any
+                    | nodecraft_node_contract::ValueKind::Empty => "ANY",
+                    nodecraft_node_contract::ValueKind::Geometry
+                    | nodecraft_node_contract::ValueKind::Part
+                    | nodecraft_node_contract::ValueKind::Shape => "3D",
+                }
+            } else {
+                match port_name {
+                    "sketch" => "2D",
+                    "plane" => "PLANE",
+                    "axis" => "AXIS",
+                    _ => "3D",
+                }
+            }
+        }
         _ if outlet_is_data(node, port_name) => "FLOAT",
         _ => "3D",
     }
+}
+
+/// Graph-aware port type resolver — single source of truth for port tags,
+/// wire-drag compatibility, compatible-port highlights, auto-insert adapters,
+/// and cable mismatch coloring.
+///
+/// Polymorphic nodes (`ValueKind::Any`, such as `boolean`, `fuse`, `scale`,
+/// `thicken`, `translate`, `mirror`, `combine`, `align`, and pattern nodes)
+/// resolve their concrete output type (`"2D"`, `"3D"`, `"PLANE"`, `"AXIS"`)
+/// from their connected primary geometry inputs, and `boolean`/`fuse` constrain
+/// their sibling operand input to match the connected operand's domain.
+fn resolved_port_type(
+    document: &GraphDocument,
+    node: &nodecraft_session::GraphNode,
+    port_name: &str,
+    is_input: bool,
+) -> &'static str {
+    let mut visited = HashSet::new();
+    resolved_port_type_inner(document, node, port_name, is_input, &mut visited)
+}
+
+fn resolved_port_type_inner<'a>(
+    document: &'a GraphDocument,
+    node: &'a nodecraft_session::GraphNode,
+    port_name: &str,
+    is_input: bool,
+    visited: &mut HashSet<&'a str>,
+) -> &'static str {
+    let static_type = port_type_badge(node, port_name, is_input);
+    if static_type != "ANY" {
+        return static_type;
+    }
+
+    if is_input {
+        // Boolean / Fuse require matching operand kinds: if the sibling operand
+        // port already resolves to a concrete domain ("2D" or "3D"), constrain
+        // this port to that same domain so mixed 2D+3D wiring is rejected upfront.
+        if matches!(node.node_type.as_str(), "boolean" | "fuse") && matches!(port_name, "a" | "b") {
+            let sibling = if port_name == "a" { "b" } else { "a" };
+            let mut saw_2d = false;
+            let mut saw_3d = false;
+            if !visited.insert(node.id.as_str()) {
+                return "ANY";
+            }
+            for conn in &document.connections {
+                if conn.to == node.id
+                    && conn.input == sibling
+                    && let Some(src) = document.nodes.iter().find(|n| n.id == conn.from)
+                {
+                    let kind = resolved_port_type_inner(document, src, &conn.out, false, visited);
+                    match kind {
+                        "2D" => saw_2d = true,
+                        "3D" => saw_3d = true,
+                        _ => {}
+                    }
+                }
+            }
+            visited.remove(node.id.as_str());
+            return match (saw_2d, saw_3d) {
+                (true, false) => "2D",
+                (false, true) => "3D",
+                _ => "ANY",
+            };
+        }
+        return "ANY";
+    }
+
+    // Polymorphic output: propagate concrete geometry domain from connected
+    // primary `ValueKind::Any` inputs (excluding auxiliary plane/axis/data ports).
+    if !visited.insert(node.id.as_str()) {
+        return "ANY";
+    }
+    let desc = nodecraft_node_contract::descriptor(&node.node_type);
+    let is_primary_geom_input = |input_name: &str| -> bool {
+        if let Some(d) = desc {
+            d.inputs.iter().any(|spec| {
+                spec.name == input_name && spec.kind == nodecraft_node_contract::ValueKind::Any
+            })
+        } else {
+            matches!(input_name, "shape" | "a" | "b")
+        }
+    };
+
+    let mut saw_2d = false;
+    let mut saw_3d = false;
+    let mut saw_other: Option<&'static str> = None;
+    let mut mixed_other = false;
+
+    for conn in &document.connections {
+        if conn.to != node.id || !is_primary_geom_input(&conn.input) {
+            continue;
+        }
+        let Some(src) = document.nodes.iter().find(|n| n.id == conn.from) else {
+            continue;
+        };
+        let kind = resolved_port_type_inner(document, src, &conn.out, false, visited);
+        match kind {
+            "2D" => saw_2d = true,
+            "3D" => saw_3d = true,
+            "ANY" => {}
+            other => {
+                if saw_other.is_some_and(|prev| prev != other) {
+                    mixed_other = true;
+                } else {
+                    saw_other = Some(other);
+                }
+            }
+        }
+    }
+    visited.remove(node.id.as_str());
+
+    match (saw_2d, saw_3d, saw_other, mixed_other) {
+        (true, false, None, false) => "2D",
+        (false, true, None, false) => "3D",
+        (false, false, Some(other), false) => other,
+        (true, true, _, _) => {
+            if matches!(node.node_type.as_str(), "boolean" | "fuse") {
+                "ANY"
+            } else {
+                "3D"
+            }
+        }
+        _ => "ANY",
+    }
+}
+
+/// Human-readable port label shown in hover tags: a polymorphic `"shape"`
+/// output that has resolved to a concrete domain displays `"sketch"` / `"plane"`
+/// / `"axis"` while the underlying wire port id stays `"shape"`.
+fn resolved_port_display_name<'a>(
+    port_name: &'a str,
+    resolved_type: &str,
+    is_input: bool,
+) -> &'a str {
+    if !is_input && port_name == "shape" {
+        match resolved_type {
+            "2D" => return "sketch",
+            "PLANE" => return "plane",
+            "AXIS" => return "axis",
+            _ => {}
+        }
+    }
+    port_name
 }
 
 /// GPU-accelerated hover overlay for a node's port row:
@@ -4961,6 +5182,7 @@ fn scale_alpha(color: Color32, fade: f32) -> Color32 {
 #[allow(clippy::too_many_arguments)]
 fn paint_hovered_port_fan(
     painter: &egui::Painter,
+    document: &GraphDocument,
     node: &nodecraft_session::GraphNode,
     active: &WirePort,
     canvas: Rect,
@@ -5060,16 +5282,14 @@ fn paint_hovered_port_fan(
             fade,
         );
 
+        let resolved_type = resolved_port_type(document, node, port_name, active.is_input);
+        let display_name = resolved_port_display_name(port_name, resolved_type, active.is_input);
         let name_galley = painter.layout_no_wrap(
-            port_name.to_owned(),
+            display_name.to_owned(),
             egui::FontId::proportional(font_size),
             text_color,
         );
-        let badge_label = if is_hovered && invalid {
-            "INVALID"
-        } else {
-            port_type_badge(node, port_name, active.is_input)
-        };
+        let badge_label = if is_hovered && invalid { "INVALID" } else { resolved_type };
         let badge_galley = painter.layout_no_wrap(
             badge_label.to_owned(),
             egui::FontId::monospace(badge_font_size),
@@ -6219,8 +6439,13 @@ fn build_cables_for(
         let highlighted =
             highlighted.contains(&index) || is_selected || trace.is_traced_cable(connection);
         let is_data = connection_is_data(from_node, to_node, connection);
-        let mismatched =
-            !nodes_ports_compatible(from_node, &connection.out, to_node, &connection.input);
+        let mismatched = !nodes_ports_compatible(
+            document,
+            from_node,
+            &connection.out,
+            to_node,
+            &connection.input,
+        );
         let core = theme.f32(if mismatched {
             theme.node_error
         } else {
@@ -9064,7 +9289,12 @@ mod tests {
         assert_eq!(port_type_badge(&translate, "axis", true), "AXIS");
         assert_eq!(port_type_badge(&translate, "pos", true), "XYZ");
         assert_eq!(port_type_badge(&translate, "rot", true), "XYZW");
-        assert_eq!(port_type_badge(&translate, "shape", false), "3D");
+        assert_eq!(port_type_badge(&translate, "shape", false), "ANY");
+
+        let boolean = node_of("boolean", serde_json::json!({}));
+        assert_eq!(port_type_badge(&boolean, "a", true), "ANY");
+        assert_eq!(port_type_badge(&boolean, "b", true), "ANY");
+        assert_eq!(port_type_badge(&boolean, "shape", false), "ANY");
 
         let part = node_of("part", serde_json::json!({}));
         assert_eq!(port_type_badge(&part, "shape", true), "ANY");
@@ -9899,5 +10129,185 @@ mod tests {
         let expected1 = Pos2::new(port_x(rect1, 0, 1, zoom1), rect1.max.y);
         assert_eq!(live_pos, expected1);
         assert_ne!(live_pos, origin.position);
+    }
+
+    #[test]
+    fn parse_pan_grab_key_handles_space_letters_and_empty() {
+        assert_eq!(parse_pan_grab_key("Space"), Some(egui::Key::Space));
+        assert_eq!(parse_pan_grab_key("  spacebar "), Some(egui::Key::Space));
+        assert_eq!(parse_pan_grab_key("H"), Some(egui::Key::H));
+        assert_eq!(parse_pan_grab_key(""), None);
+        assert_eq!(parse_pan_grab_key("   "), None);
+    }
+
+    #[test]
+    fn spacebar_grab_pans_canvas_with_grab_hand_cursors() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let doc = GraphDocument::new("space-pan");
+        let mut editor = NodeEditor::default();
+        editor.set_maximized(true);
+        let selected = HashSet::new();
+        let selected_conns = HashSet::new();
+        let run = |editor: &mut NodeEditor, events: Vec<egui::Event>| -> egui::CursorIcon {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                |ui| {
+                    let _ = editor.show(ui, screen, &doc, &selected, &selected_conns, None, None);
+                },
+            );
+            out.textures_delta.clear();
+            out.platform_output.cursor_icon
+        };
+
+        // Settle initial view.
+        run(&mut editor, vec![]);
+        let before = editor.pan;
+        let start = Pos2::new(400.0, 300.0);
+        let end = Pos2::new(480.0, 350.0);
+
+        // Hold Space over canvas -> open grab hand cursor.
+        let cursor = run(
+            &mut editor,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::Key {
+                    key: egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(cursor, egui::CursorIcon::Grab);
+
+        // Press primary + drag while Space is held -> grabbing hand cursor, pans canvas, no lasso.
+        let cursor = run(
+            &mut editor,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(cursor, egui::CursorIcon::Grabbing);
+        assert!(editor.lasso.is_none());
+
+        let cursor = run(&mut editor, vec![egui::Event::PointerMoved(end)]);
+        assert_eq!(cursor, egui::CursorIcon::Grabbing);
+        assert!(editor.lasso.is_none());
+        assert_eq!(editor.pan - before, end - start);
+
+        // Release primary -> stops grabbing.
+        run(
+            &mut editor,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!editor.pan_grabbing);
+    }
+
+    #[test]
+    fn polymorphic_2d_boolean_scale_and_thicken_resolve_to_2d_sketch_output() {
+        let make_node = |id: &str, node_type: &str| nodecraft_session::GraphNode {
+            expressions: Default::default(),
+            id: id.to_owned(),
+            node_type: node_type.to_owned(),
+            values: serde_json::json!({}),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut doc = GraphDocument::new("polymorphic-2d");
+        doc.nodes = vec![
+            make_node("sk", "sketch"),
+            make_node("sc", "scale"),
+            make_node("bool", "boolean"),
+            make_node("th", "thicken"),
+            make_node("off", "offsetcurve"),
+            make_node("sw", "sweep"),
+            make_node("ext", "extrude"),
+            make_node("fil", "fillet"),
+            make_node("bx", "primitive"),
+            make_node("bool3d", "boolean"),
+            make_node("free_bool", "boolean"),
+        ];
+        doc.connections = vec![
+            nodecraft_session::GraphConnection {
+                from: "sk".into(),
+                to: "sc".into(),
+                out: "sketch".into(),
+                input: "shape".into(),
+            },
+            nodecraft_session::GraphConnection {
+                from: "sc".into(),
+                to: "bool".into(),
+                out: "shape".into(),
+                input: "a".into(),
+            },
+            nodecraft_session::GraphConnection {
+                from: "sk".into(),
+                to: "bool".into(),
+                out: "sketch".into(),
+                input: "b".into(),
+            },
+            nodecraft_session::GraphConnection {
+                from: "sk".into(),
+                to: "th".into(),
+                out: "sketch".into(),
+                input: "shape".into(),
+            },
+            nodecraft_session::GraphConnection {
+                from: "bx".into(),
+                to: "bool3d".into(),
+                out: "shape".into(),
+                input: "a".into(),
+            },
+        ];
+
+        let find = |id: &str| doc.nodes.iter().find(|n| n.id == id).unwrap();
+        let port = |id: &str, name: &str, is_input: bool| WirePort {
+            node_id: id.into(),
+            port: name.into(),
+            is_input,
+            position: Pos2::ZERO,
+        };
+
+        // Sketch -> Scale -> Boolean resolves Scale, Boolean, and Thicken outputs to 2D sketch.
+        assert_eq!(resolved_port_type(&doc, find("sc"), "shape", false), "2D");
+        assert_eq!(resolved_port_type(&doc, find("bool"), "shape", false), "2D");
+        assert_eq!(resolved_port_type(&doc, find("th"), "shape", false), "2D");
+        assert_eq!(resolved_port_display_name("shape", "2D", false), "sketch");
+        assert_eq!(resolved_port_type(&doc, find("bool"), "a", true), "2D");
+        assert_eq!(resolved_port_type(&doc, find("bool"), "b", true), "2D");
+
+        // 2D Boolean output connects cleanly to 2D-only and polymorphic targets, not 3D-only.
+        let bool_out = port("bool", "shape", false);
+        assert!(port_compatible(&doc, &bool_out, &port("off", "profile", true)));
+        assert!(port_compatible(&doc, &bool_out, &port("sw", "profile", true)));
+        assert!(port_compatible(&doc, &bool_out, &port("ext", "profile", true)));
+        assert!(!port_compatible(&doc, &bool_out, &port("fil", "shape", true)));
+
+        // 3D Boolean resolves to 3D output, constrains sibling input `b` to 3D (rejects 2D sketch),
+        // connects to 3D-only Fillet, and rejects 2D-only Offset Curve.
+        assert_eq!(resolved_port_type(&doc, find("bool3d"), "shape", false), "3D");
+        assert_eq!(resolved_port_display_name("shape", "3D", false), "shape");
+        assert_eq!(resolved_port_type(&doc, find("bool3d"), "b", true), "3D");
+        let bool3d_out = port("bool3d", "shape", false);
+        assert!(port_compatible(&doc, &bool3d_out, &port("fil", "shape", true)));
+        assert!(!port_compatible(&doc, &bool3d_out, &port("off", "profile", true)));
+        assert!(!port_compatible(&doc, &port("sk", "sketch", false), &port("bool3d", "b", true)));
+
+        // Unconnected Boolean stays polymorphic ("ANY") and can pre-wire to 2D or 3D targets.
+        assert_eq!(resolved_port_type(&doc, find("free_bool"), "shape", false), "ANY");
+        let free_out = port("free_bool", "shape", false);
+        assert!(port_compatible(&doc, &free_out, &port("off", "profile", true)));
+        assert!(port_compatible(&doc, &free_out, &port("fil", "shape", true)));
     }
 }

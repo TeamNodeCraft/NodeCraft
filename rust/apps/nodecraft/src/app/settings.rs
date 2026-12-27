@@ -148,6 +148,8 @@ pub(super) struct AppSettings {
     pub(super) tool_dock_shortcut: String,
     #[serde(default = "default_tool_search_shortcut")]
     pub(super) tool_search_shortcut: String,
+    #[serde(default = "default_canvas_pan_shortcut")]
+    pub(super) canvas_pan_shortcut: String,
     #[serde(default)]
     pub(super) recent_files: Vec<String>,
 }
@@ -158,6 +160,10 @@ pub(super) fn default_tool_dock_shortcut() -> String {
 
 pub(super) fn default_tool_search_shortcut() -> String {
     "Cmd+F".to_owned()
+}
+
+pub(super) fn default_canvas_pan_shortcut() -> String {
+    "Space".to_owned()
 }
 
 pub(super) fn default_cable_routing() -> String {
@@ -197,6 +203,7 @@ pub(super) fn save_app_settings(
     dock_mode: nodecraft_node_contract::DockMode,
     tool_dock_shortcut: &str,
     tool_search_shortcut: &str,
+    canvas_pan_shortcut: &str,
     recent_files: &[PathBuf],
 ) -> Result<(), ()> {
     let path = settings_file().ok_or(())?;
@@ -219,6 +226,7 @@ pub(super) fn save_app_settings(
         dock_mode: dock_mode.key().to_owned(),
         tool_dock_shortcut: tool_dock_shortcut.to_owned(),
         tool_search_shortcut: tool_search_shortcut.to_owned(),
+        canvas_pan_shortcut: canvas_pan_shortcut.to_owned(),
         recent_files: recent_files.iter().map(|path| path.display().to_string()).collect(),
     };
     let text = serde_json::to_string_pretty(&settings).map_err(|_| ())?;

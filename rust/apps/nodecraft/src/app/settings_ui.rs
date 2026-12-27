@@ -297,7 +297,11 @@ impl NodeCraftApp {
                     }
                     SettingsTab::Viewport => {
                         content.heading("Viewport");
-                        crate::widgets::switch_row(&mut content, "CAD mouse (middle orbit, Shift+middle pan)", &mut view.cad_mouse);
+                        crate::widgets::switch_row(
+                            &mut content,
+                            "CAD mouse (middle pan, Shift+middle orbit)",
+                            &mut view.cad_mouse,
+                        );
                         content.add(
                             egui::Slider::new(&mut view.pan_speed, 0.25..=4.0)
                                 .text("Pan speed")
@@ -410,9 +414,10 @@ impl NodeCraftApp {
                             "Tool dock keys only act after clicking the dock or pressing Command-M.",
                         );
                         content.add_space(10.0);
-                        for (label, shortcut) in [
-                            ("Tool dock keyboard navigation", &mut self.tool_dock_shortcut),
-                            ("Search tools", &mut self.tool_search_shortcut),
+                        for (label, shortcut, hint) in [
+                            ("Tool dock keyboard navigation", &mut self.tool_dock_shortcut, "Cmd+M"),
+                            ("Search tools", &mut self.tool_search_shortcut, "Cmd+F"),
+                            ("Grab & pan node canvas", &mut self.canvas_pan_shortcut, "Space"),
                         ] {
                             content.horizontal(|ui| {
                                 ui.add_sized(
@@ -423,7 +428,7 @@ impl NodeCraftApp {
                                     .add_sized(
                                         [110.0, 24.0],
                                         egui::TextEdit::singleline(shortcut)
-                                            .hint_text("Cmd+M"),
+                                            .hint_text(hint),
                                     )
                                     .changed();
                                 if changed {
@@ -434,6 +439,15 @@ impl NodeCraftApp {
                                 }
                             });
                         }
+                        self.node_editor.set_pan_grab_key(
+                            nodecraft_node_canvas::canvas::parse_pan_grab_key(
+                                &self.canvas_pan_shortcut,
+                            ),
+                        );
+                        content.add_space(4.0);
+                        content.small(
+                            "Hold the grab key (default Space) and drag anywhere on the node canvas to pan.",
+                        );
                     }
                     SettingsTab::Diagnostics => {
                         content.heading("Diagnostics");

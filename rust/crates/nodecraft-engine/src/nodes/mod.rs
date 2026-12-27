@@ -62,6 +62,7 @@ mod fabrication;
 mod face_ops;
 mod feature;
 mod fillet;
+pub mod form;
 pub(crate) mod frame;
 mod gear;
 pub(crate) mod hardware;
@@ -1795,6 +1796,7 @@ static NODES: &[&dyn BuiltinNode] = &[
     &fabrication::FabricationNode,
     &weld::WeldNode,
     &parametric_surface::ParametricSurfaceNode,
+    &form::FormNode,
     &network_surface::NetworkSurfaceNode,
     &surface_sweep::SurfaceExtrudeNode,
     &surface_sweep::SurfaceRevolveNode,

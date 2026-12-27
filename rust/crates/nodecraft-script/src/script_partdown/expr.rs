@@ -76,6 +76,17 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                 }
             }
             Expr::Binary { op, left, right } => {
+                // PartDown fractional unit literals like `3/4 inch` -> (3 / 4) * 25.4 mm.
+                if *op == BinaryOp::Div
+                    && let (
+                        Expr::Number { value: num, unit: None },
+                        Expr::Number { value: den, unit: Some(u) },
+                    ) = (left.as_ref(), right.as_ref())
+                    && den.abs() > 1e-12
+                    && let Some(conv) = convert_unit(*num / *den, u)
+                {
+                    return Ok(PdValue::Number(conv));
+                }
                 let l = self.eval_expr(left)?;
                 let r = self.eval_expr(right)?;
                 match (&l, &r, op) {
@@ -306,6 +317,75 @@ impl<'a, 'k> PdEnv<'a, 'k> {
                     ]));
                 }
                 Ok(PdValue::List(pts))
+            }
+            "mirrored" => {
+                let pts = self.eval_pos_arg(args, 0)?.as_points2()?;
+                let across = self.eval_named_opt(args, "across")?;
+                let mode = match across {
+                    Some(PdValue::String(ref s)) => s.as_str(),
+                    _ => "both",
+                };
+                let mut out = Vec::new();
+                for &[x, y] in &pts {
+                    out.push([x, y]);
+                    if matches!(mode, "y" | "yz" | "both") && x.abs() > 1e-9 {
+                        out.push([-x, y]);
+                    }
+                    if matches!(mode, "x" | "xz" | "both") && y.abs() > 1e-9 {
+                        out.push([x, -y]);
+                    }
+                    if mode == "both" && x.abs() > 1e-9 && y.abs() > 1e-9 {
+                        out.push([-x, -y]);
+                    }
+                }
+                Ok(PdValue::List(
+                    out.into_iter()
+                        .map(|[x, y]| PdValue::List(vec![PdValue::Number(x), PdValue::Number(y)]))
+                        .collect(),
+                ))
+            }
+            "placed" => {
+                let pts = self.eval_pos_arg(args, 0)?.as_points2()?;
+                let on_expr = args
+                    .iter()
+                    .find(|a| a.name.as_deref() == Some("on"))
+                    .map(|a| a.value.clone())
+                    .ok_or("placed requires `on:` plane")?;
+                let frame = self.resolve_frame_expr(&on_expr)?;
+                Ok(PdValue::List(
+                    pts.into_iter()
+                        .map(|[x, y]| {
+                            let w = frame.to_world([x, y, 0.0]);
+                            PdValue::List(vec![
+                                PdValue::Number(w[0]),
+                                PdValue::Number(w[1]),
+                                PdValue::Number(w[2]),
+                            ])
+                        })
+                        .collect(),
+                ))
+            }
+            "scaled" => {
+                let pts = self.eval_pos_arg(args, 0)?.as_points2()?;
+                let by = self.eval_named_opt(args, "by")?.ok_or("scaled requires `by:`")?;
+                let (sx, sy) = match by {
+                    PdValue::Number(s) => (s, s),
+                    PdValue::List(ref items) if items.len() >= 2 => {
+                        (items[0].as_f64()?, items[1].as_f64()?)
+                    }
+                    other => {
+                        return Err(format!(
+                            "scaled `by:` expects number or [sx, sy], got {other:?}"
+                        ));
+                    }
+                };
+                Ok(PdValue::List(
+                    pts.into_iter()
+                        .map(|[x, y]| {
+                            PdValue::List(vec![PdValue::Number(x * sx), PdValue::Number(y * sy)])
+                        })
+                        .collect(),
+                ))
             }
             "plot" => {
                 let var = match args.first().map(|a| &a.value) {

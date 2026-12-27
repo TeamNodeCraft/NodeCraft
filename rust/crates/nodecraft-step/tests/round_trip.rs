@@ -141,13 +141,27 @@ fn nested_occurrences_compose_their_placements() {
     let parts = vec![
         Part {
             name: "root".into(),
-            children: vec![Child { part: 1, placement: frame_at(10.0, 0.0, 0.0), name: "A" }],
+            children: vec![Child {
+                part: 1,
+                placement: frame_at(10.0, 0.0, 0.0),
+                name: "A",
+                reference_designator: "",
+                attributes: Vec::new(),
+                material: None,
+            }],
             ..Part::default()
         },
         Part {
             name: "A".into(),
             bodies: vec![Body::new("A", a.inner())],
-            children: vec![Child { part: 2, placement: frame_at(5.0, 0.0, 0.0), name: "C" }],
+            children: vec![Child {
+                part: 2,
+                placement: frame_at(5.0, 0.0, 0.0),
+                name: "C",
+                reference_designator: "",
+                attributes: Vec::new(),
+                material: None,
+            }],
             ..Part::default()
         },
         Part { name: "C".into(), bodies: vec![Body::new("C", c.inner())], ..Part::default() },

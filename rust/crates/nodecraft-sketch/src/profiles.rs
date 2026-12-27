@@ -72,10 +72,14 @@ pub fn sample_curve(sketch: &Sketch, curve_index: usize, segments: usize) -> Vec
                 })
                 .collect()
         }
-        CurveKind::Spline { pts, periodic, .. } => {
+        CurveKind::Spline { pts, degree, periodic, nurbs, .. } => {
             let coords: Vec<Vec2> =
                 pts.iter().filter_map(|&idx| sketch.points.get(idx).map(|p| p.pos)).collect();
-            sample_spline(&coords, *periodic, n)
+            if let Some(nurbs) = nurbs {
+                nurbs.polyline(&coords, *degree, n)
+            } else {
+                sample_spline(&coords, *periodic, n)
+            }
         }
     }
 }
@@ -389,21 +393,33 @@ pub fn find_profiles(sketch: &Sketch) -> Vec<Profile> {
                     }
                 }
             }
-            CurveKind::Spline { pts, periodic, .. } => {
+            CurveKind::Spline { pts, degree, periodic, nurbs, .. } => {
                 let coords: Vec<Vec2> =
                     pts.iter().filter_map(|&idx| sketch.points.get(idx).map(|p| p.pos)).collect();
-                let sampled = sample_spline(&coords, *periodic, 48);
-                if sampled.len() >= 2 {
-                    let segs: Vec<Seg2> = sampled
-                        .windows(2)
-                        .filter(|w| w[0].dist(w[1]) > 1.0e-9)
-                        .map(|w| Seg2::Line { a: w[0].into(), b: w[1].into() })
-                        .collect();
+                if let Some(nurbs) = nurbs
+                    && let Some(segs) = nurbs.to_segs(&coords, *degree)
+                {
                     if *periodic && segs.len() >= 3 {
                         standalone_loops.push((Loop2 { segs }, vec![curve_idx]));
                     } else {
                         for seg in segs {
                             open_segs.push((seg, curve_idx));
+                        }
+                    }
+                } else {
+                    let sampled = sample_spline(&coords, *periodic, 48);
+                    if sampled.len() >= 2 {
+                        let segs: Vec<Seg2> = sampled
+                            .windows(2)
+                            .filter(|w| w[0].dist(w[1]) > 1.0e-9)
+                            .map(|w| Seg2::Line { a: w[0].into(), b: w[1].into() })
+                            .collect();
+                        if *periodic && segs.len() >= 3 {
+                            standalone_loops.push((Loop2 { segs }, vec![curve_idx]));
+                        } else {
+                            for seg in segs {
+                                open_segs.push((seg, curve_idx));
+                            }
                         }
                     }
                 }

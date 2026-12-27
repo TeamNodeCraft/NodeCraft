@@ -31,6 +31,8 @@ impl<'a, 'k> PdEnv<'a, 'k> {
             "path" => self.eval_path_feature(name, args, false),
             "curve" => self.eval_path_feature(name, args, true),
             "shell" => self.eval_shell(name, args),
+            "sew" => self.eval_sew(name, args),
+            "skin" => self.eval_skin(name, args),
             "mirror" => self.eval_mirror_feature(name, args),
             "repeat" => self.eval_repeat_feature(name, args),
             "spin" => self.eval_spin_feature(name, args),
@@ -75,6 +77,59 @@ impl<'a, 'k> PdEnv<'a, 'k> {
             (pts, None)
         };
         self.host.emit_path(points, fit)
+    }
+
+    fn value_to_point_grid(val: &PdValue) -> Result<Vec<Vec<[f64; 3]>>, String> {
+        let PdValue::List(rows) = val else {
+            return Err(format!("expected list of 3D point curves for surface grid, got {val:?}"));
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let PdValue::List(pts) = row else {
+                return Err(format!("expected list of 3D points in surface row, got {row:?}"));
+            };
+            let mut row_pts = Vec::with_capacity(pts.len());
+            for p in pts {
+                row_pts.push(p.as_point3()?);
+            }
+            out.push(row_pts);
+        }
+        Ok(out)
+    }
+
+    fn value_to_surface_grids(val: &PdValue) -> Result<Vec<Vec<Vec<[f64; 3]>>>, String> {
+        let PdValue::List(items) = val else {
+            return Err(format!("sew expects a list of surface grids, got {val:?}"));
+        };
+        items.iter().map(Self::value_to_point_grid).collect()
+    }
+
+    fn eval_sew(&mut self, name: &str, args: &[CallArg]) -> Result<(), String> {
+        let grids_val = self.eval_pos_arg(args, 0)?;
+        let grids = Self::value_to_surface_grids(&grids_val)?;
+        let body = self.host.sew_point_grids(&grids)?;
+        let bounds = self.host.bounds(body)?;
+        self.merge_solid(body)?;
+        self.features.insert(
+            name.to_owned(),
+            FeatureRecord { bounds, tool_body: Some(body), is_cut: false },
+        );
+        Ok(())
+    }
+
+    fn eval_skin(&mut self, name: &str, args: &[CallArg]) -> Result<(), String> {
+        let grid_val = self.eval_pos_arg(args, 0)?;
+        let grid = Self::value_to_point_grid(&grid_val)?;
+        let thick =
+            self.eval_named_opt(args, "thick")?.and_then(|v| v.as_f64().ok()).unwrap_or(0.0);
+        let body = self.host.skin_point_grid(&grid, thick)?;
+        let bounds = self.host.bounds(body)?;
+        self.merge_solid(body)?;
+        self.features.insert(
+            name.to_owned(),
+            FeatureRecord { bounds, tool_body: Some(body), is_cut: false },
+        );
+        Ok(())
     }
 
     fn eval_extrude(&mut self, name: &str, args: &[CallArg]) -> Result<(), String> {
@@ -127,6 +182,24 @@ impl<'a, 'k> PdEnv<'a, 'k> {
             let next = self.host.subtract(base, cutter)?;
             self.current_body = Some(next);
             let bounds = self.host.bounds(cutter).unwrap_or([0.0; 6]);
+            self.features.insert(
+                name.to_owned(),
+                FeatureRecord { bounds, tool_body: Some(cutter), is_cut: true },
+            );
+            return Ok(());
+        }
+
+        if let Some(sew_val) = self.eval_named_opt(args, "sew")? {
+            let grids = Self::value_to_surface_grids(&sew_val)?;
+            let outside = self.eval_named_opt(args, "outside")?.is_some_and(|v| v.as_bool());
+            let cutter = self.host.sew_point_grids(&grids)?;
+            let bounds = self.host.bounds(cutter)?;
+            let next = if outside {
+                self.host.intersect(base, cutter)?
+            } else {
+                self.host.subtract(base, cutter)?
+            };
+            self.current_body = Some(next);
             self.features.insert(
                 name.to_owned(),
                 FeatureRecord { bounds, tool_body: Some(cutter), is_cut: true },

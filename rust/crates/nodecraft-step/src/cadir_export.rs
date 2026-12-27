@@ -120,6 +120,7 @@ pub fn write_step_with_options(
             colour: colours[index].as_ref(),
             material: None,
             faces: &[],
+            face_attributes: &[],
             layer,
         }
     };
@@ -145,7 +146,14 @@ pub fn write_step_with_options(
                 Some(matrix) => {
                     let placement = frame_of(&matrix)
                         .map_err(|error| format!("placement of {}: {error}", b.name))?;
-                    root.children.push(Child { part: parts.len(), placement, name: "" });
+                    root.children.push(Child {
+                        part: parts.len(),
+                        placement,
+                        name: "",
+                        reference_designator: "",
+                        attributes: Vec::new(),
+                        material: None,
+                    });
                     parts.push(Part {
                         name: b.name.as_str(),
                         bodies: vec![step_body(index)],

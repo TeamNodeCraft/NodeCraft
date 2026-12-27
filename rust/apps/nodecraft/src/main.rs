@@ -19,6 +19,7 @@ mod edge_ribbon;
 mod engine_bridge;
 mod expression_input;
 mod file_dialog;
+mod form_gui;
 #[cfg(feature = "gpu-viewport")]
 mod gpu_backdrop;
 #[cfg(feature = "gpu-viewport")]

@@ -222,4 +222,76 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn g2_fillet_offset_stays_smooth_exact_nurbs() {
+        let mut s = Sketch::new();
+        let p0 = s.add_point(Vec2::new(-20.0, -20.0), None).unwrap();
+        let p1 = s.add_point(Vec2::new(20.0, -20.0), None).unwrap();
+        let p2 = s.add_point(Vec2::new(20.0, 20.0), None).unwrap();
+        let p3 = s.add_point(Vec2::new(-20.0, 20.0), None).unwrap();
+        let l0 = s.add_line_pts(p0, p1, None).unwrap();
+        let l1 = s.add_line_pts(p1, p2, None).unwrap();
+        let _l2 = s.add_line_pts(p2, p3, None).unwrap();
+        let _l3 = s.add_line_pts(p3, p0, None).unwrap();
+        crate::sketch::g2_fillet_corner(&mut s, l0, l1, 8.0, crate::sketch::DEFAULT_G2_SMOOTHNESS)
+            .expect("g2 fillet");
+        let input = SketchOutput::new(s.clone());
+
+        for dist in [-2.0, 3.0] {
+            let out =
+                evaluate_offset_sketch(&input, &json!({ "distance": dist })).expect("g2 offset");
+            assert_eq!(out.profiles.len(), 1, "dist={dist}");
+            // Consecutive C1 cubic spans from `scx_planar::offset_loop` must coalesce into
+            // a single smooth NURBS spline in the output sketch (4 lines + 1 spline = 5 curves).
+            assert_eq!(
+                out.sketch.curves.len(),
+                5,
+                "dist={dist}: expected 4 lines + 1 coalesced smooth spline, got {} curves",
+                out.sketch.curves.len()
+            );
+            let segs = &out.profiles[0].region.outer.segs;
+            assert!(
+                segs.iter().any(|seg| matches!(seg, Seg2::Cubic { .. } | Seg2::Bezier(_))),
+                "G2 fillet offset (dist={dist}) must preserve exact NURBS curves"
+            );
+
+            // Extruding the offset G2 sketch must produce 1 seamless NURBS wall (5 faces total).
+            let req: nodecraft_protocol::Request = serde_json::from_value(json!({
+                "requestId": 1,
+                "targets": ["ext"],
+                "meshTargets": [],
+                "binaryMesh": false,
+                "nodes": [
+                    {"id": "sk", "type": "sketch", "cache": {"key": "sk"},
+                     "values": {"sketch": serde_json::to_value(&s).unwrap()}},
+                    {"id": "off", "type": "offsetcurve", "cache": {"key": "off"},
+                     "values": {"distance": dist}},
+                    {"id": "ext", "type": "extrude", "cache": {"key": "ext"},
+                     "values": {"distance": 10.0}}
+                ],
+                "connections": [
+                    {"from": "sk", "to": "off", "in": "sketch", "out": "shape"},
+                    {"from": "off", "to": "ext", "in": "profile", "out": "shape"}
+                ]
+            }))
+            .expect("offset extrude request");
+            let eval = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+            assert!(eval.response.node_errors.is_empty(), "{:?}", eval.response.node_errors);
+            let ext = eval.exact_parts.get("ext").expect("extruded offset part");
+            assert_eq!(ext.bodies.len(), 1);
+            let faces = ext.bodies[0].brep.faces().count();
+            let nurbs_walls = ext.bodies[0]
+                .brep
+                .faces()
+                .filter(|f| {
+                    matches!(f.surface(), nodecraft_solidcore::scx_surface::Surface::Nurbs(_))
+                })
+                .count();
+            assert!(
+                nurbs_walls == 1 && faces <= 7,
+                "dist={dist}: extruded offset G2 fillet should have 1 seamless NURBS wall and <= 7 total faces, got {faces} faces ({nurbs_walls} NURBS)"
+            );
+        }
+    }
 }

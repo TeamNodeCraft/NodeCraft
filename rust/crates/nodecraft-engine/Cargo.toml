@@ -38,6 +38,8 @@ scx-offset = { workspace = true }
 scx-planar = { workspace = true }
 scx-profile = { workspace = true }
 scx-stitch = { workspace = true }
+scx-forms = { workspace = true }
+scx-forms-model = { workspace = true }
 scx-surface = { workspace = true }
 scx-dxf = { workspace = true }
 scx-sheetmetal = { workspace = true }

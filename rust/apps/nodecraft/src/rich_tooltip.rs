@@ -21,6 +21,10 @@ use eframe::egui::{
 };
 
 const TOOLTIP_MAX_WIDTH: f32 = 300.0;
+const TOOLTIP_GAP: f32 = 16.0;
+const ARROW_LENGTH: f32 = 9.5;
+const ARROW_HALF_HEIGHT: f32 = 8.0;
+const ARROW_CORNER_INSET: f32 = 13.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TagTone {
@@ -51,14 +55,112 @@ pub(crate) enum TooltipBlock {
     Section { title: Option<String>, blocks: Vec<TooltipBlock> },
 }
 
-/// Attach a rich formatted tooltip to any egui `Response`.
+/// Attach a rich formatted tooltip to any egui `Response`, positioned to the
+/// right of the anchor widget (flipping left near the viewport edge) with a
+/// side arrow notch pointing back to the hovered item.
 pub(crate) fn attach(response: Response, markup: &str) -> Response {
     if markup.trim().is_empty() {
         return response;
     }
-    response.on_hover_ui(|ui| {
+    let anchor_rect = response.rect;
+    let mut tooltip = egui::Tooltip::for_enabled(&response);
+    tooltip.popup = tooltip
+        .popup
+        .align(egui::RectAlign::RIGHT)
+        .align_alternatives(&[
+            egui::RectAlign::RIGHT_START,
+            egui::RectAlign::RIGHT_END,
+            egui::RectAlign::LEFT,
+            egui::RectAlign::LEFT_START,
+            egui::RectAlign::LEFT_END,
+        ])
+        .gap(TOOLTIP_GAP);
+    if let Some(inner) = tooltip.show(|ui| {
         render(ui, markup);
-    })
+    }) {
+        let card_rect = inner.response.rect;
+        let visuals = response.ctx.global_style().visuals.clone();
+        let fill = visuals.window_fill();
+        let stroke = visuals.window_stroke();
+        if let Some(notch) = arrow_notch_geometry(anchor_rect, card_rect, stroke.width) {
+            let painter = response.ctx.layer_painter(inner.response.layer_id);
+            // Convex 5-point polygon extends slightly inside the card border to
+            // completely mask the rounded-rect outline across the notch opening.
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    notch.tip,
+                    notch.border_top,
+                    notch.cover_top,
+                    notch.cover_bot,
+                    notch.border_bot,
+                ],
+                fill,
+                Stroke::NONE,
+            ));
+            if stroke.width > 0.0 {
+                painter.line_segment([notch.border_top, notch.tip], stroke);
+                painter.line_segment([notch.tip, notch.border_bot], stroke);
+            }
+        }
+    }
+    response
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ArrowNotch {
+    pub(crate) tip: egui::Pos2,
+    pub(crate) border_top: egui::Pos2,
+    pub(crate) border_bot: egui::Pos2,
+    pub(crate) cover_top: egui::Pos2,
+    pub(crate) cover_bot: egui::Pos2,
+}
+
+/// Compute geometry for the callout arrow notch on the side of `card_rect`
+/// facing `anchor_rect`. Returns `None` if the card is neither clearly to the
+/// right nor to the left of the anchor.
+pub(crate) fn arrow_notch_geometry(
+    anchor_rect: egui::Rect,
+    card_rect: egui::Rect,
+    stroke_width: f32,
+) -> Option<ArrowNotch> {
+    let half_h = ARROW_HALF_HEIGHT.min((card_rect.height() * 0.5 - 4.0).max(0.0));
+    if half_h < 3.0 {
+        return None;
+    }
+    let min_y = card_rect.top() + ARROW_CORNER_INSET + half_h;
+    let max_y = card_rect.bottom() - ARROW_CORNER_INSET - half_h;
+    let tip_y = if max_y >= min_y {
+        anchor_rect.center().y.clamp(min_y, max_y)
+    } else {
+        card_rect.center().y
+    };
+    let half_stroke = stroke_width * 0.5;
+    let cover_inset = stroke_width + 2.0;
+    if card_rect.left() >= anchor_rect.right() - 2.0 {
+        // Card sits to the right of the anchor: notch on left edge pointing left.
+        let border_x = card_rect.left() + half_stroke;
+        let cover_x = card_rect.left() + cover_inset;
+        Some(ArrowNotch {
+            tip: egui::pos2(card_rect.left() - ARROW_LENGTH, tip_y),
+            border_top: egui::pos2(border_x, tip_y - half_h),
+            border_bot: egui::pos2(border_x, tip_y + half_h),
+            cover_top: egui::pos2(cover_x, tip_y - half_h + 0.5),
+            cover_bot: egui::pos2(cover_x, tip_y + half_h - 0.5),
+        })
+    } else if card_rect.right() <= anchor_rect.left() + 2.0 {
+        // Card flipped to the left of the anchor: notch on right edge pointing right.
+        let border_x = card_rect.right() - half_stroke;
+        let cover_x = card_rect.right() - cover_inset;
+        Some(ArrowNotch {
+            tip: egui::pos2(card_rect.right() + ARROW_LENGTH, tip_y),
+            border_top: egui::pos2(border_x, tip_y - half_h),
+            border_bot: egui::pos2(border_x, tip_y + half_h),
+            cover_top: egui::pos2(cover_x, tip_y - half_h + 0.5),
+            cover_bot: egui::pos2(cover_x, tip_y + half_h - 0.5),
+        })
+    } else {
+        None
+    }
 }
 
 /// Render rich tooltip markup into an egui `Ui`.
@@ -528,5 +630,30 @@ Explicitly converts **Float**, `xzy`, and ==Euler== values.
         assert!(matches!(&blocks[3], TooltipBlock::Callout(_)));
         assert!(matches!(&blocks[4], TooltipBlock::Bullet(_)));
         assert!(matches!(&blocks[5], TooltipBlock::Divider));
+    }
+
+    #[test]
+    fn arrow_notch_points_left_when_card_is_to_the_right_and_clamps_vertically() {
+        let anchor = egui::Rect::from_min_size(egui::pos2(60.0, 140.0), egui::vec2(160.0, 28.0));
+        let card = egui::Rect::from_min_size(egui::pos2(236.0, 140.0), egui::vec2(280.0, 120.0));
+        let notch = arrow_notch_geometry(anchor, card, 1.0)
+            .expect("right-placed card gets left-pointing notch");
+        assert!(notch.tip.x < card.left());
+        assert!(notch.cover_top.x > card.left() + 2.0);
+        assert!(notch.cover_bot.x > card.left() + 2.0);
+        assert!((notch.tip.y - (card.top() + ARROW_CORNER_INSET + ARROW_HALF_HEIGHT)).abs() < 1e-3);
+        assert!(notch.border_top.y < notch.tip.y && notch.tip.y < notch.border_bot.y);
+    }
+
+    #[test]
+    fn arrow_notch_flips_right_when_card_is_to_the_left() {
+        let anchor = egui::Rect::from_min_size(egui::pos2(900.0, 200.0), egui::vec2(160.0, 28.0));
+        let card = egui::Rect::from_min_size(egui::pos2(604.0, 160.0), egui::vec2(280.0, 120.0));
+        let notch = arrow_notch_geometry(anchor, card, 1.0)
+            .expect("left-placed card gets right-pointing notch");
+        assert!(notch.tip.x > card.right());
+        assert!(notch.cover_top.x < card.right() - 2.0);
+        assert!((notch.tip.y - anchor.center().y).abs() < 1e-3);
+        assert!(notch.border_top.y < notch.tip.y && notch.tip.y < notch.border_bot.y);
     }
 }

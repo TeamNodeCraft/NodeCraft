@@ -19,6 +19,7 @@ mod loft_run;
 pub use import_io::ImportContext;
 pub(crate) use nodecraft_script::scx_ops;
 pub use nodecraft_script::{script_partdown, script_rhai, scx_host};
+pub use nodes::form;
 
 pub use cache::EngineCache;
 use cache::import_cache_key;
@@ -1153,7 +1154,10 @@ fn spline_sketch_from_values(values: &serde_json::Value) -> Result<crate::sketch
         .round()
         .clamp(1.0, MAX_BEZIER_DEGREE as f64) as u8;
     sketch
-        .add_curve(CurveKind::Spline { pts: point_ids, control, degree, periodic }, None)
+        .add_curve(
+            CurveKind::Spline { pts: point_ids, control, degree, periodic, nurbs: None },
+            None,
+        )
         .map_err(|error| error.to_string())?;
     Ok(sketch)
 }
@@ -3032,6 +3036,7 @@ mod tests {
                     control: false,
                     degree: 3,
                     periodic: false,
+                    nurbs: None,
                 },
                 None,
             )
@@ -6641,6 +6646,7 @@ mod tests {
                     control: false,
                     degree: 3,
                     periodic: false,
+                    nurbs: None,
                 },
                 None,
             )

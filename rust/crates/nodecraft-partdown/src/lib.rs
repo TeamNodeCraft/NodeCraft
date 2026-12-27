@@ -9,13 +9,16 @@ pub mod ast;
 mod lexer;
 mod parser;
 pub mod units;
+mod validate;
 
 pub use ast::{
     BinaryOp, CallArg, DEFAULT_PARTDOWN_CODE, DiagnosticSeverity, DocKind, Expr,
     PartdownDiagnostic, PartdownDoc, SketchStmt, Span, Statement, StmtKind, UnaryOp,
 };
 pub use parser::parse_partdown;
-pub use units::{convert_unit, describe_partdown_controls, eval_const_number, lint_partdown};
+pub use units::{
+    UnitKind, convert_unit, describe_partdown_controls, eval_const_number, lint_partdown, unit_kind,
+};
 
 #[cfg(test)]
 mod tests {
@@ -25,7 +28,7 @@ mod tests {
     #[test]
     fn parses_shelf_bracket_and_extracts_controls() {
         let doc = parse_partdown(DEFAULT_PARTDOWN_CODE).expect("shelf bracket parses");
-        assert_eq!(doc.version, 2);
+        assert_eq!(doc.version, 3);
         assert_eq!(doc.kind, DocKind::Part);
         assert_eq!(doc.name, "Shelf bracket");
         let controls = describe_partdown_controls(DEFAULT_PARTDOWN_CODE);
@@ -36,6 +39,30 @@ mod tests {
         assert_eq!(controls[0].kind, ScriptControlKind::Length);
         assert_eq!(controls[0].min, Some(20.0));
         assert_eq!(controls[0].max, Some(80.0));
+    }
+
+    #[test]
+    fn supports_v1_v2_v3_and_rejects_v4_and_v3_unit_errors() {
+        let v1 = "partdown 1\npart \"Box\" {\n  sketch p on xy { o = rect(40, 20) }\n  b = extrude(p, 10)\n}\n";
+        assert_eq!(parse_partdown(v1).expect("v1 parses").version, 1);
+
+        let v2 = "partdown 2\npart \"Box\" {\n  param w: length = 40 in 20..80\n  sketch p on xy { o = rect(w, 20) }\n  b = extrude(p, 10)\n}\n";
+        assert_eq!(parse_partdown(v2).expect("v2 parses").version, 2);
+
+        let v3_ok = "partdown 3\npart \"Box\" {\n  param w = 40 mm in 20..80 mm \"Width\"\n  param n: count = 3 in 1..6\n  sketch p on xy { o = rect(w, 20 mm) }\n  b = extrude(p, 10 mm)\n}\n";
+        let doc3 = parse_partdown(v3_ok).expect("v3 parses");
+        assert_eq!(doc3.version, 3);
+
+        let v3_bare_len = "partdown 3\npart \"Box\" {\n  sketch p on xy { o = rect(40, 20) }\n  b = extrude(p, 10)\n}\n";
+        let errs = parse_partdown(v3_bare_len).expect_err("v3 must reject bare lengths");
+        assert!(errs.iter().any(|e| e.message.contains("40 mm")), "{errs:?}");
+
+        let v3_bare_param = "partdown 3\npart \"Box\" {\n  param n = 3\n}\n";
+        let perrs = parse_partdown(v3_bare_param).expect_err("v3 must reject unitless param");
+        assert!(perrs.iter().any(|e| e.message.contains("measures")), "{perrs:?}");
+
+        let v4 = "partdown 4\npart \"Future\" {\n}\n";
+        assert!(parse_partdown(v4).is_err(), "v4 must be refused");
     }
 
     #[test]

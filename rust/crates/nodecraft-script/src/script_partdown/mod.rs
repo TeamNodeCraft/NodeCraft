@@ -85,6 +85,8 @@ impl<'a, 'k> PdEnv<'a, 'k> {
     ) -> Self {
         let mut vars = HashMap::new();
         vars.insert("pi".into(), PdValue::Number(PI));
+        vars.insert("gravity".into(), PdValue::Number(9806.65));
+        vars.insert("absolute_zero".into(), PdValue::Number(-273.15));
         vars.insert("xy".into(), PdValue::Frame(PdFrame::xy(0.0)));
         vars.insert("xz".into(), PdValue::Frame(PdFrame::xz(0.0)));
         vars.insert("yz".into(), PdValue::Frame(PdFrame::yz(0.0)));
@@ -370,6 +372,141 @@ part "Smooth Rounded Rect" {
         assert_eq!(
             rrect_faces, 10,
             "analytic rounded rect extrude must have 10 faces (2 caps + 4 flats + 4 cylindrical corners), not {rrect_faces}"
+        );
+    }
+
+    #[test]
+    fn partdown_v1_v2_v3_conformance_boxes_and_units() {
+        let mut kernel = Kernel::new();
+        for (label, code) in [
+            (
+                "v1 bare",
+                "partdown 1\npart \"Box\" {\n  sketch p on xy { outline = rect(40, 20) }\n  b = extrude(p, 10)\n}\n",
+            ),
+            (
+                "v2 bare",
+                "partdown 2\npart \"Box\" {\n  sketch p on xy { outline = rect(40, 20) }\n  b = extrude(p, 10)\n}\n",
+            ),
+            (
+                "v3 units",
+                "partdown 3\npart \"Box\" {\n  sketch p on xy { outline = rect(40 mm, 20 mm) }\n  b = extrude(p, 10 mm)\n}\n",
+            ),
+        ] {
+            let (bodies, warnings) = run_partdown_script_with_named_inputs(
+                &mut kernel,
+                code,
+                &serde_json::Map::new(),
+                Vec::new(),
+            )
+            .unwrap_or_else(|e| panic!("{label} failed: {e}"));
+            assert_eq!(bodies.len(), 1, "{label} warnings={warnings:?}");
+            let vol = bodies[0].volume().expect("volume");
+            assert!((vol - 8000.0).abs() < 1e-3, "{label}: expected 8000 mm3, got {vol}");
+            let (lo, hi) = bodies[0].bounds().expect("bounds");
+            assert!(
+                (lo[0] + 20.0).abs() < 1e-4 && (hi[0] - 20.0).abs() < 1e-4,
+                "{label} x: {lo:?}..{hi:?}"
+            );
+            assert!(
+                (lo[1] + 10.0).abs() < 1e-4 && (hi[1] - 10.0).abs() < 1e-4,
+                "{label} y: {lo:?}..{hi:?}"
+            );
+            assert!(lo[2].abs() < 1e-4 && (hi[2] - 10.0).abs() < 1e-4, "{label} z: {lo:?}..{hi:?}");
+        }
+
+        // Mounting plate & Open enclosure examples from PARTDOWN.md
+        let plate = r##"partdown 3
+part "Mounting plate" {
+  material "6061-T6"
+  color "#b9c4cf"
+  made by machine
+
+  param width = 80 mm in 50..150 mm "Width"
+  param depth = 50 mm in 30..100 mm "Depth"
+  param thick = 8 mm in 4..20 mm "Thickness"
+  param inset = 8 mm in 6..14 mm "Hole distance from edge"
+
+  sketch plan on xy { outline = rect(width, depth, corner: 5 mm) }
+  plate = extrude(plan, thick)
+  screws = hole(plate.top, at: grid(center: [0, 0], count: [2, 2], step: [width - 2 * inset, depth - 2 * inset]), d: 4.5 mm)
+  rim = chamfer(edges(plate.top, plate.sides), 0.5 mm)
+  check min_wall >= 2 mm
+}
+"##;
+        let (bodies, warnings) = run_partdown_script_with_named_inputs(
+            &mut kernel,
+            plate,
+            &serde_json::Map::new(),
+            Vec::new(),
+        )
+        .expect("partdown 3 mounting plate evaluates");
+        assert_eq!(bodies.len(), 1, "warnings: {warnings:?}");
+        assert!(bodies[0].volume().expect("vol") > 25_000.0);
+    }
+
+    #[test]
+    fn partdown_v3_g2_corner_cube_sew_matches_reference_volume_and_bounds() {
+        let mut kernel = Kernel::new();
+        let code = r##"partdown 3
+part "G2 corner cube" {
+  material "6061-T6"
+  color "#b9c4cf"
+  made by machine
+  or made by print, material "PLA"
+
+  param size = 20 mm in 10..60 mm "Cube size"
+  param reach = 10 mm in 3..14 mm "Fillet reach along each face"
+
+  let h = size / 2
+  let r = min(reach, 0.8 * size)
+  let c = h - r
+  let zc = size - r
+  let far = h + size / 4
+  let low = -size / 4
+
+  let k = formula(a, b, d, is: r / sqrt(sqrt(a * a * a * a + b * b * b * b + d * d * d * d)))
+  let spot = formula(a, b, d, is: [c + a * k(a, b, d), -c - b * k(a, b, d), zc + d * k(a, b, d)])
+  let corner = plot(v, from: 0 deg, to: 90 deg, count: 49, at: plot(u, from: 0 deg, to: 90 deg, count: 49, at: spot(cos(u) * cos(v), sin(u) * cos(v), sin(v))))
+
+  let arc_z = formula(z, is: plot(u, from: 0 deg, to: 90 deg, count: 49, at: [c + cos(u) * k(cos(u), sin(u), 0), -c - sin(u) * k(cos(u), sin(u), 0), z]))
+  let arc_y = formula(y, is: plot(u, from: 0 deg, to: 90 deg, count: 49, at: [c + cos(u) * k(cos(u), 0, sin(u)), y, zc + sin(u) * k(cos(u), 0, sin(u))]))
+  let arc_x = formula(x, is: plot(u, from: 0 deg, to: 90 deg, count: 49, at: [x, -c - cos(u) * k(0, cos(u), sin(u)), zc + sin(u) * k(0, cos(u), sin(u))]))
+
+  let top_flat = [[[c, -c, size], [-far, -c, size]], [[c, far, size], [-far, far, size]]]
+  let right_flat = [[[h, -c, zc], [h, far, zc]], [[h, -c, low], [h, far, low]]]
+  let front_flat = [[[c, -h, zc], [-far, -h, zc]], [[c, -h, low], [-far, -h, low]]]
+
+  let tip = [-2 * size, 2 * size, -size]
+  let tips = plot(u, from: 0, to: 1, count: 49, at: tip)
+  let close = formula(a, b, is: [[tip, tip], [a, b]])
+
+  sketch stock_plan on xy { outline = rect(size + 2 mm, size + 2 mm, center: [1 mm, -1 mm]) }
+  stock = extrude(stock_plan, size + 2 mm)
+
+  blend = cut(sew: [corner, [arc_z(zc), arc_z(low)], [arc_y(-c), arc_y(far)], [arc_x(c), arc_x(-far)], top_flat, right_flat, front_flat, [tips, arc_z(low)], [tips, arc_y(far)], [tips, arc_x(-far)], close([c, far, size], [-far, far, size]), close([-far, -c, size], [-far, far, size]), close([h, far, zc], [h, far, low]), close([h, -c, low], [h, far, low]), close([-far, -h, zc], [-far, -h, low]), close([c, -h, low], [-far, -h, low])], outside: true)
+}
+"##;
+        let (bodies, warnings) = run_partdown_script_with_named_inputs(
+            &mut kernel,
+            code,
+            &serde_json::Map::new(),
+            Vec::new(),
+        )
+        .expect("g2_corner_cube.part evaluates");
+        assert!(warnings.is_empty(), "g2_corner_cube warnings: {warnings:?}");
+        assert_eq!(bodies.len(), 1);
+        let vol = bodies[0].volume().expect("volume");
+        let (lo, hi) = bodies[0].bounds().expect("bounds");
+        let dx = hi[0] - lo[0];
+        let dy = hi[1] - lo[1];
+        let dz = hi[2] - lo[2];
+        assert!(
+            (dx - 20.0).abs() < 0.05 && (dy - 20.0).abs() < 0.05 && (dz - 20.0).abs() < 0.05,
+            "expected 20x20x20 bounds, got {dx:.3}x{dy:.3}x{dz:.3}"
+        );
+        assert!(
+            (vol - 7591.0).abs() < 25.0,
+            "expected ~7591 mm3 (PARTDOWN.md conformance value), got {vol:.2}"
         );
     }
 }

@@ -1420,15 +1420,23 @@ mod tests {
             }
             host.hover(at);
             let before = host.editor.view_state();
-            let wheel = |unit, delta| Event::MouseWheel {
+            let wheel = |unit, delta, phase| Event::MouseWheel {
                 unit,
                 delta,
-                phase: egui::TouchPhase::Move,
+                phase,
                 modifiers: Modifiers::NONE,
             };
-            host.frame(vec![wheel(egui::MouseWheelUnit::Point, Vec2::new(7.0, 9.0))]);
+            host.frame(vec![
+                wheel(egui::MouseWheelUnit::Point, Vec2::ZERO, egui::TouchPhase::Start),
+                wheel(egui::MouseWheelUnit::Point, Vec2::new(7.0, 9.0), egui::TouchPhase::Move),
+                wheel(egui::MouseWheelUnit::Point, Vec2::ZERO, egui::TouchPhase::End),
+            ]);
             assert_eq!(host.editor.pan - before.0, Vec2::new(7.0, 9.0));
-            host.frame(vec![wheel(egui::MouseWheelUnit::Line, Vec2::new(0.0, 30.0))]);
+            host.frame(vec![wheel(
+                egui::MouseWheelUnit::Line,
+                Vec2::new(0.0, 30.0),
+                egui::TouchPhase::Move,
+            )]);
             assert!(host.editor.zoom > before.1);
             (host.editor.pan, host.editor.zoom) = before;
             assert_eq!(host.editing().is_some(), editing);

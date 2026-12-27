@@ -39,6 +39,9 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
         }
     }
     for c in &sketch.constraints {
+        if c.driven {
+            continue;
+        }
         if let ConstraintKind::Fix { p } = c.kind
             && p < fixed_points.len()
         {
@@ -117,6 +120,9 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
     };
 
     for (c_idx, constraint) in sketch.constraints.iter().enumerate() {
+        if constraint.driven {
+            continue;
+        }
         match constraint.kind {
             ConstraintKind::Fix { .. } => {}
             ConstraintKind::Coincident { a, b } if a < pt_vars.len() && b < pt_vars.len() => {
@@ -131,6 +137,12 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
                 if let Some((a, b)) = line_pts(l) {
                     push_c(&mut sys, ScxConstraint::Vertical { a, b }, c_idx);
                 }
+            }
+            ConstraintKind::HorizontalPoints { a, b } if a < pt_vars.len() && b < pt_vars.len() => {
+                push_c(&mut sys, ScxConstraint::Horizontal { a: pt_vars[a], b: pt_vars[b] }, c_idx);
+            }
+            ConstraintKind::VerticalPoints { a, b } if a < pt_vars.len() && b < pt_vars.len() => {
+                push_c(&mut sys, ScxConstraint::Vertical { a: pt_vars[a], b: pt_vars[b] }, c_idx);
             }
             ConstraintKind::Parallel { a, b } => {
                 if let (Some((a0, b0)), Some((a1, b1))) = (line_pts(a), line_pts(b)) {
@@ -204,6 +216,15 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
                     push_c(&mut sys, ScxConstraint::Radius { circle: circ, radius: value }, c_idx);
                 }
             }
+            ConstraintKind::Diameter { c, value } if value.is_finite() && value > 0.0 => {
+                if let Some((circ, _)) = curve_circles.get(c).copied().flatten() {
+                    push_c(
+                        &mut sys,
+                        ScxConstraint::Radius { circle: circ, radius: value * 0.5 },
+                        c_idx,
+                    );
+                }
+            }
             ConstraintKind::Distance { a, b, value }
                 if a < pt_vars.len() && b < pt_vars.len() && value.is_finite() && value >= 0.0 =>
             {
@@ -213,6 +234,41 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
                     c_idx,
                 );
             }
+            ConstraintKind::DistanceX { a, b, value }
+                if a < pt_vars.len() && b < pt_vars.len() && value.is_finite() =>
+            {
+                push_c(
+                    &mut sys,
+                    ScxConstraint::HorizontalDistance {
+                        a: pt_vars[a],
+                        b: pt_vars[b],
+                        distance: value,
+                    },
+                    c_idx,
+                );
+            }
+            ConstraintKind::DistanceY { a, b, value }
+                if a < pt_vars.len() && b < pt_vars.len() && value.is_finite() =>
+            {
+                push_c(
+                    &mut sys,
+                    ScxConstraint::VerticalDistance {
+                        a: pt_vars[a],
+                        b: pt_vars[b],
+                        distance: value,
+                    },
+                    c_idx,
+                );
+            }
+            ConstraintKind::Angle { a, b, value } if value.is_finite() => {
+                if let (Some((a0, b0)), Some((a1, b1))) = (line_pts(a), line_pts(b)) {
+                    push_c(
+                        &mut sys,
+                        ScxConstraint::Angle { a0, b0, a1, b1, angle: value.to_radians() },
+                        c_idx,
+                    );
+                }
+            }
             ConstraintKind::Midpoint { p, l } if p < pt_vars.len() => {
                 if let Some((a, b)) = line_pts(l) {
                     push_c(&mut sys, ScxConstraint::Midpoint { m: pt_vars[p], a, b }, c_idx);
@@ -221,6 +277,24 @@ pub fn solve(sketch: &mut Sketch) -> SolveReport {
             ConstraintKind::PointOnLine { p, l } if p < pt_vars.len() => {
                 if let Some((a, b)) = line_pts(l) {
                     push_c(&mut sys, ScxConstraint::PointOnLine { p: pt_vars[p], a, b }, c_idx);
+                }
+            }
+            ConstraintKind::PointOnCircle { p, c } if p < pt_vars.len() => {
+                if let Some((circ, _)) = curve_circles.get(c).copied().flatten() {
+                    push_c(
+                        &mut sys,
+                        ScxConstraint::OnCircle { p: pt_vars[p], circle: circ },
+                        c_idx,
+                    );
+                }
+            }
+            ConstraintKind::Symmetric { a, b, line } if a < pt_vars.len() && b < pt_vars.len() => {
+                if let Some((la, lb)) = line_pts(line) {
+                    push_c(
+                        &mut sys,
+                        ScxConstraint::Symmetric { p: pt_vars[a], q: pt_vars[b], a: la, b: lb },
+                        c_idx,
+                    );
                 }
             }
             _ => {}
@@ -435,5 +509,174 @@ mod tests {
             vec![2],
             "unmet index must point to the conflicting Length constraint (2), not shifted by arc OnCircle constraints"
         );
+    }
+
+    #[test]
+    fn horizontal_and_vertical_points_constraints_solve() {
+        let mut sketch = Sketch::new();
+        let a = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(10.0, 3.0), None).unwrap();
+        let c = sketch.add_point(Vec2::new(14.0, 8.0), None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: a }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::HorizontalPoints { a, b }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::VerticalPoints { a: b, b: c }, None).unwrap();
+
+        let report = solve(&mut sketch);
+        assert_ne!(report.status, SolveStatus::Failed);
+        assert!((sketch.points[b].pos.y - sketch.points[a].pos.y).abs() < 1.0e-6);
+        assert!((sketch.points[c].pos.x - sketch.points[b].pos.x).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn point_on_circle_works_for_circle_and_arc() {
+        let mut sketch = Sketch::new();
+        let circ = sketch.add_circle(Vec2::new(0.0, 0.0), 10.0, None, None).unwrap();
+        let cc = match sketch.curves[circ].kind {
+            CurveKind::Circle { c, .. } => c,
+            _ => unreachable!(),
+        };
+        let p = sketch.add_point(Vec2::new(12.0, 4.0), None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: cc }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Radius { c: circ, value: 10.0 }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::PointOnCircle { p, c: circ }, None).unwrap();
+
+        let report = solve(&mut sketch);
+        assert_ne!(report.status, SolveStatus::Failed);
+        assert!((sketch.points[p].pos.dist(Vec2::ZERO) - 10.0).abs() < 1.0e-6);
+
+        // Also verify PointOnCircle on CurveKind::Arc
+        let mut sketch2 = Sketch::new();
+        let ac = sketch2.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let aa = sketch2.add_point(Vec2::new(8.0, 0.0), None).unwrap();
+        let ab = sketch2.add_point(Vec2::new(0.0, 8.0), None).unwrap();
+        let arc = sketch2.add_curve(CurveKind::Arc { c: ac, a: aa, b: ab }, None).unwrap();
+        let q = sketch2.add_point(Vec2::new(7.0, 7.0), None).unwrap();
+        sketch2.add_constraint(ConstraintKind::Fix { p: ac }, None).unwrap();
+        sketch2.add_constraint(ConstraintKind::Fix { p: aa }, None).unwrap();
+        sketch2.add_constraint(ConstraintKind::PointOnCircle { p: q, c: arc }, None).unwrap();
+
+        let report2 = solve(&mut sketch2);
+        assert_ne!(report2.status, SolveStatus::Failed);
+        assert!((sketch2.points[q].pos.dist(Vec2::ZERO) - 8.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn symmetric_constraint_mirrors_point_across_line() {
+        let mut sketch = Sketch::new();
+        let l0 = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let l1 = sketch.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+        let axis = sketch.add_line_pts(l0, l1, None).unwrap();
+        let a = sketch.add_point(Vec2::new(5.0, 4.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(-3.0, 6.0), None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: l0 }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: l1 }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: a }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Symmetric { a, b, line: axis }, None).unwrap();
+
+        let report = solve(&mut sketch);
+        assert_eq!(report.status, SolveStatus::Solved);
+        assert!((sketch.points[b].pos.x + 5.0).abs() < 1.0e-6);
+        assert!((sketch.points[b].pos.y - 4.0).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn angle_distance_xy_and_diameter_solve() {
+        let mut sketch = Sketch::new();
+        let o = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let x_end = sketch.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let ang_end = sketch.add_point(Vec2::new(8.0, 6.0), None).unwrap();
+        let l1 = sketch.add_line_pts(o, x_end, None).unwrap();
+        let l2 = sketch.add_line_pts(o, ang_end, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: o }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: x_end }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Length { l: l2, value: 10.0 }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Angle { a: l1, b: l2, value: 60.0 }, None).unwrap();
+
+        let p = sketch.add_point(Vec2::new(2.0, 2.0), None).unwrap();
+        sketch.add_constraint(ConstraintKind::DistanceX { a: o, b: p, value: -7.5 }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::DistanceY { a: o, b: p, value: 4.25 }, None).unwrap();
+
+        let circ = sketch.add_circle(Vec2::new(20.0, 20.0), 5.0, None, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Diameter { c: circ, value: 18.0 }, None).unwrap();
+
+        let report = solve(&mut sketch);
+        assert_ne!(report.status, SolveStatus::Failed);
+        assert!((sketch.points[ang_end].pos.x - 5.0).abs() < 1.0e-5);
+        assert!(
+            (sketch.points[ang_end].pos.y - 10.0 * (60.0_f64.to_radians()).sin()).abs() < 1.0e-5
+        );
+        assert!((sketch.points[p].pos.x + 7.5).abs() < 1.0e-6);
+        assert!((sketch.points[p].pos.y - 4.25).abs() < 1.0e-6);
+        match sketch.curves[circ].kind {
+            CurveKind::Circle { r, .. } => assert!((r - 9.0).abs() < 1.0e-6),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn driven_constraint_is_skipped_and_json_backwards_compatible() {
+        let mut sketch = Sketch::new();
+        let a = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let l = sketch.add_line_pts(a, b, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: a }, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: b }, None).unwrap();
+        let k = sketch.add_constraint(ConstraintKind::Length { l, value: 99.0 }, None).unwrap();
+        sketch.constraints[k].driven = true;
+
+        let report = solve(&mut sketch);
+        assert_eq!(report.status, SolveStatus::Solved);
+        assert!(report.unmet.is_empty());
+
+        // Backwards-compatible deserialization without `driven` field.
+        let legacy_json = r#"{"id":"k1","type":"horizontal","l":0}"#;
+        let parsed: crate::Constraint = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.driven);
+        // Round-trip driven = true.
+        let roundtrip: crate::Constraint =
+            serde_json::from_str(&serde_json::to_string(&sketch.constraints[k]).unwrap()).unwrap();
+        assert!(roundtrip.driven);
+    }
+
+    #[test]
+    fn try_add_auto_constraint_deduplicates_and_rolls_back_on_conflict() {
+        let mut sketch = Sketch::new();
+        let a = sketch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(10.0, 0.5), None).unwrap();
+        let l = sketch.add_line_pts(a, b, None).unwrap();
+        sketch.add_constraint(ConstraintKind::Fix { p: a }, None).unwrap();
+
+        assert!(sketch.try_add_auto_constraint(ConstraintKind::Horizontal { l }));
+        // Duplicate is rejected.
+        assert!(!sketch.try_add_auto_constraint(ConstraintKind::Horizontal { l }));
+        // Symmetric duplicate check on HorizontalPoints.
+        assert!(sketch.try_add_auto_constraint(ConstraintKind::HorizontalPoints { a, b }));
+        assert!(!sketch.try_add_auto_constraint(ConstraintKind::HorizontalPoints { a: b, b: a }));
+
+        // Now fix b and try an inconsistent length -> must fail and roll back.
+        sketch.add_constraint(ConstraintKind::Fix { p: b }, None).unwrap();
+        let count_before = sketch.constraints.len();
+        let pos_before = sketch.points[b].pos;
+        assert!(!sketch.try_add_auto_constraint(ConstraintKind::Length { l, value: 50.0 }));
+        assert_eq!(sketch.constraints.len(), count_before);
+        assert_eq!(sketch.points[b].pos, pos_before);
+    }
+
+    #[test]
+    fn fit_and_control_splines_create_valid_curves() {
+        let mut sketch = Sketch::new();
+        let pts =
+            [Vec2::new(0.0, 0.0), Vec2::new(10.0, 5.0), Vec2::new(20.0, 0.0), Vec2::new(30.0, 5.0)];
+        let fit = sketch.add_fit_spline(&pts, false).expect("fit spline");
+        assert!(sketch.polyline(fit).len() > 4);
+        let closed = sketch.add_fit_spline(&pts, true).expect("closed fit spline");
+        assert!(matches!(sketch.curves[closed].kind, CurveKind::Spline { periodic: true, .. }));
+        let ctrl = sketch.add_control_spline(&pts, 3).expect("control spline");
+        assert!(matches!(
+            sketch.curves[ctrl].kind,
+            CurveKind::Spline { control: true, degree: 3, nurbs: Some(_), .. }
+        ));
+        assert!(sketch.polyline(ctrl).len() > 4);
+        assert!(sketch.add_control_spline(&pts[..1], 3).is_none());
     }
 }

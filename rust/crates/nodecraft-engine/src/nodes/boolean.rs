@@ -605,4 +605,151 @@ mod tests {
             union.profiles[0].area
         );
     }
+
+    #[test]
+    fn g2_fillet_sketch_scale_boolean_extrude_stays_smooth_exact_nurbs() {
+        let mut sk = crate::sketch::Sketch::new();
+        let p0 = sk.add_point(crate::sketch::Vec2::new(-20.0, -20.0), None).unwrap();
+        let p1 = sk.add_point(crate::sketch::Vec2::new(20.0, -20.0), None).unwrap();
+        let p2 = sk.add_point(crate::sketch::Vec2::new(20.0, 20.0), None).unwrap();
+        let p3 = sk.add_point(crate::sketch::Vec2::new(-20.0, 20.0), None).unwrap();
+        let l0 = sk.add_line_pts(p0, p1, None).unwrap();
+        let l1 = sk.add_line_pts(p1, p2, None).unwrap();
+        let _l2 = sk.add_line_pts(p2, p3, None).unwrap();
+        let _l3 = sk.add_line_pts(p3, p0, None).unwrap();
+        crate::sketch::g2_fillet_corner(&mut sk, l0, l1, 8.0, crate::sketch::DEFAULT_G2_SMOOTHNESS)
+            .expect("g2 fillet");
+
+        let req: Request = serde_json::from_value(serde_json::json!({
+            "requestId": 1,
+            "targets": ["ext"],
+            "meshTargets": [],
+            "binaryMesh": false,
+            "nodes": [
+                {"id": "sk", "type": "sketch", "cache": {"key": "sk"},
+                 "values": {"sketch": serde_json::to_value(&sk).unwrap()}},
+                {"id": "sc", "type": "scale", "cache": {"key": "sc"},
+                 "values": {"uniform": true, "factor": 0.8}},
+                {"id": "bool", "type": "boolean", "cache": {"key": "bool"},
+                 "values": {"mode": "subtract"}},
+                {"id": "ext", "type": "extrude", "cache": {"key": "ext"},
+                 "values": {"distance": 15.0}}
+            ],
+            "connections": [
+                {"from": "sk", "to": "sc", "in": "shape", "out": "shape"},
+                {"from": "sk", "to": "bool", "in": "a", "out": "shape"},
+                {"from": "sc", "to": "bool", "in": "b", "out": "shape"},
+                {"from": "bool", "to": "ext", "in": "profile", "out": "shape"}
+            ]
+        }))
+        .expect("g2 boolean extrude request");
+        let output = crate::evaluate_exact(req, crate::EngineCache::new(), None);
+        assert!(output.response.node_errors.is_empty(), "{:?}", output.response.node_errors);
+        let ext = output.exact_parts.get("ext").expect("extruded part");
+        assert_eq!(ext.bodies.len(), 1);
+
+        // Verify the 2D Boolean sketch itself kept exact degree-5 Bezier G2 curves on
+        // both outer boundary and subtracted hole (not 24-segment polylines).
+        let sk_out = crate::SketchOutput::new(sk.clone());
+        let mut sc_sk = sk.clone();
+        for pt in &mut sc_sk.points {
+            pt.pos = crate::sketch::Vec2::new(pt.pos.x * 0.8, pt.pos.y * 0.8);
+        }
+        let sc_out = crate::SketchOutput::new(sc_sk);
+        let sub = super::super::planar2d::boolean_sketches(
+            &[&sk_out],
+            &[&sc_out],
+            scx_planar::RegionOp::Subtract,
+        )
+        .expect("2D subtract with G2 fillet");
+        assert_eq!(sub.profiles.len(), 1);
+        assert_eq!(sub.profiles[0].region.holes.len(), 1);
+        assert_eq!(sub.profiles[0].region.outer.segs.len(), 5);
+        assert_eq!(sub.profiles[0].region.holes[0].segs.len(), 5);
+        assert!(
+            sub.profiles[0]
+                .region
+                .outer
+                .segs
+                .iter()
+                .any(|s| matches!(s, crate::sketch::Seg2::Bezier(_))),
+            "outer boundary must preserve exact Bezier G2 fillet"
+        );
+        assert!(
+            sub.profiles[0].region.holes[0]
+                .segs
+                .iter()
+                .any(|s| matches!(s, crate::sketch::Seg2::Bezier(_))),
+            "subtracted hole must preserve exact Bezier G2 fillet"
+        );
+
+        // Verify the extruded hollow solid has exact hollow volume and smooth NURBS walls:
+        // 2 planar caps + 2 straight outer walls + 1 G2-joined NURBS outer wall
+        //               + 2 straight inner walls + 1 G2-joined NURBS inner wall = 8 faces.
+        // Previously planar2d chopped each G2 Bezier into 24 planar facets (~58 faces).
+        let vol = volume(ext);
+        let expected_vol = sub.profiles[0].area * 15.0;
+        assert!(
+            (vol - expected_vol).abs() < 5.0,
+            "hollow extruded volume {vol} vs expected ~{expected_vol}"
+        );
+        let face_count = ext.bodies[0].brep.faces().count();
+        assert_eq!(
+            face_count, 8,
+            "G2 fillet through Scale -> 2D Boolean -> Extrude must keep smooth NURBS walls (8 total faces), got {face_count}"
+        );
+        let nurbs_walls = ext.bodies[0]
+            .brep
+            .faces()
+            .filter(|f| matches!(f.surface(), nodecraft_solidcore::scx_surface::Surface::Nurbs(_)))
+            .count();
+        assert_eq!(nurbs_walls, 2, "expected 2 seamless NURBS walls (outer + inner G2 fillet)");
+    }
+
+    #[test]
+    fn g2_fillet_intersecting_2d_boolean_preserves_smooth_curve() {
+        let mut sk = crate::sketch::Sketch::new();
+        let p0 = sk.add_point(crate::sketch::Vec2::new(-20.0, -20.0), None).unwrap();
+        let p1 = sk.add_point(crate::sketch::Vec2::new(20.0, -20.0), None).unwrap();
+        let p2 = sk.add_point(crate::sketch::Vec2::new(20.0, 20.0), None).unwrap();
+        let p3 = sk.add_point(crate::sketch::Vec2::new(-20.0, 20.0), None).unwrap();
+        let l0 = sk.add_line_pts(p0, p1, None).unwrap();
+        let l1 = sk.add_line_pts(p1, p2, None).unwrap();
+        let _l2 = sk.add_line_pts(p2, p3, None).unwrap();
+        let _l3 = sk.add_line_pts(p3, p0, None).unwrap();
+        crate::sketch::g2_fillet_corner(&mut sk, l0, l1, 8.0, crate::sketch::DEFAULT_G2_SMOOTHNESS)
+            .expect("g2 fillet");
+        let a = crate::SketchOutput::new(sk);
+
+        // Box that cuts right through the middle of the G2 fillet at x = 15..25, y = -25..-14.
+        let mut cut = crate::sketch::Sketch::new();
+        let c0 = cut.add_point(crate::sketch::Vec2::new(15.0, -25.0), None).unwrap();
+        let c1 = cut.add_point(crate::sketch::Vec2::new(25.0, -25.0), None).unwrap();
+        let c2 = cut.add_point(crate::sketch::Vec2::new(25.0, -14.0), None).unwrap();
+        let c3 = cut.add_point(crate::sketch::Vec2::new(15.0, -14.0), None).unwrap();
+        cut.add_line_pts(c0, c1, None).unwrap();
+        cut.add_line_pts(c1, c2, None).unwrap();
+        cut.add_line_pts(c2, c3, None).unwrap();
+        cut.add_line_pts(c3, c0, None).unwrap();
+        let b = crate::SketchOutput::new(cut);
+
+        let sub =
+            super::super::planar2d::boolean_sketches(&[&a], &[&b], scx_planar::RegionOp::Subtract)
+                .expect("intersecting 2D subtract");
+        assert_eq!(sub.profiles.len(), 1);
+        let curve_count = sub.profiles[0]
+            .region
+            .outer
+            .segs
+            .iter()
+            .filter(|s| {
+                matches!(s, crate::sketch::Seg2::Bezier(_) | crate::sketch::Seg2::Cubic { .. })
+            })
+            .count();
+        assert!(
+            curve_count >= 1 && sub.profiles[0].region.outer.segs.len() <= 12,
+            "trimming through a G2 fillet must preserve smooth exact Bezier/Cubic spans, got {:?}",
+            sub.profiles[0].region.outer.segs
+        );
+    }
 }

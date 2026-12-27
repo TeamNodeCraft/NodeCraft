@@ -1,17 +1,17 @@
-//! PartDown 2 AST types, diagnostics, and default starter template.
+//! PartDown 1/2/3 AST types, diagnostics, and default starter template.
 
 use serde::{Deserialize, Serialize};
 
-/// Default PartDown 2 starter script (the parametric 6061-T6 Shelf Bracket).
-pub const DEFAULT_PARTDOWN_CODE: &str = r#"partdown 2
+/// Default PartDown 3 starter script (the parametric 6061-T6 Shelf Bracket).
+pub const DEFAULT_PARTDOWN_CODE: &str = r#"partdown 3
 part "Shelf bracket" {
   material "6061-T6"
 
-  param width: length = 40 in 20..80 "Width"
-  param depth: length = 60 in 40..120 "Depth of the foot"
-  param height: length = 50 in 40..100 "Height of the wall"
-  param thick: length = 5 in 3..8 "Thickness"
-  param screw_d: length = 4.5 in 3..6 "Screw holes"
+  param width = 40 mm in 20..80 mm "Width"
+  param depth = 60 mm in 40..120 mm "Depth of the foot"
+  param height = 50 mm in 40..100 mm "Height of the wall"
+  param thick = 5 mm in 3..8 mm "Thickness"
+  param screw_d = 4.5 mm in 3..6 mm "Screw holes"
 
   sketch foot_plan on xy {
     outline = rect(width, depth, center: [0, -depth / 2])
@@ -25,7 +25,7 @@ part "Shelf bracket" {
 
   foot_screws = hole(foot.top, at: row(from: [-width / 4, -depth * 0.7], to: [width / 4, -depth * 0.7], count: 2), d: screw_d)
   wall_screw = hole(wall.front, at: [0, height * 0.7], d: screw_d)
-  inner_corner = fillet(edges(foot.top, wall, concave), 4)
+  inner_corner = fillet(edges(foot.top, wall, concave), 4 mm)
 }
 "#;
 
@@ -84,6 +84,8 @@ pub enum StmtKind {
     Param {
         name: String,
         kind: String,
+        /// True when `: KIND` was explicitly written in source (required for unitless params in v3).
+        explicit_kind: bool,
         default: Expr,
         range: Option<(Expr, Expr)>,
         label: Option<String>,

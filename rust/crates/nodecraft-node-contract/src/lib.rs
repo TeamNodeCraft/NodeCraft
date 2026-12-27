@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 mod metadata;
+mod nodes;
 pub use metadata::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,14 +123,20 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!(
         "mirror",
         &[
-            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "shape", kind: ValueKind::Any, required: true },
             PortSpec { name: "plane", kind: ValueKind::Plane, required: false },
         ],
-        ValueKind::Geometry,
+        ValueKind::Any,
         true,
         true
     ),
-    descriptor!("combine", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!(
+        "combine",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: true }],
+        ValueKind::Any,
+        true,
+        true
+    ),
     descriptor!(
         "boolean",
         &[
@@ -186,8 +193,20 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true,
         true
     ),
-    descriptor!("scale", GEOMETRY, ValueKind::Geometry, true, true),
-    descriptor!("thicken", GEOMETRY, ValueKind::Geometry, true, true),
+    descriptor!(
+        "scale",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: true }],
+        ValueKind::Any,
+        true,
+        true
+    ),
+    descriptor!(
+        "thicken",
+        &[PortSpec { name: "shape", kind: ValueKind::Any, required: true }],
+        ValueKind::Any,
+        true,
+        true
+    ),
     descriptor!("sheettosolid", GEOMETRY, ValueKind::Geometry, true, true),
     descriptor!(
         "split",
@@ -255,10 +274,10 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
     descriptor!(
         "scatter",
         &[
-            PortSpec { name: "shape", kind: ValueKind::Geometry, required: true },
+            PortSpec { name: "shape", kind: ValueKind::Any, required: true },
             PortSpec { name: "points", kind: ValueKind::Sketch, required: false },
         ],
-        ValueKind::Geometry,
+        ValueKind::Any,
         true,
         true
     ),
@@ -530,6 +549,13 @@ static DESCRIPTORS: &[NodeDescriptor] = &[
         true
     ),
     descriptor!("parametric_surface", NO_PORTS, ValueKind::Geometry, true, true),
+    descriptor!(
+        "form",
+        &[PortSpec { name: "path", kind: ValueKind::Sketch, required: false }],
+        ValueKind::Geometry,
+        true,
+        true
+    ),
     descriptor!(
         "network_surface",
         &[
@@ -1332,15 +1358,18 @@ const SPLIT_FIELDS: &[NodeFieldSpec] = &[
     field_number("offset", "Offset", 0.0, None, None, 0.1),
 ];
 
+const THICKEN_END_CAPS: &[(&str, &str)] =
+    &[("round", "Round"), ("butt", "Butt"), ("square", "Square"), ("point", "Point")];
+
+const THICKEN_CORNER_JOINS: &[(&str, &str)] =
+    &[("round", "Round"), ("miter", "Miter"), ("bevel", "Bevel")];
+
 const THICKEN_FIELDS: &[NodeFieldSpec] = &[
-    field_choice(
-        "mode",
-        "Mode",
-        "thicken",
-        &[("thicken", "Thicken to Solid"), ("offset", "Offset Surface")],
-    ),
+    field_choice("mode", "Mode", "thicken", &[("thicken", "Thicken"), ("offset", "Offset")]),
     field_number("thickness", "Thickness", 2.0, None, None, 0.1),
-    field_switch("bothSides", "Both sides", false),
+    field_switch("bothSides", "Both sides", true),
+    field_choice("endCap", "End Cap", "round", THICKEN_END_CAPS),
+    field_choice("cornerJoin", "Corner Join", "round", THICKEN_CORNER_JOINS),
 ];
 
 const SHEET_TO_SOLID_FIELDS: &[NodeFieldSpec] = &[
@@ -2247,6 +2276,41 @@ const PARAMETRIC_SURFACE_PRESETS: &[(&str, &str)] = &[
     ("hyperboloid", "Hyperboloid"),
 ];
 
+const FORM_PRIMITIVES: &[(&str, &str)] = &[
+    ("quadball", "Quadball"),
+    ("box", "Box"),
+    ("cylinder", "Cylinder"),
+    ("sphere", "Sphere"),
+    ("torus", "Torus"),
+    ("tube", "Tube"),
+    ("plane", "Plane"),
+    ("pipe", "Pipe"),
+];
+
+const FORM_SYMMETRIES: &[(&str, &str)] = &[
+    ("none", "None"),
+    ("mirror_x", "Mirror X"),
+    ("mirror_y", "Mirror Y"),
+    ("mirror_z", "Mirror Z"),
+    ("radial_4", "Radial 4x (Z)"),
+];
+
+const FORM_FIELDS: &[NodeFieldSpec] = &[
+    field_choice("primitive", "Primitive", "quadball", FORM_PRIMITIVES),
+    field_number("width", "Width / Dia", 40.0, Some(1.0), Some(10000.0), 1.0),
+    field_number("depth", "Depth", 40.0, Some(1.0), Some(10000.0), 1.0),
+    field_number("height", "Height", 40.0, Some(1.0), Some(10000.0), 1.0),
+    field_number("outerRadius", "Outer Radius", 25.0, Some(0.5), Some(10000.0), 1.0),
+    field_number("innerRadius", "Inner Radius", 10.0, Some(0.1), Some(10000.0), 1.0),
+    field_unitless("spansU", "Spans U", 2.0, Some(1.0), Some(8.0), 1.0),
+    field_unitless("spansV", "Spans V", 2.0, Some(1.0), Some(8.0), 1.0),
+    field_unitless("spansW", "Spans W", 2.0, Some(1.0), Some(8.0), 1.0),
+    field_unitless("subdivisions", "Subdivisions", 0.0, Some(0.0), Some(2.0), 1.0),
+    field_unitless("creaseSharpness", "Crease", 0.0, Some(0.0), Some(10.0), 0.25),
+    field_unitless("bulge", "Sculpt Bulge", 0.0, Some(-0.75), Some(1.5), 0.05),
+    field_choice("symmetry", "Symmetry", "none", FORM_SYMMETRIES),
+];
+
 const PARAMETRIC_SURFACE_FIELDS: &[NodeFieldSpec] = &[
     field_choice("mode", "Mode", "preset", PARAMETRIC_SURFACE_MODES),
     field_choice("preset", "Preset", "wave", PARAMETRIC_SURFACE_PRESETS),
@@ -2624,6 +2688,7 @@ const STATIC_FIELD_TABLES: &[(&str, &[NodeFieldSpec])] = &[
     ("projectcurve", PROJECT_CURVE_FIELDS),
     ("patch", PATCH_FIELDS),
     ("parametric_surface", PARAMETRIC_SURFACE_FIELDS),
+    ("form", FORM_FIELDS),
     ("network_surface", NETWORK_SURFACE_FIELDS),
     ("surface_extrude", SURFACE_EXTRUDE_FIELDS),
     ("surface_revolve", SURFACE_REVOLVE_FIELDS),
@@ -3345,6 +3410,7 @@ const PART_DISPLAY_TYPES: &[&str] = &[
     "projectcurve",
     "patch",
     "parametric_surface",
+    "form",
     "network_surface",
     "surface_extrude",
     "surface_revolve",

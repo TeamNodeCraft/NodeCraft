@@ -365,9 +365,10 @@ pub const SPATIAL_MIN_PROJECTED_PX: f64 = 160.0;
 
 /// Target maximum triangle/segment edge length (logical pixels) used by
 /// [`spatial_quality_for`] on the near side of a large near-to-far body.
-/// 64 logical px keeps total vertex counts compact while concentrating 85–95%
-/// of triangles on the camera-facing end of large near-to-far bodies.
-pub const SPATIAL_TARGET_EDGE_PX: f64 = 64.0;
+/// 16 logical px keeps close-up curved fillets and mirror-finish reflections
+/// free of visible polygon zigzags while still deferring the far side to
+/// `base_chord`.
+pub const SPATIAL_TARGET_EDGE_PX: f64 = 16.0;
 
 /// Choose display quality for one body, using a camera-distance spatial
 /// [`crate::SpatialFieldSpec`] when a large body spans near-to-far in a
@@ -422,9 +423,13 @@ pub fn spatial_quality_for(
     let effective_error_px = sanitize_tolerance(params.error_px, LodParams::DEFAULT_ERROR_PX);
     let error_px = effective_error_px * pixels_per_point;
 
-    // Coarse base chord governs the far portion where the spatial field returns None.
-    let far_pixel = finite_positive(far_depth * world_per_px_at_unit_depth, 1.0);
-    let base_chord = LOD_LADDER[first_choice(far_pixel, error_px, allowed)];
+    // Base chord governs the far portion where the spatial field returns None.
+    // Using the geometric mean of near and far depth keeps far geometry coarse
+    // on huge spans without starving close-up small-radius fillets of chord
+    // accuracy (since `SizeField` constrains edge length, not chord sag).
+    let base_depth = (near_depth * far_depth).sqrt();
+    let base_pixel = finite_positive(base_depth * world_per_px_at_unit_depth, 1.0);
+    let base_chord = LOD_LADDER[first_choice(base_pixel, error_px, allowed)];
 
     // Fine floor protects against microscopic triangles when the camera is very close.
     let near_pixel = finite_positive(near_depth * world_per_px_at_unit_depth, 1.0);
@@ -433,7 +438,7 @@ pub fn spatial_quality_for(
 
     let target_edge_px = SPATIAL_TARGET_EDGE_PX * pixels_per_point;
     let eye_step_mm = (near_depth * 0.1).min(radius * 0.05).max(1.0e-3) / scale;
-    let min_edge_mm = (local_radius * 0.004).max(near_chord * 4.0 / scale).max(1.0e-3);
+    let min_edge_mm = (local_radius * 0.001).max(near_chord * 2.0 / scale).max(1.0e-3);
     let mid_depth = 0.5 * (near_depth + far_depth);
     let max_edge_mm = (target_edge_px * mid_depth * world_per_px_at_unit_depth) / scale;
 

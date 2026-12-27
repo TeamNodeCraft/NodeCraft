@@ -496,9 +496,17 @@ fn span_of_drawn(sketch: &Sketch, index: usize) -> Option<CurveSpan> {
             let turn = Extent1d::new(0.0, std::f64::consts::TAU)?;
             Some(CurveSpan::new(Curve::Ellipse(ellipse), turn))
         }
-        CurveKind::Spline { pts, periodic, .. } => {
+        CurveKind::Spline { pts, degree, periodic, nurbs, .. } => {
             let points: Vec<Vec2> = pts.iter().filter_map(|&id| at(id)).collect();
-            catmull_rom_curve(&points, *periodic)
+            if let Some(nurbs) = nurbs {
+                nurbs.check(points.len(), *degree).ok()?;
+                let knots = KnotVector::new(usize::from(*degree), nurbs.knots.clone()).ok()?;
+                let controls: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, 0.0]).collect();
+                let weights = (!nurbs.weights.is_empty()).then(|| nurbs.weights.clone());
+                NurbsCurve::new(knots, controls, weights).ok().map(CurveSpan::nurbs)
+            } else {
+                catmull_rom_curve(&points, *periodic)
+            }
         }
     }
 }
@@ -781,7 +789,13 @@ mod tests {
             let mut sketch = Sketch::new();
             let at = [[0.0, 0.0], [10.0, 8.0], [22.0, -3.0], [30.0, 5.0]];
             let pts = at.map(|p| sketch.add_point(Vec2::new(p[0], p[1]), None).expect("point"));
-            let kind = CurveKind::Spline { pts: pts.to_vec(), control: false, degree: 3, periodic };
+            let kind = CurveKind::Spline {
+                pts: pts.to_vec(),
+                control: false,
+                degree: 3,
+                periodic,
+                nurbs: None,
+            };
             sketch.add_curve(kind, None).expect("spline");
             let drawn = sketch.polyline(0);
             let spans = if periodic { 4 } else { 3 };

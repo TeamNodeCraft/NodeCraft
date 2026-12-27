@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use nodecraft_solidcore::{BlendFaceKind, Brep, SolidBody};
-use scx_blend::{BlendAsk, BlendOptions, EdgeLaw, Size};
+use scx_blend::{BlendAsk, BlendOptions, EdgeLaw, Order2Fill, Size};
 use scx_brep::op::{Removal, WarningKind};
 use scx_brep::{EdgeId, FaceId};
 use scx_num::units::Length;
@@ -331,7 +331,14 @@ impl BuiltinNode for VariableFilletNode {
                     .map(|selection| selection.edge)
                     .collect();
 
-                let opts = BlendOptions::default();
+                let opts = if continuity == FilletContinuity::G2 {
+                    BlendOptions {
+                        order2_fill: Order2Fill::MinimumVariation,
+                        ..BlendOptions::default()
+                    }
+                } else {
+                    BlendOptions::default()
+                };
                 let primary_asks = build_asks(
                     brep,
                     &edge_ids,

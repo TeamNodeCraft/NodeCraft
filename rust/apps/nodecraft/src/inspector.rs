@@ -27,6 +27,7 @@ pub struct Output {
     pub section_order: Option<Vec<usize>>,
     pub begin_selection: Option<String>,
     pub toggle_sketch_edit: bool,
+    pub toggle_form_edit: bool,
     pub choose_linked_part: bool,
     pub open_linked_part: bool,
     /// Open a graph instance's definition.
@@ -2661,6 +2662,7 @@ pub fn show(
     sections: &[String],
     active_selection: Option<&str>,
     sketch_editing: bool,
+    form_editing: bool,
     editable_ports: bool,
     editable_root_ports: bool,
     document_directory: Option<&std::path::Path>,
@@ -2734,6 +2736,29 @@ pub fn show(
             .clicked()
             {
                 output.toggle_sketch_edit = true;
+            }
+            ui.add_space(8.0);
+        }
+        if node.node_type == "form" {
+            let theme = crate::theme::get();
+            ui.add_space(6.0);
+            let label = if form_editing { "Finish Form" } else { "Edit Form" };
+            if ui_shape::button(
+                ui,
+                label,
+                ui.available_width(),
+                30.0,
+                if form_editing {
+                    theme.color(theme.accent)
+                } else {
+                    theme.with_alpha(theme.control, 220)
+                },
+                egui::Stroke::new(1.0, theme.with_alpha(theme.border, 210)),
+                if form_editing { theme.color(theme.control) } else { theme.color(theme.text) },
+            )
+            .clicked()
+            {
+                output.toggle_form_edit = true;
             }
             ui.add_space(8.0);
         }
@@ -4002,7 +4027,7 @@ mod tests {
                 "Circular Pattern",
                 "Pattern",
                 "CIRCULAR PATTERN",
-                Some("Repeats a shape around an axis."),
+                Some("Repeats copies of a shape evenly around a world or datum axis."),
             ),
             (
                 "group",
@@ -4018,7 +4043,16 @@ mod tests {
                     "Graph with 1 child node(s), 1 input port(s) and 0 output port(s). It is flattened into the parent graph during evaluation.",
                 ),
             ),
-            ("graph", serde_json::json!({}), "Graph", "Graph", "GRAPH", None),
+            (
+                "graph",
+                serde_json::json!({}),
+                "Graph",
+                "Graph",
+                "GRAPH",
+                Some(
+                    "Packages a reusable sub-graph with its own exposed input and output ports, flattened into the parent graph during evaluation.",
+                ),
+            ),
             (
                 "offsetfaces",
                 serde_json::json!({}),
@@ -4033,7 +4067,9 @@ mod tests {
                 "Graph Input",
                 "Interface",
                 "GRAPH INTERFACE",
-                None,
+                Some(
+                    "Defines the incoming interface ports exposed on the boundary of a reusable sub-graph.",
+                ),
             ),
             (
                 "groupoutput",
@@ -4041,7 +4077,9 @@ mod tests {
                 "Graph Output",
                 "Interface",
                 "GRAPH INTERFACE",
-                None,
+                Some(
+                    "Defines the outgoing interface ports exposed on the boundary of a reusable sub-graph.",
+                ),
             ),
             (
                 "boolean",
@@ -4097,7 +4135,7 @@ mod tests {
                 "Chamfer",
                 "Feature",
                 "CHAMFER",
-                Some("Cuts selected edges of the incoming shape."),
+                Some("Cuts beveled flat chamfers along selected edges of the incoming shape."),
             ),
             (
                 "fillet",
@@ -4105,7 +4143,7 @@ mod tests {
                 "Fillet",
                 "Feature",
                 "FILLET",
-                Some("Rounds selected edges of the incoming shape."),
+                Some("Rounds selected edges of the incoming shape with a constant radius."),
             ),
             (
                 "look",
@@ -4123,7 +4161,9 @@ mod tests {
                 "Shell",
                 "Feature",
                 "SHELL",
-                Some("Hollows the incoming shape by removing selected faces."),
+                Some(
+                    "Hollows the incoming solid to a wall thickness, removing selected faces to open it.",
+                ),
             ),
             (
                 "mirror",
@@ -4131,7 +4171,7 @@ mod tests {
                 "Mirror",
                 "Node",
                 "MIRROR",
-                Some("Reflects the incoming shape across a world plane."),
+                Some("Reflects the incoming shape across a world or datum plane."),
             ),
             (
                 "scatter",
@@ -4139,10 +4179,28 @@ mod tests {
                 "Scatter",
                 "Generator",
                 "SCATTER",
-                Some("Repeats a shape across a seeded area."),
+                Some("Distributes copies of a shape across a seeded area."),
             ),
-            ("sketch", serde_json::json!({}), "Sketch", "Sketch", "SKETCH", None),
-            ("spline", serde_json::json!({}), "Spline", "Curve", "SPLINE", None),
+            (
+                "sketch",
+                serde_json::json!({}),
+                "Sketch",
+                "Sketch",
+                "SKETCH",
+                Some(
+                    "Creates a 2D parametric sketch on a datum plane with constrained geometry and dimensions for downstream features.",
+                ),
+            ),
+            (
+                "spline",
+                serde_json::json!({}),
+                "Spline",
+                "Curve",
+                "SPLINE",
+                Some(
+                    "Creates a smooth 2D or 3D NURBS spline curve passing through or guided by control points.",
+                ),
+            ),
             (
                 "extrude",
                 serde_json::json!({}),
@@ -4163,7 +4221,16 @@ mod tests {
                     "Runs a solid or surface through two or more outlines or curves, along optional guide rails. Wire a point into top to end in a tip.",
                 ),
             ),
-            ("linkedpart", serde_json::json!({}), "Linkedpart", "Output", "VALUES", None),
+            (
+                "linkedpart",
+                serde_json::json!({}),
+                "Linkedpart",
+                "Output",
+                "VALUES",
+                Some(
+                    "Links an external .nodecraft file into this graph as a reusable part, staying in sync when the source file changes.",
+                ),
+            ),
             (
                 "time",
                 serde_json::json!({}),
@@ -4430,6 +4497,7 @@ scx.box(10.0, 10.0, 10.0)"#;
                     &script,
                     &[],
                     None,
+                    false,
                     false,
                     false,
                     false,

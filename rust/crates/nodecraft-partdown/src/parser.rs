@@ -5,7 +5,8 @@ use crate::ast::{
     SketchStmt, Span, Statement, StmtKind, UnaryOp,
 };
 use crate::lexer::{TokKind, Token, lex_line_tokens};
-use crate::units::{convert_unit, eval_const_number};
+use crate::units::{convert_unit, eval_const_number, unit_kind};
+use crate::validate::validate_v3;
 
 struct Parser {
     tokens: Vec<Token>,
@@ -108,10 +109,32 @@ impl Parser {
         if let TokKind::Ident(kw) = &self.peek().kind
             && kw == "partdown"
         {
+            let v_span = self.peek().span;
             self.bump();
             if let TokKind::Number(n) = self.peek().kind {
-                version = n as u32;
+                let v = n as u32;
+                if !(1..=3).contains(&v) || (n - f64::from(v)).abs() > 1e-9 {
+                    return Err(PartdownDiagnostic {
+                        line: v_span.line,
+                        column: v_span.col,
+                        end_column: None,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "unsupported PartDown version {n}; supported versions are 1, 2, and 3"
+                        ),
+                    });
+                }
+                version = v;
                 self.bump();
+            } else {
+                return Err(PartdownDiagnostic {
+                    line: v_span.line,
+                    column: v_span.col,
+                    end_column: None,
+                    severity: DiagnosticSeverity::Error,
+                    message: "expected PartDown version number (1, 2, or 3) after 'partdown'"
+                        .into(),
+                });
             }
             self.skip_newlines();
         }
@@ -214,15 +237,29 @@ impl Parser {
             "param" => {
                 self.bump();
                 let name = self.expect_ident("parameter name")?;
-                self.expect(&TokKind::Colon, "':'")?;
-                let kind = self.expect_ident("parameter kind")?;
+                let (explicit_kind, mut kind) = if matches!(self.peek().kind, TokKind::Colon) {
+                    self.bump();
+                    (true, self.expect_ident("parameter kind")?)
+                } else {
+                    (false, String::new())
+                };
                 self.expect(&TokKind::Eq, "'='")?;
                 let default = self.parse_expr()?;
+                if !explicit_kind {
+                    kind = infer_expr_unit(&default)
+                        .and_then(unit_kind)
+                        .map(|k| k.as_param_kind().to_owned())
+                        .unwrap_or_else(|| "length".to_owned());
+                }
                 let range = if matches!(&self.peek().kind, TokKind::Ident(s) if s == "in") {
                     self.bump();
-                    let lo = self.parse_additive()?;
+                    let mut lo = self.parse_additive()?;
                     self.expect(&TokKind::DotDot, "'..'")?;
                     let hi = self.parse_additive()?;
+                    // PartDown 3 range shorthand: `10..60 mm` applies the trailing unit to `lo`.
+                    if let Some(hi_unit) = infer_expr_unit(&hi) {
+                        propagate_unit_if_bare(&mut lo, hi_unit);
+                    }
                     Some((lo, hi))
                 } else {
                     None
@@ -233,7 +270,7 @@ impl Parser {
                 } else {
                     None
                 };
-                StmtKind::Param { name, kind, default, range, label }
+                StmtKind::Param { name, kind, explicit_kind, default, range, label }
             }
             "let" => {
                 self.bump();
@@ -583,7 +620,33 @@ impl Parser {
         if u == "in" || u == "on" || u == "at" || u == "as" || u == "then" || u == "by" {
             return None;
         }
-        // Check compound units like `kg/m3`, `g/cm3`, `m/s2`, `deg/s`
+        // Check 3-part compound units like `W/m2/K`
+        if matches!(self.peek_offset(1).map(|t| &t.kind), Some(TokKind::Slash))
+            && let Some(Token { kind: TokKind::Ident(mid), .. }) = self.peek_offset(2)
+            && matches!(self.peek_offset(3).map(|t| &t.kind), Some(TokKind::Slash))
+            && let Some(Token { kind: TokKind::Ident(den), .. }) = self.peek_offset(4)
+        {
+            let compound3 = format!("{u}/{mid}/{den}");
+            if convert_unit(1.0, &compound3).is_some() {
+                for _ in 0..5 {
+                    self.bump();
+                }
+                return Some(compound3);
+            }
+        }
+        // Check hyphenated compound units like `kgf-cm`
+        if matches!(self.peek_offset(1).map(|t| &t.kind), Some(TokKind::Minus))
+            && let Some(Token { kind: TokKind::Ident(rhs), .. }) = self.peek_offset(2)
+        {
+            let compound_dash = format!("{u}-{rhs}");
+            if convert_unit(1.0, &compound_dash).is_some() {
+                for _ in 0..3 {
+                    self.bump();
+                }
+                return Some(compound_dash);
+            }
+        }
+        // Check 2-part compound units like `kg/m3`, `g/cm3`, `m/s2`, `deg/s`, `mm/rev`, `lbf/in`
         if matches!(self.peek_offset(1).map(|t| &t.kind), Some(TokKind::Slash))
             && let Some(Token { kind: TokKind::Ident(den), .. }) = self.peek_offset(2)
         {
@@ -604,7 +667,28 @@ impl Parser {
     }
 }
 
-/// Parse PartDown 2 source code into a [`PartdownDoc`].
+/// Extract the unit suffix of a simple constant expression (for `param` kind inference
+/// and `10..60 mm` range unit propagation).
+pub(crate) fn infer_expr_unit(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Number { unit, .. } => unit.as_deref(),
+        Expr::Unary { expr, .. } => infer_expr_unit(expr),
+        Expr::Binary { left, right, .. } => {
+            infer_expr_unit(right).or_else(|| infer_expr_unit(left))
+        }
+        _ => None,
+    }
+}
+
+fn propagate_unit_if_bare(expr: &mut Expr, unit: &str) {
+    match expr {
+        Expr::Number { unit: u, .. } if u.is_none() => *u = Some(unit.to_owned()),
+        Expr::Unary { expr: inner, .. } => propagate_unit_if_bare(inner, unit),
+        _ => {}
+    }
+}
+
+/// Parse PartDown 1, 2, or 3 source code into a [`PartdownDoc`].
 pub fn parse_partdown(code: &str) -> Result<PartdownDoc, Vec<PartdownDiagnostic>> {
     let mut tokens = Vec::new();
     let mut errors = Vec::new();
@@ -632,5 +716,12 @@ pub fn parse_partdown(code: &str) -> Result<PartdownDoc, Vec<PartdownDiagnostic>
     tokens.push(Token { kind: TokKind::Eof, span: Span { line: last_line, col: 1 } });
 
     let mut parser = Parser::new(tokens);
-    parser.parse_doc().map_err(|diag| vec![diag])
+    let doc = parser.parse_doc().map_err(|diag| vec![diag])?;
+    if doc.version == 3 {
+        let v3_errors = validate_v3(&doc);
+        if !v3_errors.is_empty() {
+            return Err(v3_errors);
+        }
+    }
+    Ok(doc)
 }

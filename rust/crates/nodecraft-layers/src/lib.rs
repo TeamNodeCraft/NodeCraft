@@ -417,6 +417,12 @@ impl SpatialFieldSpec {
     }
 }
 
+/// Minimum triangle angle (radians, ~14.3°) for display tessellation of curved
+/// faces. Prevents long diagonal sliver triangles along narrow G2 fillet and
+/// blend trim boundaries from folding across the rim and causing sawtooth
+/// shading pinches, while keeping `PlanarFaces::Compact` for flat faces.
+const DISPLAY_MIN_ANGLE: f64 = 0.25;
+
 fn tess_spec_for(
     brep: &Brep,
     tolerance: f64,
@@ -429,8 +435,20 @@ fn tess_spec_for(
     } else {
         ScxMeshTolerance::chord(chord)
     };
-    let spec = scx_tess::spec_for(&tol, brep.inner())
+    let mut spec = scx_tess::spec_for(&tol, brep.inner())
         .map_err(|error| format!("tessellation spec: {error}"))?;
+    if display_angle
+        && brep.inner().faces().any(|face| {
+            matches!(face.surface(), nodecraft_solidcore::scx_surface::Surface::Procedural(_))
+        })
+    {
+        if size_field.is_none() {
+            spec = spec.with_faces(nodecraft_solidcore::scx_tess_model::spec::PlanarFaces::Compact);
+        }
+        spec = spec
+            .with_min_angle(DISPLAY_MIN_ANGLE)
+            .map_err(|error| format!("tessellation min angle: {error}"))?;
+    }
     Ok(match size_field {
         Some(field) => spec.with_size_field(field.to_size_field()),
         None => spec,

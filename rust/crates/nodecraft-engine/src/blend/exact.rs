@@ -3,9 +3,11 @@
 use nodecraft_solidcore::{
     BlendFaceKind, Brep, OpKind, ScxSession, SessionError, cancel, map_scx_error,
 };
-use scx_blend::{BlendAsk, BlendOptions, Chamfer, ChamferCorner, Size, TurnChoice};
-use scx_brep::FaceId;
+use scx_blend::{
+    BlendAsk, BlendOptions, Chamfer, ChamferCorner, Order2Fill, SetBack, Size, TurnChoice,
+};
 use scx_brep::op::{Removal, WarningKind};
+use scx_brep::{EdgeId, FaceId, VertexId};
 use scx_num::budget::Budget;
 use scx_num::units::Length;
 use scx_num::vector3d::Vec3;
@@ -31,6 +33,49 @@ fn map_session_error(error: SessionError) -> BlendError {
         SessionError::Invalid(msg) => BlendError::InvalidInput(msg),
         SessionError::Kernel(msg) => BlendError::Kernel(msg),
     }
+}
+
+/// Default setback multiplier for G2 3+-edge corners using `Order2Fill::MinimumVariation`
+/// with `Fullness::EqualArea`: inside the certified convex window `[2.4, 2.6] * r` so the
+/// 3D MVS corner patch has strictly positive Gaussian curvature (no saddle/bulge lobes).
+const G2_MVS_SETBACK_MULT: f64 = 2.5;
+
+/// Build per-vertex `SetBack` entries for every vertex of `brep` where three or more selected
+/// edges meet (all edges at that vertex are selected), sized to `G2_MVS_SETBACK_MULT * r`.
+fn g2_mvs_corner_setbacks(brep: &Brep, edge_ids: &[EdgeId], radius_mm: f64) -> Vec<SetBack> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let selected: BTreeSet<EdgeId> = edge_ids.iter().copied().collect();
+    let mut by_vertex: BTreeMap<VertexId, Vec<EdgeId>> = BTreeMap::new();
+    for &eid in &selected {
+        let Some(edge) = brep.edge(eid) else {
+            continue;
+        };
+        by_vertex.entry(edge.start().id()).or_default().push(eid);
+        let end_v = edge.end().id();
+        if end_v != edge.start().id() {
+            by_vertex.entry(end_v).or_default().push(eid);
+        }
+    }
+    let dist = Length::from_mm(radius_mm * G2_MVS_SETBACK_MULT);
+    let mut setbacks = Vec::new();
+    for (vertex, edges) in by_vertex {
+        if edges.len() < 3 {
+            continue;
+        }
+        // Only apply MVS setbacks when every edge incident to `vertex` is being filleted.
+        let incident_count = brep
+            .inner()
+            .edges()
+            .filter(|e| e.start().id() == vertex || e.end().id() == vertex)
+            .count();
+        if incident_count != edges.len() {
+            continue;
+        }
+        for edge in edges {
+            setbacks.push(SetBack { edge, vertex: Some(vertex), distance: dist });
+        }
+    }
+    setbacks
 }
 
 /// Apply an exact fillet or chamfer to `brep` according to `values`, reusing `session`'s scratch.
@@ -80,6 +125,12 @@ pub fn blend_brep_with_session(
                     TreatmentTurn::Mitre => TurnChoice::Mitre,
                     TreatmentTurn::Swept => TurnChoice::Swept,
                 };
+                let setbacks = g2_mvs_corner_setbacks(brep, &edge_ids, treatment.length);
+                let order2_fill = if setbacks.is_empty() {
+                    Order2Fill::Planar
+                } else {
+                    Order2Fill::MinimumVariation
+                };
                 (
                     vec![BlendAsk {
                         edges: edge_ids,
@@ -89,7 +140,7 @@ pub fn blend_brep_with_session(
                             fullness: Fullness::Unimodal,
                         },
                     }],
-                    BlendOptions { turn, ..BlendOptions::default() },
+                    BlendOptions { turn, order2_fill, setbacks, ..BlendOptions::default() },
                     BlendFaceKind::Round,
                 )
             }
@@ -157,9 +208,24 @@ pub fn blend_brep_with_session(
         }
     };
 
-    let blended = session
-        .with_cx(|cx| scx_blend::blend_with(brep.inner(), &asks, &opts, cx))
-        .map_err(|error| map_session_error(map_scx_error(OpKind::Blend, error.kind(), &error)))?;
+    let blended = match session.with_cx(|cx| scx_blend::blend_with(brep.inner(), &asks, &opts, cx))
+    {
+        Ok(blended) => blended,
+        Err(_err) if opts.order2_fill == Order2Fill::MinimumVariation => {
+            // If MVS cannot certify (e.g. tight edge length or non-standard corner angle),
+            // fall back cleanly to the planar G2 fill with default setbacks.
+            let fallback_opts =
+                BlendOptions { order2_fill: Order2Fill::Planar, setbacks: Vec::new(), ..opts };
+            session
+                .with_cx(|cx| scx_blend::blend_with(brep.inner(), &asks, &fallback_opts, cx))
+                .map_err(|error| {
+                    map_session_error(map_scx_error(OpKind::Blend, error.kind(), &error))
+                })?
+        }
+        Err(error) => {
+            return Err(map_session_error(map_scx_error(OpKind::Blend, error.kind(), &error)));
+        }
+    };
 
     // A feature the blend left out is reported per face: taken whole by a round asked across
     // it, or a sliver thinner than the resolution.
@@ -290,5 +356,52 @@ mod tests {
         });
         let result = fillet_brep_exact(&box_brep, &values).expect("G2 2-edge mitre");
         assert_eq!(result.faces().count(), 8, "6 box faces + 2 mitred G2 rounds");
+    }
+
+    #[test]
+    fn g2_three_edge_box_corner_builds_with_unimodal_section() {
+        let frame = Frame::new(Point3::new(-20.0, -20.0, -20.0), Vec3::Z, Vec3::X).expect("frame");
+        let made = nodecraft_solidcore::with_cx(|cx| {
+            scx_make::block(&frame, [Length::from_mm(40.0); 3], cx)
+        })
+        .expect("box");
+        let box_brep = Brep::new(made.body);
+
+        for radius in [5.0_f64, 12.6] {
+            let values = json!({
+                "mode": "fillet",
+                "continuity": "G2",
+                "length": radius,
+                "tangentChain": false,
+                "edges": [
+                    { "center": [0.0, -20.0, 20.0] },
+                    { "center": [-20.0, 0.0, 20.0] },
+                    { "center": [-20.0, -20.0, 0.0] },
+                ]
+            });
+            let result = fillet_brep_exact(&box_brep, &values).expect("G2 3-edge corner");
+            assert_eq!(result.faces().count(), 15, "6 box faces + 3 G2 rounds + 6 corner faces");
+        }
+    }
+
+    #[test]
+    fn g2_all_twelve_box_edges_builds_cleanly() {
+        let frame = Frame::new(Point3::new(-20.0, -20.0, -20.0), Vec3::Z, Vec3::X).expect("frame");
+        let made = nodecraft_solidcore::with_cx(|cx| {
+            scx_make::block(&frame, [Length::from_mm(40.0); 3], cx)
+        })
+        .expect("box");
+        let box_brep = Brep::new(made.body);
+        let edges: Vec<serde_json::Value> =
+            (0..12).map(|ordinal| json!({ "ordinal": ordinal })).collect();
+        let values = json!({
+            "mode": "fillet",
+            "continuity": "G2",
+            "length": 5.0,
+            "tangentChain": false,
+            "edges": edges,
+        });
+        let result = fillet_brep_exact(&box_brep, &values).expect("G2 all 12 box edges");
+        assert!(result.faces().count() >= 66, "6 box + 12 rounds + 8*6 corner faces");
     }
 }

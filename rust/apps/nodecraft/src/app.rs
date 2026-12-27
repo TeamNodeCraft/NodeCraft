@@ -61,6 +61,7 @@ pub(super) const POPUP_MENU_LAYER_ORDER: egui::Order = egui::Order::Tooltip;
 
 use crate::control_server;
 use crate::file_dialog::{FileDialogKind, FileDialogResult, PendingFileDialog};
+use crate::form_gui::{FormEditAction, FormGui};
 use crate::inspector;
 use crate::sketch_gui::SketchGui;
 use crate::source_service;
@@ -626,6 +627,8 @@ enum NodeActivation {
     EditKeyframe,
     /// MotionPlan nodes swap the node canvas for the interactive Motion Planner Editor.
     EditMotionPlan,
+    /// Form (SubD) nodes enter interactive 3D cage sculpting mode.
+    EditForm,
     /// Everything else becomes the explicit edit target and reveals its inspector.
     EditNode,
 }
@@ -641,6 +644,7 @@ fn node_activation(node_type: &str) -> NodeActivation {
         "bom" => NodeActivation::EditBom,
         "keyframe" => NodeActivation::EditKeyframe,
         "motionplan" => NodeActivation::EditMotionPlan,
+        "form" => NodeActivation::EditForm,
         _ => NodeActivation::EditNode,
     }
 }
@@ -762,9 +766,13 @@ fn visible_curves_for_selection(
     node_curves: &std::collections::BTreeMap<String, Vec<Vec<[f64; 3]>>>,
     selected_nodes: &HashSet<String>,
     viewer_breakpoint: Option<&str>,
+    editing_sketch: Option<&str>,
 ) -> Vec<Vec<[f64; 3]>> {
     let mut out = Vec::new();
     for (node_id, curves) in node_curves {
+        if editing_sketch == Some(node_id.as_str()) {
+            continue;
+        }
         if selected_nodes.contains(node_id) || viewer_breakpoint == Some(node_id.as_str()) {
             out.extend(curves.iter().cloned());
         }
@@ -1220,6 +1228,7 @@ pub struct NodeCraftApp {
     tool_search_query: String,
     tool_dock_shortcut: String,
     tool_search_shortcut: String,
+    canvas_pan_shortcut: String,
     tool_search_result_index: Option<usize>,
     tool_search_clear_due: Option<Instant>,
     tool_menu_index: Option<usize>,
@@ -1234,6 +1243,9 @@ pub struct NodeCraftApp {
     sketch_gui: SketchGui,
     /// The sketch node whose 2D editor is open; node values stay authoritative.
     editing_sketch: Option<String>,
+    form_gui: FormGui,
+    /// The form node whose 3D SubD cage editor is open; node values stay authoritative.
+    editing_form: Option<String>,
     /// The self-contained script editor state when editing a `script` node.
     script_editor: Option<ScriptEditorState>,
     /// Tab id and session generation when `script_editor` was opened so tab
@@ -1881,6 +1893,7 @@ impl NodeCraftApp {
             tool_search_query: String::new(),
             tool_dock_shortcut: settings.tool_dock_shortcut.clone(),
             tool_search_shortcut: settings.tool_search_shortcut.clone(),
+            canvas_pan_shortcut: settings.canvas_pan_shortcut.clone(),
             tool_search_result_index: None,
             tool_search_clear_due: None,
             tool_menu_index: None,
@@ -1892,6 +1905,8 @@ impl NodeCraftApp {
             tool_dock_measured_height: 0.0,
             sketch_gui: SketchGui::default(),
             editing_sketch: None,
+            form_gui: FormGui::default(),
+            editing_form: None,
             script_editor: None,
             script_editor_scope: None,
             script_editor_runtime_error: None,
@@ -1912,6 +1927,9 @@ impl NodeCraftApp {
             app.set_debug_window(true);
         }
         app.node_editor.set_cable_routing(app.cable_routing);
+        app.node_editor.set_pan_grab_key(nodecraft_node_canvas::canvas::parse_pan_grab_key(
+            &app.canvas_pan_shortcut,
+        ));
         if let Some(path) = choose_startup_document(initial, startup_recent, default_document()) {
             app.open(path);
         } else {
@@ -5030,6 +5048,26 @@ impl NodeCraftApp {
                     self.egui_ctx.request_repaint();
                 }
             }
+            NodeActivation::EditForm => {
+                self.selected_nodes.clear();
+                self.selected_notes.clear();
+                self.selected_nodes.insert(id.to_owned());
+                self.selected_connections.clear();
+                self.editing_sketch = None;
+                if let Some(node) = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.document().nodes.iter().find(|n| n.id == id))
+                    .cloned()
+                {
+                    self.form_gui.sync(&node.id, &node.values);
+                    self.editing_form = Some(node.id);
+                    self.open_inspector();
+                    self.sync_visible_datums();
+                    self.status = format!("Editing Form {id}");
+                    self.egui_ctx.request_repaint();
+                }
+            }
             NodeActivation::EditNode => {
                 self.selected_nodes.clear();
                 self.selected_notes.clear();
@@ -5049,6 +5087,41 @@ impl NodeCraftApp {
                 self.open_inspector();
                 self.status = format!("Editing {id}");
                 self.evaluate();
+            }
+        }
+    }
+
+    fn apply_form_edit_action(&mut self, node_id: &str, action: FormEditAction) {
+        match action {
+            FormEditAction::SetCage(value) => {
+                if self.apply_commands(
+                    &[Command::SetValue {
+                        node: node_id.to_owned(),
+                        field: "cage".to_owned(),
+                        value,
+                    }],
+                    Some("form-edit"),
+                ) {
+                    self.preserve_view_for_next_mesh = true;
+                    self.evaluate();
+                }
+            }
+            FormEditAction::ResetCage => {
+                if self.apply_commands(
+                    &[Command::SetValue {
+                        node: node_id.to_owned(),
+                        field: "cage".to_owned(),
+                        value: serde_json::Value::Null,
+                    }],
+                    Some("form-reset"),
+                ) {
+                    self.preserve_view_for_next_mesh = true;
+                    self.evaluate();
+                }
+            }
+            FormEditAction::Exit => {
+                self.editing_form = None;
+                self.egui_ctx.request_repaint();
             }
         }
     }
@@ -6942,6 +7015,7 @@ impl NodeCraftApp {
                     &evaluation.node_curves,
                     &self.selected_nodes,
                     self.viewer_breakpoint.as_deref(),
+                    self.editing_sketch.as_deref(),
                 ),
             ),
             _ => (Vec::new(), Vec::new()),
@@ -9237,6 +9311,7 @@ impl NodeCraftApp {
                 self.tool_dock_mode,
                 &self.tool_dock_shortcut,
                 &self.tool_search_shortcut,
+                &self.canvas_pan_shortcut,
                 &self.last_saved_recent,
             )
             .is_ok()
@@ -9524,6 +9599,7 @@ impl NodeCraftApp {
         }
         if !typing
             && self.editing_sketch.is_none()
+            && self.editing_form.is_none()
             && self.script_editor.is_none()
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
@@ -10048,6 +10124,12 @@ impl NodeCraftApp {
             && selected_node.as_ref().is_none_or(|node| node.id != *editing)
         {
             self.editing_sketch = None;
+            self.sync_visible_datums();
+        }
+        if let Some(editing) = &self.editing_form
+            && selected_node.as_ref().is_none_or(|node| node.id != *editing)
+        {
+            self.editing_form = None;
         }
         let loft_wires = selected_node
             .as_ref()
@@ -10066,6 +10148,13 @@ impl NodeCraftApp {
             self.sketch_gui.sync(&node.id, &node.values);
             let plane = self.sketch_view_plane(&node.id);
             self.sketch_gui.set_plane(plane);
+        }
+        let form_node = selected_node.as_ref().filter(|node| node.node_type == "form").cloned();
+        let form_editing = form_node
+            .as_ref()
+            .is_some_and(|node| self.editing_form.as_deref() == Some(node.id.as_str()));
+        if let Some(node) = &form_node {
+            self.form_gui.sync(&node.id, &node.values);
         }
         let inspected_group_id = self.editing_group.as_deref().or(self.selected_group.as_deref());
         let inspected_group = inspected_group_id.and_then(|gid| {
@@ -10092,6 +10181,7 @@ impl NodeCraftApp {
         let mut group_convert: Option<String> = None;
         let mut group_toggle_edit: Option<bool> = None;
         let mut inspector_output: Option<inspector::Output> = None;
+        let mut form_palette_action: Option<FormEditAction> = None;
         let inspector_title = if let Some(group) = &inspected_group {
             if group.name.trim().is_empty() { "Frame".to_owned() } else { group.name.clone() }
         } else if inspected_note.is_some() {
@@ -10233,13 +10323,21 @@ impl NodeCraftApp {
                     self.viewport.set_node_labels(labels);
                     self.viewport.set_provenance_nodes(nodes);
                 }
+                let hide_sketch_wires = sketch_editing
+                    && sketch_node.as_ref().is_some_and(|node| {
+                        self.viewport.displayed_target() == Some(node.id.as_str())
+                            || self.mesh.is_none()
+                    });
+                self.viewport.set_sketch_editing(sketch_editing || form_editing, hide_sketch_wires);
                 self.viewport.show_with_backdrop_blockers(
                     ui,
                     panel_rect,
                     &[panel_rect, inspector_rect],
                     backdrop_rect,
                 );
-                self.sync_viewport_provenance();
+                if !sketch_editing && !form_editing {
+                    self.sync_viewport_provenance();
+                }
             }
             if !viewport_only
                 && !script_editor_open
@@ -11351,6 +11449,7 @@ impl NodeCraftApp {
                                         &loft_sections,
                                         active_selection.as_deref(),
                                         self.editing_sketch.as_deref() == Some(node.id.as_str()),
+                                        self.editing_form.as_deref() == Some(node.id.as_str()),
                                         !inspector_is_fallback,
                                         !inspector_is_fallback
                                             && self.tabs.get(self.active_tab).is_some_and(|tab| {
@@ -11386,6 +11485,12 @@ impl NodeCraftApp {
                                     }
                                     if sketch_editing {
                                         self.sketch_gui.show_palette(ui);
+                                        ui.add_space(8.0);
+                                    }
+                                    if form_editing {
+                                        if let Some(action) = self.form_gui.show_palette(ui) {
+                                            form_palette_action = Some(action);
+                                        }
                                         ui.add_space(8.0);
                                     }
                                     inspector::note(ui, node);
@@ -11483,12 +11588,28 @@ impl NodeCraftApp {
                     if self.editing_sketch.as_deref() == Some(node.id.as_str()) {
                         self.editing_sketch = None;
                     } else {
+                        self.editing_form = None;
                         self.sketch_gui.sync(&node.id, &node.values);
                         let plane = self.sketch_view_plane(&node.id);
                         self.sketch_gui.set_plane(plane);
                         self.editing_sketch = Some(node.id.clone());
                     }
+                    self.sync_visible_datums();
                     self.egui_ctx.request_repaint();
+                }
+                if output.toggle_form_edit {
+                    if self.editing_form.as_deref() == Some(node.id.as_str()) {
+                        self.editing_form = None;
+                    } else {
+                        self.editing_sketch = None;
+                        self.form_gui.sync(&node.id, &node.values);
+                        self.editing_form = Some(node.id.clone());
+                    }
+                    self.sync_visible_datums();
+                    self.egui_ctx.request_repaint();
+                }
+                if let Some(action) = form_palette_action.take() {
+                    self.apply_form_edit_action(&node.id, action);
                 }
                 if let Some(field) = output.begin_selection.clone()
                     && self.begin_selection_session(&node.id, &field)
@@ -12182,6 +12303,28 @@ impl NodeCraftApp {
                 self.viewport.lens_shift(),
             );
         }
+        if form_editing {
+            let blockers = self.viewport.interaction_blockers().to_vec();
+            if let Some(action) = self.form_gui.show(
+                ui.ctx(),
+                viewport_rect,
+                sketch_viewport,
+                &self.viewport.camera,
+                self.viewport.lens_shift(),
+                &blockers,
+            ) && let Some(node) = &form_node
+            {
+                self.apply_form_edit_action(&node.id, action);
+            }
+        } else if form_node.is_some() {
+            self.form_gui.show_selection_preview(
+                ui.ctx(),
+                viewport_rect,
+                sketch_viewport,
+                &self.viewport.camera,
+                self.viewport.lens_shift(),
+            );
+        }
         if self.drawing_editor.is_some() {
             self.show_drawing_tool_dock(ui.ctx(), workspace_rect);
         } else if self.script_editor.is_none()
@@ -12736,21 +12879,31 @@ mod tests {
         node_curves.insert("spline2".to_owned(), vec![c2.clone()]);
 
         let none = HashSet::new();
-        assert!(visible_curves_for_selection(&node_curves, &none, Some("combine")).is_empty());
+        assert!(
+            visible_curves_for_selection(&node_curves, &none, Some("combine"), None).is_empty()
+        );
 
         let sel_1 = HashSet::from(["spline1".to_owned()]);
         assert_eq!(
-            visible_curves_for_selection(&node_curves, &sel_1, Some("combine")),
+            visible_curves_for_selection(&node_curves, &sel_1, Some("combine"), None),
             vec![c1.clone()]
         );
 
         let sel_both = HashSet::from(["spline1".to_owned(), "spline2".to_owned()]);
         assert_eq!(
-            visible_curves_for_selection(&node_curves, &sel_both, Some("combine")),
+            visible_curves_for_selection(&node_curves, &sel_both, Some("combine"), None),
             vec![c1, c2.clone()]
         );
 
-        assert_eq!(visible_curves_for_selection(&node_curves, &none, Some("spline2")), vec![c2]);
+        assert_eq!(
+            visible_curves_for_selection(&node_curves, &sel_both, Some("combine"), Some("spline1")),
+            vec![c2.clone()]
+        );
+
+        assert_eq!(
+            visible_curves_for_selection(&node_curves, &none, Some("spline2"), None),
+            vec![c2]
+        );
     }
 
     #[test]
@@ -14740,8 +14893,44 @@ mod tests {
         assert_eq!(node_activation("graph"), NodeActivation::EnterGraph);
         assert_eq!(node_activation("script"), NodeActivation::EditScript);
         assert_eq!(node_activation("drawing"), NodeActivation::EditDrawing);
+        assert_eq!(node_activation("form"), NodeActivation::EditForm);
         assert_eq!(node_activation("translate"), NodeActivation::EditNode);
         assert_eq!(node_activation("boolean"), NodeActivation::EditNode);
+    }
+
+    #[test]
+    fn double_click_activation_enters_form_edit_mode() {
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = NodeCraftApp::new(&cc, None, None, false, false);
+        let mut document = GraphDocument::new("form-edit");
+        document.nodes.push(GraphNode {
+            expressions: Default::default(),
+            id: "f1".to_owned(),
+            node_type: "form".to_owned(),
+            values: json!({
+                "primitive": "quadball",
+                "width": 40.0,
+                "depth": 40.0,
+                "height": 40.0,
+            }),
+            suppressed: false,
+            x: 0.0,
+            y: 0.0,
+        });
+        app.open_session(Session::new(document), None, "form-edit".to_owned());
+        app.editing_sketch = Some("stale-sketch".to_owned());
+
+        app.activate_node("f1");
+        assert!(app.selected_nodes.contains("f1"));
+        assert_eq!(
+            app.editing_form.as_deref(),
+            Some("f1"),
+            "double-clicking form node must enter Form Edit Mode"
+        );
+        assert!(app.editing_sketch.is_none(), "entering Form Edit Mode must clear editing_sketch");
+        assert!(app.inspector_open, "entering Form Edit Mode must open the Inspector");
     }
 
     #[test]
@@ -14963,6 +15152,7 @@ mod tests {
             dock_mode: "surfacing".to_owned(),
             tool_dock_shortcut: "Cmd+M".to_owned(),
             tool_search_shortcut: "Cmd+F".to_owned(),
+            canvas_pan_shortcut: "Space".to_owned(),
             recent_files: vec!["/tmp/one.nodecraft".to_owned(), "/tmp/two.nodecraft".to_owned()],
         };
         let text = serde_json::to_string(&settings).expect("serialize settings");

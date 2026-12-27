@@ -1992,7 +1992,8 @@ impl NodeCraftApp {
                 had_mesh,
                 same_target,
                 std::mem::take(&mut self.preserve_view_for_next_mesh)
-                    || self.editing_sketch.is_some(),
+                    || self.editing_sketch.is_some()
+                    || self.editing_form.is_some(),
                 explicit_view,
             );
         // No immediate clear here: `set_display` carries the retirement with
