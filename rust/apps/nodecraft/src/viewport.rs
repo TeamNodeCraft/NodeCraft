@@ -9000,8 +9000,8 @@ mod tests {
                 events: vec![
                     egui::Event::PointerMoved(click_pos),
                     egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(0.0, 60.0),
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, 2.0),
                         phase: egui::TouchPhase::Move,
                         modifiers: egui::Modifiers::NONE,
                     },
